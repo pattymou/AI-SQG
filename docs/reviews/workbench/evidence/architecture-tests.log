@@ -1,0 +1,4 @@
+PASS Exact dependency graph: 18 projects; no third-party packages or direct assembly references.
+PASS Negative fixture: SharedKernel -> Reviews.Domain rejected.
+PASS Negative fixture: unapproved package rejected.
+Architecture: 3/3 checks passed.

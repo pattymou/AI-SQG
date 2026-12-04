@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../Domain/AI.SQG.Governance.Domain.csproj" />
+    <ProjectReference Include="../Contracts/AI.SQG.Governance.Contracts.csproj" />
+    <ProjectReference Include="../../Reviews/Contracts/AI.SQG.Reviews.Contracts.csproj" />
+  </ItemGroup>
+</Project>

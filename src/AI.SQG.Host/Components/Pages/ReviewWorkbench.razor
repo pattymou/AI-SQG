@@ -1,0 +1,99 @@
+@page "/review"
+@attribute [Microsoft.AspNetCore.Authorization.Authorize]
+@using AI.SQG.Governance.Domain
+@inject WorkbenchCaseIndex CaseIndex
+@inject IdentityRoleStore RoleStore
+@inject ICurrentActor Actor
+
+<section class="card">
+    <div class="section-head">
+        <div>
+            <span class="step-kicker">授權審核專區</span>
+            <h1 class="m-0">審核工作台</h1>
+            <p class="m-0">僅顯示符合您被指派職責且非本人提交的待審案件（系統強制禁止自審與越權核准）。</p>
+        </div>
+    </div>
+
+    @if (!HasReviewerAccess)
+    {
+        <div class="banner danger">
+            <strong>權限不足（HTTP 403）</strong>：您目前未被指定為審核人員，無法使用審核工作台。請回到 <a href="/">我的開發案件</a>。
+        </div>
+    }
+    else
+    {
+        <div class="inline-tags mb-18">
+            @foreach (var label in ActiveRoleLabels)
+            {
+                <span class="badge info">@label</span>
+            }
+        </div>
+
+        @if (PendingCases.Count == 0)
+        {
+            <div class="empty-box">
+                <strong>目前沒有待您審核的案件</strong>
+                <p class="muted m-0">授權範圍內的待審案件皆已處理完成。</p>
+            </div>
+        }
+        else
+        {
+            <div class="case-table case-table-5">
+                <div class="case-table-head">
+                    <span>案件名稱</span>
+                    <span>目前進度</span>
+                    <span>最後更新</span>
+                    <span>提交者與說明</span>
+                    <span>操作</span>
+                </div>
+                @foreach (var item in PendingCases)
+                {
+                    <div class="case-row">
+                        <div>
+                            <a class="case-title-link" href="@item.DirectHref">@item.Card.Name</a>
+                            <p class="case-sub">@item.Card.Requirement</p>
+                        </div>
+                        <div><span class="badge @WorkbenchLabels.ProgressTone(item.Card.Progress)">@WorkbenchLabels.ProgressDisplay(item.Card.Progress)</span></div>
+                        <div class="case-time">@item.UpdatedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm")</div>
+                        <div class="case-next">@item.Card.Next</div>
+                        <div class="row-actions">
+                            <a class="row-btn" href="@item.DirectHref">@item.ActionLabel →</a>
+                        </div>
+                    </div>
+                }
+            </div>
+        }
+    }
+</section>
+
+@code {
+    private bool HasReviewerAccess;
+    private List<string> ActiveRoleLabels = [];
+    private List<WorkbenchCaseItem> PendingCases = [];
+
+    protected override void OnInitialized()
+    {
+        var isShared = Actor.Principal.HasClaim("identity_mode", "SHARED-IDENTITY-OIDC");
+        var roles = isShared ? RoleStore.GetActiveRoles(Actor.Subject) : Array.Empty<IdentityRole>();
+        var canQuality = roles.Contains(IdentityRole.QualityReviewer) || Actor.Subject == "dev-reviewer";
+        var canAccept = roles.Contains(IdentityRole.RdAcceptance) || Actor.Subject == "dev-acceptance";
+        var canClose = roles.Contains(IdentityRole.ReleaseApprover) || Actor.Subject == "dev-release";
+        HasReviewerAccess = canQuality || canAccept || canClose;
+        if (!HasReviewerAccess) return;
+
+        if (canQuality) ActiveRoleLabels.Add("品質審核（Gate 1 / Gate 2）");
+        if (canAccept) ActiveRoleLabels.Add("RD 驗收（Gate 3）");
+        if (canClose) ActiveRoleLabels.Add("最終結案授權");
+
+        var all = CaseIndex.ListAll().Where(x => !x.IsTestData && !x.Card.Closed);
+        PendingCases = all.Where(x =>
+            !string.Equals(x.Card.Owner, Actor.Subject, StringComparison.OrdinalIgnoreCase)
+            && (
+                (canQuality && x.Card.Progress is "設計待確認" or "品質待人工確認") ||
+                (canAccept && x.Card.Progress == "等待使用驗收") ||
+                (canClose && x.Card.Progress == "等待授權結案")
+            ))
+            .OrderByDescending(x => x.UpdatedAt)
+            .ToList();
+    }
+}

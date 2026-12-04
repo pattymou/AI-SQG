@@ -1,0 +1,24 @@
+  AI.SQG.SharedKernel -> D:\AI-SQG\src\SharedKernel\bin\Release\net10.0\AI.SQG.SharedKernel.dll
+  AI.SQG.Architecture.Tests -> D:\AI-SQG\tests\AI.SQG.Architecture.Tests\bin\Release\net10.0\AI.SQG.Architecture.Tests.dll
+  AI.SQG.Governance.Contracts -> D:\AI-SQG\src\Modules\Governance\Contracts\bin\Release\net10.0\AI.SQG.Governance.Contracts.dll
+  AI.SQG.Design.Contracts -> D:\AI-SQG\src\Modules\Design\Contracts\bin\Release\net10.0\AI.SQG.Design.Contracts.dll
+  AI.SQG.Catalog.Contracts -> D:\AI-SQG\src\Modules\Catalog\Contracts\bin\Release\net10.0\AI.SQG.Catalog.Contracts.dll
+  AI.SQG.Governance.Domain -> D:\AI-SQG\src\Modules\Governance\Domain\bin\Release\net10.0\AI.SQG.Governance.Domain.dll
+  AI.SQG.Catalog.Domain -> D:\AI-SQG\src\Modules\Catalog\Domain\bin\Release\net10.0\AI.SQG.Catalog.Domain.dll
+  AI.SQG.Reviews.Domain -> D:\AI-SQG\src\Modules\Reviews\Domain\bin\Release\net10.0\AI.SQG.Reviews.Domain.dll
+  AI.SQG.Reviews.Contracts -> D:\AI-SQG\src\Modules\Reviews\Contracts\bin\Release\net10.0\AI.SQG.Reviews.Contracts.dll
+  AI.SQG.Adapters.Abstractions -> D:\AI-SQG\src\Adapters\Abstractions\bin\Release\net10.0\AI.SQG.Adapters.Abstractions.dll
+  AI.SQG.Design.Domain -> D:\AI-SQG\src\Modules\Design\Domain\bin\Release\net10.0\AI.SQG.Design.Domain.dll
+  AI.SQG.Governance.Application -> D:\AI-SQG\src\Modules\Governance\Application\bin\Release\net10.0\AI.SQG.Governance.Application.dll
+  AI.SQG.Adapters.Disabled -> D:\AI-SQG\src\Adapters\Disabled\bin\Release\net10.0\AI.SQG.Adapters.Disabled.dll
+  AI.SQG.Catalog.Application -> D:\AI-SQG\src\Modules\Catalog\Application\bin\Release\net10.0\AI.SQG.Catalog.Application.dll
+  AI.SQG.Reviews.Application -> D:\AI-SQG\src\Modules\Reviews\Application\bin\Release\net10.0\AI.SQG.Reviews.Application.dll
+  AI.SQG.Design.Application -> D:\AI-SQG\src\Modules\Design\Application\bin\Release\net10.0\AI.SQG.Design.Application.dll
+  AI.SQG.Core.Tests -> D:\AI-SQG\tests\AI.SQG.Core.Tests\bin\Release\net10.0\AI.SQG.Core.Tests.dll
+  AI.SQG.Host -> D:\AI-SQG\src\AI.SQG.Host\bin\Release\net10.0\AI.SQG.Host.dll
+
+建置成功。
+    0 個警告
+    0 個錯誤
+
+經過時間 00:00:07.98

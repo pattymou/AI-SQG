@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../Domain/AI.SQG.Design.Domain.csproj" />
+    <ProjectReference Include="../Contracts/AI.SQG.Design.Contracts.csproj" />
+    <ProjectReference Include="../../Catalog/Contracts/AI.SQG.Catalog.Contracts.csproj" />
+    <ProjectReference Include="../../../Adapters/Abstractions/AI.SQG.Adapters.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

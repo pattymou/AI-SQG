@@ -1,0 +1,173 @@
+@page "/work/test-data"
+@attribute [Authorize]
+@inject WorkbenchCaseIndex CaseIndex
+
+<a class="back-link" href="/">← 返回工程師工作台</a>
+<div class="page-head">
+    <div>
+        <span class="step-kicker">DEV 測試資料專區</span>
+        <h1>自動化測試與合成驗證案件（共 @TestCases.Count 筆）</h1>
+        <p>此處集中顯示由自動化回歸測試與 E2E 腳本產生的歷史案件。所有資料與稽核證據完整保留於 PostgreSQL（零刪除、未改動 Schema），透過本機清冊 <code>dev-synthetic-cases.json</code> 與工程師日常工作台隔離。</p>
+    </div>
+    <a class="btn secondary" href="/">回到正式工作案件（@WorkingCount 筆）</a>
+</div>
+
+<section class="card">
+    <div class="filter-tabs" role="tablist" aria-label="測試資料進度頁籤">
+        <a class="filter-tab @(ActiveTab=="all"?"active":"")" href="@TabUrl("all")">全部測試資料（@TestCases.Count）</a>
+        <a class="filter-tab @(ActiveTab=="intake"?"active":"")" href="@TabUrl("intake")">需求整理中（@CountByTab("intake")）</a>
+        <a class="filter-tab @(ActiveTab=="design"?"active":"")" href="@TabUrl("design")">AI 設計中（@CountByTab("design")）</a>
+        <a class="filter-tab @(ActiveTab=="developing"?"active":"")" href="@TabUrl("developing")">開發中（@CountByTab("developing")）</a>
+        <a class="filter-tab @(ActiveTab=="code-review"?"active":"")" href="@TabUrl("code-review")">程式審查中（@CountByTab("code-review")）</a>
+        <a class="filter-tab @(ActiveTab=="human-review"?"active":"")" href="@TabUrl("human-review")">待人工審核（@CountByTab("human-review")）</a>
+        <a class="filter-tab @(ActiveTab=="closed"?"active":"")" href="@TabUrl("closed")">已結案（@CountByTab("closed")）</a>
+    </div>
+
+    <form method="get" action="/work/test-data" class="list-toolbar">
+        <input type="hidden" name="tab" value="@ActiveTab" />
+        <label class="field toolbar-search">
+            <span class="field-label">搜尋測試案件</span>
+            <input type="search" name="q" value="@Query" placeholder="輸入測試案件名稱或關鍵字…" />
+        </label>
+        <label class="field toolbar-sort">
+            <span class="field-label">排序方式</span>
+            <select name="sort">
+                <option value="updated_desc" selected="@(ActiveSort=="updated_desc")">最後更新（由新到舊）</option>
+                <option value="updated_asc" selected="@(ActiveSort=="updated_asc")">最後更新（由舊到新）</option>
+                <option value="name_asc" selected="@(ActiveSort=="name_asc")">案件名稱（A → Z）</option>
+            </select>
+        </label>
+        <div class="toolbar-actions">
+            <button type="submit">套用篩選</button>
+            @if (!string.IsNullOrWhiteSpace(Query) || ActiveSort != "updated_desc")
+            {
+                <a class="btn secondary" href="/work/test-data?tab=@ActiveTab">清除條件</a>
+            }
+        </div>
+    </form>
+
+    <div class="list-meta-bar">
+        <span>
+            測試案件總計 <strong>@TestCases.Count</strong> 筆 · 符合 <strong>@FilteredCases.Count</strong> 筆
+            @if (FilteredCases.Count > 0)
+            {
+                <span> · 目前顯示第 <strong>@DisplayStart–@DisplayEnd</strong> 筆（第 @CurrentPage / @TotalPages 頁）</span>
+            }
+        </span>
+    </div>
+
+    @if (PagedCases.Count == 0)
+    {
+        <div class="empty-box"><p><strong>目前篩選條件下沒有測試案件。</strong></p></div>
+    }
+    else
+    {
+        <div class="case-table case-table-5">
+            <div class="case-table-head">
+                <span>案件名稱</span>
+                <span>目前進度</span>
+                <span>最後更新</span>
+                <span>下一步動作</span>
+                <span class="text-right">操作</span>
+            </div>
+            @foreach (var item in PagedCases)
+            {
+                <a class="case-row" href="@item.DirectHref">
+                    <div>
+                        <span class="case-title">@item.Card.Name</span>
+                        <p class="case-sub">@Short(item.Card.Requirement)</p>
+                        @if (item.HasRealAiDesign || item.HasRealAiCodeReview)
+                        {
+                            <div class="inline-tags">
+                                @if (item.HasRealAiDesign) { <span class="mini-tag">含 DGX 設計分析</span> }
+                                @if (item.HasRealAiCodeReview) { <span class="mini-tag">含 DGX 程式審查</span> }
+                            </div>
+                        }
+                    </div>
+                    <div><span class="badge @WorkbenchLabels.ProgressTone(item.Card.Progress)">@item.Card.Progress</span></div>
+                    <div class="case-time">@item.UpdatedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm")</div>
+                    <div class="case-next">@item.Card.Next</div>
+                    <div class="text-right"><span class="row-btn">@item.ActionLabel →</span></div>
+                </a>
+            }
+        </div>
+
+        @if (TotalPages > 1)
+        {
+            <nav class="pager" aria-label="測試案件分頁">
+                <span class="muted">每頁 @PageSize 筆，共 @TotalPages 頁</span>
+                <div class="pager-links">
+                    <a class="pager-btn @(CurrentPage <= 1 ? "disabled" : "")" href="@PageUrl(CurrentPage - 1)">← 上一頁</a>
+                    @for (var p = Math.Max(1, CurrentPage - 2); p <= Math.Min(TotalPages, CurrentPage + 2); p++)
+                    {
+                        <a class="pager-btn @(p == CurrentPage ? "active" : "")" href="@PageUrl(p)">@p</a>
+                    }
+                    <a class="pager-btn @(CurrentPage >= TotalPages ? "disabled" : "")" href="@PageUrl(CurrentPage + 1)">下一頁 →</a>
+                </div>
+            </nav>
+        }
+    }
+</section>
+
+@code {
+    [SupplyParameterFromQuery(Name = "tab")] public string? Tab { get; set; }
+    [SupplyParameterFromQuery(Name = "q")] public string? Query { get; set; }
+    [SupplyParameterFromQuery(Name = "sort")] public string? Sort { get; set; }
+    [SupplyParameterFromQuery(Name = "page")] public int? Page { get; set; }
+
+    private const int PageSize = 15;
+    private List<WorkbenchCaseItem> TestCases = [];
+    private int WorkingCount;
+
+    private string ActiveTab => Tab is "intake" or "design" or "developing" or "code-review" or "human-review" or "closed" or "all" ? Tab : "all";
+    private string ActiveSort => Sort is "updated_asc" or "name_asc" or "updated_desc" ? Sort : "updated_desc";
+    private int CountByTab(string tab) => TestCases.Count(x => x.StageTab == tab);
+
+    private List<WorkbenchCaseItem> FilteredCases
+    {
+        get
+        {
+            IEnumerable<WorkbenchCaseItem> seq = ActiveTab == "all" ? TestCases : TestCases.Where(x => x.StageTab == ActiveTab);
+            if (!string.IsNullOrWhiteSpace(Query))
+            {
+                var q = Query.Trim();
+                seq = seq.Where(x => x.Card.Name.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    || x.Card.Requirement.Contains(q, StringComparison.OrdinalIgnoreCase));
+            }
+            seq = ActiveSort switch
+            {
+                "updated_asc" => seq.OrderBy(x => x.UpdatedAt),
+                "name_asc" => seq.OrderBy(x => x.Card.Name, StringComparer.OrdinalIgnoreCase),
+                _ => seq.OrderByDescending(x => x.UpdatedAt)
+            };
+            return seq.ToList();
+        }
+    }
+
+    private int TotalPages => Math.Max(1, (int)Math.Ceiling(FilteredCases.Count / (double)PageSize));
+    private int CurrentPage => Math.Clamp(Page ?? 1, 1, TotalPages);
+    private List<WorkbenchCaseItem> PagedCases => FilteredCases.Skip((CurrentPage - 1) * PageSize).Take(PageSize).ToList();
+    private int DisplayStart => FilteredCases.Count == 0 ? 0 : (CurrentPage - 1) * PageSize + 1;
+    private int DisplayEnd => Math.Min(FilteredCases.Count, CurrentPage * PageSize);
+
+    private string TabUrl(string tab) => BuildUrl(tab, Query, ActiveSort, 1);
+    private string PageUrl(int page) => BuildUrl(ActiveTab, Query, ActiveSort, Math.Clamp(page, 1, TotalPages));
+
+    private static string BuildUrl(string tab, string? q, string sort, int page)
+    {
+        var qs = new List<string> { $"tab={Uri.EscapeDataString(tab)}" };
+        if (!string.IsNullOrWhiteSpace(q)) qs.Add($"q={Uri.EscapeDataString(q.Trim())}");
+        if (sort != "updated_desc") qs.Add($"sort={Uri.EscapeDataString(sort)}");
+        if (page > 1) qs.Add($"page={page}");
+        return "/work/test-data?" + string.Join("&", qs);
+    }
+
+    private static string Short(string text) => text.Length > 68 ? text[..68] + "…" : text;
+
+    protected override void OnParametersSet()
+    {
+        var all = CaseIndex.ListAll();
+        TestCases = all.Where(x => x.IsTestData).ToList();
+        WorkingCount = all.Count - TestCases.Count;
+    }
+}

@@ -1,0 +1,83 @@
+@page "/dev"
+@inject AI.SQG.Adapters.Abstractions.ISharedIdentityProvider SharedIdentity
+@inject NavigationManager Nav
+
+@if (SharedIdentity.Status.IsConfigured)
+{
+    <div class="login-wide"><div class="card"><span class="step-kicker">AI-SQG 公司帳號登入</span><h1>已啟用 CSIT／KM 共用身分登入</h1><p>系統已停用角色選擇假登入，請使用公司帳號登入。</p><a class="btn" href="/login">前往公司帳號登入 →</a></div></div>
+}
+else
+{
+<div class="login-wide">
+    <div class="card">
+        <span class="step-kicker">AI-SQG 登入入口</span>
+        <h1>請選擇進入方式</h1>
+        <p>依您的工作角色選擇入口。系統依職責分離原則控管權限，未授權的操作不會顯示也無法執行。</p>
+        @if (!string.IsNullOrWhiteSpace(Notice))
+        {
+            <div class="banner info mb-18">@Notice</div>
+        }
+
+        <div class="login-grid-2">
+            <section class="login-choice-card primary-choice">
+                <div>
+                    <span class="badge info">開發端</span>
+                    <h2>一般工程師</h2>
+                    <p>適用於日常功能開發與送審流程：</p>
+                    <ul>
+                        <li>提出開發需求並上傳流程圖或文件</li>
+                        <li>執行 DGX AI 需求與設計分析建議</li>
+                        <li>確認開發設計版本並下載設計文件</li>
+                        <li>上傳程式碼執行 AI 品質審查與修正重送</li>
+                    </ul>
+                </div>
+                <form method="post" action="/dev/sign-in">
+                    <AntiforgeryToken />
+                    <input type="hidden" name="subject" value="dev-engineer" />
+                    <button type="submit">以一般工程師進入工作台 →</button>
+                </form>
+            </section>
+
+            <section class="login-choice-card">
+                <div>
+                    <span class="badge amber">審核端（職責分離）</span>
+                    <h2>審核人員</h2>
+                    <p>依治理規範，品質審查、RD 使用驗收與最終結案須由不同授權人員執行，請選擇您本次負責的審核職責：</p>
+                    <form id="reviewer-signin-form" method="post" action="/dev/sign-in">
+                        <AntiforgeryToken />
+                        <label class="field mb-0">
+                            <span class="field-label">審核職責</span>
+                            <select name="subject">
+                                <option value="dev-reviewer">品質審核者 — 檢視 AI 報告、人工品質確認或退件修正</option>
+                                <option value="dev-acceptance">RD 使用驗收者 — 記錄實機使用驗收結果</option>
+                                <option value="dev-release">結案授權者 — 核對完整證據並執行最終人工結案</option>
+                            </select>
+                        </label>
+                    </form>
+                </div>
+                <button type="submit" form="reviewer-signin-form" class="secondary">以審核人員進入工作台 →</button>
+            </section>
+        </div>
+
+        <details class="drawer mt-18">
+            <summary>其他身分：唯讀觀察者</summary>
+            <p class="muted">僅可檢視已授權案件與報告，無法建立案件、修改或核准。</p>
+            <form method="post" action="/dev/sign-in">
+                <AntiforgeryToken />
+                <input type="hidden" name="subject" value="dev-observer" />
+                <button type="submit" class="secondary">以唯讀觀察者進入</button>
+            </form>
+        </details>
+    </div>
+</div>
+
+}
+
+@code {
+    [SupplyParameterFromQuery] public string? Notice { get; set; }
+    protected override void OnInitialized()
+    {
+        if (SharedIdentity.Status.IsConfigured)
+            Nav.NavigateTo("/login", forceLoad: true);
+    }
+}

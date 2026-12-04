@@ -1,0 +1,2 @@
+<input type="hidden" name="project" value="@View.Design.Project" /><input type="hidden" name="intake" value="@View.Design.Intake" /><input type="hidden" name="expected" value="@(Counter??View.Design.RowVersion)" />
+@code{[Parameter,EditorRequired]public DevelopmentView View{get;set;}=default!;[Parameter]public long? Counter{get;set;}}

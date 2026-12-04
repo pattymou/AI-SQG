@@ -1,0 +1,13 @@
+# 工程師 Wizard 與 DEV 設計確認整合設計
+
+2026-12-02，起始HEAD d4092a496372d7736aafe8b78d82ef63fa7bafdd，工作樹乾淨。依Owner最新指示取代開發前強制獨立人工核准；僅隔離DEV適用，D-01～D-06及ADR仍待公司核准。
+
+保留44表／四模組／18專案。design_baseline新增kind、工程師確認者、時間及確認內容digest；既有HumanApproved資料與原核准鏈原樣保留。EngineerConfirmedDEV模式沒有ApprovalReceipt、approval_id必為NULL，不把自我確認寫成正式核准。ReviewRun與Approval新增可選的工程師確認digest，以明確分支對照同一設計，而非刪除前置驗證。最終仍需品質人工覆核（真實AI未啟用時的明示替代）、實際RD驗收及獨立授權人工結案，精確綁定版本與來源；風險時效／撤銷／跨案隔離／不可覆寫防護保留。
+
+工程師確認先將準備資料及未驗證事項寫成不可覆寫快照，再凍結DesignVersion。基準kind只能由受控DEV工程師以自身身分建立，SQL驗證需求歸屬、最新版本、完整artifact／module快照及確認digest；不能藉此寫入正式Approval。不得把此基準當公司發布證據。
+
+Wizard一次只顯示一個步驟：需求文件、讀取與補充、設計與分工、確認與下載。四步進度與最後停留步驟由review_case.wizard_step持久化，POST保存／導航遵循版本鎖，不在GET變更資料。工程師確認後步驟4可下載規格，再明確開始開發，案件進入Developing並改為程式提交畫面；返回案件不再重複設計審核。編修或重大程式偏離需新版本，不覆寫既有確認。
+
+所有DB修改限ai_sqg_phase1_dev，先DPAPI備份及獨立還原，前向005 Migration以checksum標記；不更動Production、CSIT、KM、管理員密碼、原正式Word／Excel。原守衛的正式分支保留，新增EngineerConfirmedDEV分支限制資料庫／cluster、角色、來源與確認鏈，不禁用安全檢查。
+
+真實文字／視覺AI、授權Git擷取與OIDC仍未設定；文件僅本機解析，圖片語意待人工，不外送。不得將本機規則或靜態初篩標為AI達標。瀏覽器驗收以明示合成資料完整走四頁並下載規格、開始開發，同時測試跨案／未授權／錯誤版本／欠缺人工品質及RD證據時無法結案。

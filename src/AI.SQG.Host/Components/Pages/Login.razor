@@ -1,0 +1,40 @@
+@page "/login"
+@inject AI.SQG.Adapters.Abstractions.ISharedIdentityProvider SharedIdentity
+
+<div class="login-wide">
+    <div class="card">
+        <span class="step-kicker">AI-SQG 公司帳號登入</span>
+        <h1>使用 CSIT／KM 共用身分登入</h1>
+        <p>使用公司既有帳號與密碼登入 AI-SQG。登入後系統將自動辨識您的員工身分與授權審核資格，不需手動選擇角色。</p>
+
+        @if (!string.IsNullOrWhiteSpace(Notice))
+        {
+            <div class="banner info mb-18">@Notice</div>
+        }
+
+        @if (SharedIdentity.Status.IsConfigured)
+        {
+            <div class="callout-info mb-18">
+                <strong>驗證來源：</strong>@SharedIdentity.Status.Issuer
+            </div>
+            <a class="btn" href="/auth/login">前往公司帳號登入（CSIT Shared Identity）→</a>
+        }
+        else
+        {
+            <div class="banner warn mb-18">
+                <strong>Shared Identity 正式串接尚未啟用</strong> — 系統不以 DEV 假登入冒充正式串接，待下列前置條件完成並經 Owner 授權後即可啟用：
+            </div>
+            <ul>
+                @foreach (var item in SharedIdentity.Status.BlockingItems)
+                {
+                    <li>@item</li>
+                }
+            </ul>
+            <p class="muted">既有 DEV 驗收入口維持於 <a href="/dev">/dev</a>，待 Shared Identity Client、HTTPS 回呼與 Migration 010 核准套用後全面切換。</p>
+        }
+    </div>
+</div>
+
+@code {
+    [SupplyParameterFromQuery] public string? Notice { get; set; }
+}

@@ -1,0 +1,364 @@
+{
+  "runtimeSha": "3f37535be889f7de999bdd01de474bd1faa5c6a8",
+  "browser": "Installed Chrome / real forms / 1366x768 and 1920x1080 / 100%",
+  "route": "/work/95127c40-574a-4784-b10f-2c2215b8734d/7cca5cda-c9f6-43b7-abbd-ea03898088a6",
+  "checks": [
+    {
+      "name": "One page, one step, matching progress 1",
+      "status": "PASS"
+    },
+    {
+      "name": "One page, one step, matching progress 1",
+      "status": "PASS"
+    },
+    {
+      "name": "Requirement save keeps the first step",
+      "status": "PASS"
+    },
+    {
+      "name": "One page, one step, matching progress 2",
+      "status": "PASS"
+    },
+    {
+      "name": "PDF actual text read; image remains unrecognized",
+      "status": "PASS"
+    },
+    {
+      "name": "Image not presented as parsed by AI",
+      "status": "PASS"
+    },
+    {
+      "name": "One page, one step, matching progress 2",
+      "status": "PASS"
+    },
+    {
+      "name": "Saved short and unknown answers are not repeatedly asked",
+      "status": "PASS"
+    },
+    {
+      "name": "One page, one step, matching progress 3",
+      "status": "PASS"
+    },
+    {
+      "name": "One page, one step, matching progress 3",
+      "status": "PASS"
+    },
+    {
+      "name": "One page, one step, matching progress 2",
+      "status": "PASS"
+    },
+    {
+      "name": "One page, one step, matching progress 3",
+      "status": "PASS"
+    },
+    {
+      "name": "Previous and next preserve engineer-edited design draft",
+      "status": "PASS"
+    },
+    {
+      "name": "Local draft states limitations",
+      "status": "PASS"
+    },
+    {
+      "name": "One page, one step, matching progress 3",
+      "status": "PASS"
+    },
+    {
+      "name": "Saved cursor survives leaving, signing in again and returning",
+      "status": "PASS"
+    },
+    {
+      "name": "One page, one step, matching progress 4",
+      "status": "PASS"
+    },
+    {
+      "name": "One page, one step, matching progress 4",
+      "status": "PASS"
+    },
+    {
+      "name": "Engineering confirmation permits spec without independent design approval",
+      "status": "PASS"
+    },
+    {
+      "name": "Download is explicit engineering DEV basis",
+      "status": "PASS"
+    },
+    {
+      "name": "Development waiting code is reachable",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: code",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: code",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: report",
+      "status": "PASS"
+    },
+    {
+      "name": "Must-fix issue includes concrete redacted source evidence",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: report",
+      "status": "PASS"
+    },
+    {
+      "name": "Future closure page cannot expose an approval form",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: report",
+      "status": "PASS"
+    },
+    {
+      "name": "Report state resumes from backend",
+      "status": "PASS"
+    },
+    {
+      "name": "Code page does not stack review/acceptance forms",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: code",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: code",
+      "status": "PASS"
+    },
+    {
+      "name": "Rejected upload stays on submission page with an actionable error",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: code",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: report",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: report",
+      "status": "PASS"
+    },
+    {
+      "name": "Human return shows a correction path",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: code",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: report",
+      "status": "PASS"
+    },
+    {
+      "name": "Review binds engineer design and fixed source",
+      "status": "PASS"
+    },
+    {
+      "name": "Engineer has no final approval form",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: acceptance",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: acceptance",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: closure",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: closure",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: report",
+      "status": "PASS"
+    },
+    {
+      "name": "Final human return cannot silently become closure",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: code",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: report",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: acceptance",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: closure",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: closure",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: completed",
+      "status": "PASS"
+    },
+    {
+      "name": "DEV closure persists and has no editable source or approval form",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: completed",
+      "status": "PASS"
+    },
+    {
+      "name": "Closed case resumes for engineer without reopening approvals",
+      "status": "PASS"
+    },
+    {
+      "name": "Only current operation page: report",
+      "status": "PASS"
+    },
+    {
+      "name": "Wide screen has no horizontal overflow",
+      "status": "PASS"
+    },
+    {
+      "name": "Real AI readiness is explicitly unavailable",
+      "status": "PASS"
+    }
+  ],
+  "pass": 59,
+  "fail": 0,
+  "screenshots": [
+    {
+      "file": "01-requirement.png",
+      "originalName": "01-requirement.png",
+      "sha256": "4a42266f8548946340e6a8356046249909cc3529b0a6f91108d09e58a8395e58"
+    },
+    {
+      "file": "02-reading-questions.png",
+      "originalName": "02-reading-questions.png",
+      "sha256": "1a955bd3f0e02590ff24636516b4318e7f8cf752c74124b2de4726efdc1a568e"
+    },
+    {
+      "file": "03-local-draft.png",
+      "originalName": "03-local-draft.png",
+      "sha256": "177931c527ae1e28306659de9511fa9af83572f4f665b68b2f3c4d2247b71ffb"
+    },
+    {
+      "file": "04-engineer-confirm.png",
+      "originalName": "04-engineer-confirm.png",
+      "sha256": "9d27b423e5c92b6f8fd62db9799e144027c0927fe751380b743a5d6a3edf95bc"
+    },
+    {
+      "file": "04b-confirm-action.png",
+      "originalName": "04b-confirm-action.png",
+      "sha256": "cb56d0157356684089bb11c7451a7b9b293eb05188cb73e1edb690f2e1ab0855"
+    },
+    {
+      "file": "05-specification-ready.png",
+      "originalName": "05-specification-ready.png",
+      "sha256": "285a7b36e78c8f5f19ae3e2e412fb51828d5a102baa1407c17a38a47b80a6972"
+    },
+    {
+      "file": "05b-download-and-start.png",
+      "originalName": "05b-download-and-start.png",
+      "sha256": "6b050362639604d329bda0350cc40900bd746f5a26449974d457bdf260ceeab5"
+    },
+    {
+      "file": "06-development-submit.png",
+      "originalName": "06-development-submit.png",
+      "sha256": "5bde725c4d9808f701e5d1e9779122fc0f30173a4194f1014866a104e81f4c8d"
+    },
+    {
+      "file": "08-must-fix-report.png",
+      "originalName": "08-must-fix-report.png",
+      "sha256": "05862d792acac8ea1fd6d6d3e0a372b1415b73834f04c4e47e57490b9410519e"
+    },
+    {
+      "file": "09-corrected-source-report.png",
+      "originalName": "09-corrected-source-report.png",
+      "sha256": "e73604b8812ee9cb8b5752a9d54730bfcd6dc20e21ea364c004836b4221483a6"
+    },
+    {
+      "file": "10-quality-return.png",
+      "originalName": "10-quality-return.png",
+      "sha256": "7a8ce01d91ea7dcdbc78d13615732e9cc6836c84cad26e3ec3e7cadd1850a235"
+    },
+    {
+      "file": "11-resubmitted-report.png",
+      "originalName": "11-resubmitted-report.png",
+      "sha256": "5a6c81f806358a91a1ebb9ba69e2c0e6ef9d7de405e2a89f4fb861a445788bcb"
+    },
+    {
+      "file": "12-quality-confirm.png",
+      "originalName": "12-quality-confirm.png",
+      "sha256": "2fe75f220adf5e598421aa08071637b92c66dfb54681cd1ff456121ac24fdd07"
+    },
+    {
+      "file": "13-rd-acceptance.png",
+      "originalName": "13-rd-acceptance.png",
+      "sha256": "101ccc6f0f213ff3ac4e98362d1809522ff757963931a6c21f7821f069c48921"
+    },
+    {
+      "file": "14-final-human-return.png",
+      "originalName": "14-final-human-return.png",
+      "sha256": "a8ab3720936b287174fbfba203ade764a444a9faf4d14274cc20100f33f8a4db"
+    },
+    {
+      "file": "12-quality-confirm-2.png",
+      "originalName": "12-quality-confirm.png",
+      "sha256": "4c32acdb98d0255f20d331159f0ee82d946c845edf792759a2f87dc2cce79a28"
+    },
+    {
+      "file": "13-rd-acceptance-2.png",
+      "originalName": "13-rd-acceptance.png",
+      "sha256": "324bb4715b6e29c78c96cbc1ba767c626b6a16c16da19c2f90fa3c60605df401"
+    },
+    {
+      "file": "15-final-human-approval.png",
+      "originalName": "15-final-human-approval.png",
+      "sha256": "95b1d26a594e69742778d675f6c2446b0a652cf16321d89c6a8d185b9ae476dd"
+    },
+    {
+      "file": "16-dev-closed.png",
+      "originalName": "16-dev-closed.png",
+      "sha256": "fccb0b61c9dc8a9b75a464c49a80ca832a8b6913191199cfd84bd1e7dc252ab1"
+    },
+    {
+      "file": "17-final-report-history.png",
+      "originalName": "17-final-report-history.png",
+      "sha256": "0b88446d156c7793fa9f4119a7c9b4412af366595fc05b10db6e1af76cbea56d"
+    },
+    {
+      "file": "18-report-wide.png",
+      "originalName": "18-report-wide.png",
+      "sha256": "645c3beb3d3bfe32b9552bed41813a8481bd3ea976b122a9043d73d0a381621d"
+    }
+  ],
+  "finalRun": "d891a8d9-a8c0-46d7-b2a6-0c12393b85e8",
+  "closure": "9df531f1-2c75-4040-8799-a0cf54caa497",
+  "ui": "PASS",
+  "documentTextParsing": "PASS",
+  "imageSemantics": "BLOCKED",
+  "realAiDesign": "BLOCKED",
+  "realAiCodeReview": "BLOCKED",
+  "formalIdentityAndGovernance": "BLOCKED",
+  "testIdentities": "Explicit DEV only; synthetic records, not real human decisions",
+  "codeExecution": "NONE",
+  "companyPolicies": "D-01 through D-06 pending",
+  "provenance": "Precommit working-tree verification; runtime SHA is the starting commit identifier"
+}

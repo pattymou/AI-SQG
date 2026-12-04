@@ -1,0 +1,23 @@
+{
+    "otherProjects":  "Not read",
+    "localListeners":  [
+
+                       ],
+    "processes":  [
+
+                  ],
+    "installed":  [
+
+                  ],
+    "credentialValues":  "Not read or logged",
+    "authorization":  "NOT VERIFIED: no approved AI-SQG service profile supplied",
+    "companyDirectory":  "No authorized directory/endpoint supplied; not searched",
+    "environmentVariableNamesOnly":  [
+
+                                     ],
+    "networkProbe":  "NOT RUN",
+    "timeUtc":  "2026-12-02T02:00:09.1736895Z",
+    "services":  [
+
+                 ]
+}

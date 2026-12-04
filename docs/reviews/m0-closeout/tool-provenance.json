@@ -1,0 +1,37 @@
+{
+  "date": "2026-12-01",
+  "dotnet": {
+    "sdkVersion": "10.0.404",
+    "runtimeVersion": "10.0.15",
+    "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.404/dotnet-sdk-10.0.404-win-x64.zip",
+    "sha512": "330ddd2665b43cd2e428216a0d8ea1ac7bb19b5434fdc530e62010dc3b52823a620bf95489d628e1ed6f5122401793ee4887cca4a019122361a1231497f632ee",
+    "releaseDate": "2026-11-10",
+    "channelSupportPhase": "active",
+    "channelReleaseType": "lts",
+    "eolDate": "2028-11-14",
+    "downloadedBytes": 303618098,
+    "verifiedSha512": "330ddd2665b43cd2e428216a0d8ea1ac7bb19b5434fdc530e62010dc3b52823a620bf95489d628e1ed6f5122401793ee4887cca4a019122361a1231497f632ee",
+    "installedRelativePath": "artifacts/tools/dotnet10",
+    "durationSeconds": 61.92,
+    "registryChanged": false,
+    "globalPathChanged": false
+  },
+  "postgresql": {
+    "version": "18.7",
+    "distributionBuild": "18.7-2",
+    "sourcePage": "https://www.postgresql.org/download/windows/",
+    "vendorPage": "https://www.enterprisedb.com/download-postgresql-binaries",
+    "archiveUrl": "https://get.enterprisedb.com/postgresql/postgresql-18.7-2-windows-x64-binaries.zip",
+    "checksumUrl": "https://get.enterprisedb.com/postgresql/postgresql-18.7-2-windows-x64-binaries.zip.sha256",
+    "sha256": "74f3740a2e7844118857f297c2067d226f8f2b0652de96022ce54bb27cd60a79",
+    "downloadedBytes": 389514869,
+    "durationSeconds": 29.83,
+    "extractedComponents": [
+      "server/client binaries",
+      "runtime libraries",
+      "server share files"
+    ],
+    "additionalComponentsInstalled": false,
+    "binaryRoot": "artifacts/tools/postgresql18/pgsql/bin"
+  }
+}

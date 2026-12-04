@@ -1,0 +1,67 @@
+PASS Full SHA-1 is normalized
+PASS Full SHA-256 is accepted
+PASS Short commit rejected
+PASS Branch name rejected
+PASS Non-hex commit rejected
+PASS Missing commit rejected
+PASS Search default means not searched
+PASS No match requires complete fresh authorized scope
+PASS Evidence snapshot is detached from mutable source
+PASS Verified finding retains evidence
+PASS Verified finding without evidence rejected
+PASS Non-code finding with screenshot and no path is valid
+PASS Code evidence may omit line number
+PASS Nonpositive line rejected
+PASS Cross-project evidence rejected
+PASS Wrong finding evidence rejected
+PASS Insufficient information stays distinct from inference
+PASS AI or service identity cannot approve
+PASS Unauthenticated identity rejected
+PASS Invalid snapshot digest rejected
+PASS Empty approval target rejected
+PASS Decision binds exact target and digest
+PASS Every external adapter is disabled
+PASS Disabled adapter respects cancellation
+PASS Text-only intake requires no repository or diagram
+PASS First program can propose modules without existing assets
+PASS AI draft defaults to unconfirmed
+PASS Confirmed design freezes exact artifact/proposal snapshot
+PASS Submitter cannot self-approve
+PASS Unauthorized authenticated human rejected
+PASS Default production boundary denies every decision
+PASS Approval evidence cannot be directly constructed by client code
+PASS Frozen design and governance snapshots expose no public setters
+PASS Authenticated actor without subject identifier rejected
+PASS Rejected decision cannot issue a receipt
+PASS Evidence supports all seven categories without requiring code lines
+PASS Finding must identify an exact rule version
+PASS Controlled evidence path traversal rejected
+PASS Different design baseline cannot reuse approval
+PASS Different commit cannot reuse Gate 2 approval for Gate 3
+PASS Gate 2 requires fixed source
+PASS Gate 3 requires prior quality approval
+PASS Completed review cannot overwrite result
+PASS Completed review cannot be changed to failed
+PASS Resubmission preserves original and predecessor
+PASS Cross-case resubmission rejected
+PASS Concurrent completion records exactly one result
+PASS Failed search is not a no-match result
+PASS Unauthorized repository remains incomplete
+PASS Stale index cannot establish no similar capability
+PASS Empty search scope is not searched, not no-match
+PASS Unauthorized query result is rejected
+PASS New module is internal even when AI proposes sharing
+PASS Promotion cannot use a design approval
+PASS Promotion needs evidence
+PASS Cannot skip directly to formally shared
+PASS Only exact authorized promotions reach formally shared
+PASS Gate 3 approval is not a final release decision
+PASS Expired risk acceptance blocks release
+PASS Every unresolved risk requires acceptance
+PASS Independent final evidence works only for approved source and validity
+PASS Gate approver cannot perform final authorization
+PASS Final authorization requires all three linked gates
+PASS Major design difference requests design re-review
+PASS Completed adapter result needs controlled artifacts
+PASS Versioned adapter result retains provenance and evidence
+Core contracts: 66/66 passed.

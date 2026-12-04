@@ -1,0 +1,33 @@
+{
+  "results": [
+    {
+      "name": "Existing signed DEV cookie works after Host restart",
+      "status": "PASS"
+    },
+    {
+      "name": "Approved baseline versions and decision history survive Host restart",
+      "status": "PASS"
+    },
+    {
+      "name": "Protected attachment bytes survive Host restart",
+      "status": "PASS"
+    },
+    {
+      "name": "Audit events survive Host restart",
+      "status": "PASS"
+    },
+    {
+      "name": "44 tables, 115 FK, 67 triggers, 40 RLS and least privilege retained",
+      "status": "PASS"
+    }
+  ],
+  "pass": 5,
+  "fail": 0,
+  "inventory": {
+    "tables": 44,
+    "rlsTables": 40,
+    "foreignKeys": 115,
+    "triggers": 67
+  },
+  "realIdentityE2E": "BLOCKED"
+}

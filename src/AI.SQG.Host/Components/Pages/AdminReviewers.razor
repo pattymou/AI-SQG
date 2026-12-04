@@ -1,0 +1,196 @@
+@page "/admin/reviewers"
+@attribute [Microsoft.AspNetCore.Authorization.Authorize]
+@using AI.SQG.Governance.Domain
+@inject ICurrentActor Actor
+@inject IdentityRoleStore RoleStore
+
+<section class="card">
+    <div class="section-head">
+        <div>
+            <span class="step-kicker">系統治理與權限管理</span>
+            <h1 class="m-0">審核人員管理</h1>
+            <p class="m-0">僅具備正式授權的管理員（Shared Identity Admin 或 AI-SQG RoleAdmin）可操作。從已登入驗證的公司員工中指定或取消審核資格，保留職責分離與不可竄改異動紀錄。</p>
+        </div>
+    </div>
+
+    @if (!string.IsNullOrWhiteSpace(Notice))
+    {
+        <div class="banner info mb-18">@Notice</div>
+    }
+
+    @if (!IsAuthorizedAdmin)
+    {
+        <div class="banner danger">
+            <strong>權限不足（HTTP 403）</strong>：目前帳號不具備審核人員管理權限。系統不以帳號名稱判斷管理權限，必須經正式授權。
+        </div>
+    }
+    else
+    {
+        <div class="card mb-18">
+            <h2>搜尋已登入驗證的公司員工並指定資格</h2>
+            <form method="get" action="/admin/reviewers" class="filter-bar mb-18">
+                <label class="field m-0">
+                    <span class="field-label">搜尋公司帳號或姓名</span>
+                    <input type="text" name="q" value="@Query" placeholder="輸入員工帳號、姓名或 Email..." />
+                </label>
+                <button type="submit">搜尋員工</button>
+                @if (!string.IsNullOrWhiteSpace(Query))
+                {
+                    <a class="btn secondary" href="/admin/reviewers">顯示全部</a>
+                }
+            </form>
+
+            @if (Employees.Count == 0)
+            {
+                <div class="empty-box">
+                    <strong>尚無符合的已登入員工紀錄</strong>
+                    <p class="muted m-0">員工首次透過 CSIT／KM Shared Identity 登入 AI-SQG 後，系統會自動建立可指派的員工紀錄（預設無審核權限）。</p>
+                </div>
+            }
+            else
+            {
+                <div class="case-table case-table-5">
+                    <div class="case-table-head">
+                        <span>員工帳號與姓名</span>
+                        <span>目前資格</span>
+                        <span>最近登入</span>
+                        <span>指派審核職責與原因</span>
+                        <span>操作</span>
+                    </div>
+                    @foreach (var emp in Employees)
+                    {
+                        <div class="case-row">
+                            <div>
+                                <strong>@emp.Account</strong>
+                                <p class="case-sub">@emp.DisplayName @(string.IsNullOrWhiteSpace(emp.Email) ? "" : $"· {emp.Email}")</p>
+                            </div>
+                            <div>
+                                @if (emp.ActiveRoles.Length == 0)
+                                {
+                                    <span class="badge">一般員工</span>
+                                }
+                                else
+                                {
+                                    @foreach (var r in emp.ActiveRoles)
+                                    {
+                                        <span class="badge info">@IdentityRoleStore.RoleLabel(r)</span>
+                                    }
+                                }
+                            </div>
+                            <div class="case-time">@emp.LastSeenAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm")</div>
+                            <form id="grant-@emp.Account" method="post" action="/admin-actions/grant-role" class="inline-form">
+                                <AntiforgeryToken />
+                                <input type="hidden" name="subjectId" value="@emp.SubjectId" />
+                                <select name="role">
+                                    <option value="QualityReviewer">品質審核（Gate 1 / Gate 2）</option>
+                                    <option value="RdAcceptance">RD 驗收（Gate 3）</option>
+                                    <option value="ReleaseApprover">最終結案授權（不可與 Gate 審核並存）</option>
+                                    <option value="RoleAdmin">審核資格管理員（RoleAdmin）</option>
+                                </select>
+                                <input type="text" name="reason" placeholder="指派原因（必填）" required />
+                            </form>
+                            <div class="row-actions">
+                                <button type="submit" form="grant-@emp.Account" class="row-btn">指定資格</button>
+                            </div>
+                        </div>
+                    }
+                </div>
+            }
+        </div>
+
+        <div class="card mb-18">
+            <h2>目前審核與管理人員名單（@ActiveAssignments.Count 筆生效中）</h2>
+            @if (ActiveAssignments.Count == 0)
+            {
+                <p class="muted m-0">目前尚未指派任何審核人員。</p>
+            }
+            else
+            {
+                <div class="case-table case-table-5">
+                    <div class="case-table-head">
+                        <span>員工</span>
+                        <span>指派職責</span>
+                        <span>生效時間</span>
+                        <span>設定者與指派原因</span>
+                        <span>取消資格</span>
+                    </div>
+                    @foreach (var a in ActiveAssignments)
+                    {
+                        <div class="case-row">
+                            <div>
+                                <strong>@a.Account</strong>
+                                <p class="case-sub">@a.DisplayName</p>
+                            </div>
+                            <div><span class="badge info">@IdentityRoleStore.RoleLabel(a.Role)</span></div>
+                            <div class="case-time">@a.AssignedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm")</div>
+                            <div class="case-next">由 @a.AssignedByAccount 指派：@a.Reason</div>
+                            <div class="row-actions">
+                                <details class="inline-del">
+                                    <summary>取消</summary>
+                                    <div class="inline-del-pop">
+                                        <form method="post" action="/admin-actions/revoke-role">
+                                            <AntiforgeryToken />
+                                            <input type="hidden" name="subjectId" value="@a.SubjectId" />
+                                            <input type="hidden" name="role" value="@a.Role" />
+                                            <input type="text" name="reason" placeholder="取消原因" required />
+                                            <button type="submit" class="danger-solid">確認取消</button>
+                                        </form>
+                                    </div>
+                                </details>
+                            </div>
+                        </div>
+                    }
+                </div>
+            }
+        </div>
+
+        <div class="card">
+            <h2>權限異動稽核歷史（Append-Only 不可竄改）</h2>
+            @if (History.Count == 0)
+            {
+                <p class="muted m-0">尚無權限異動紀錄。</p>
+            }
+            else
+            {
+                <div class="case-table case-table-5">
+                    <div class="case-table-head">
+                        <span>異動時間</span>
+                        <span>動作</span>
+                        <span>對象帳號</span>
+                        <span>職責</span>
+                        <span>設定者與原因</span>
+                    </div>
+                    @foreach (var h in History)
+                    {
+                        <div class="case-row">
+                            <div class="case-time">@h.RecordedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")</div>
+                            <div><span class="badge @(h.Action == "Granted" ? "ok" : "danger")">@(h.Action == "Granted" ? "指派" : "取消")</span></div>
+                            <div><strong>@h.Account</strong> <span class="muted">(@h.DisplayName)</span></div>
+                            <div>@IdentityRoleStore.RoleLabel(h.Role)</div>
+                            <div class="case-next">@h.ActorAccount：@h.Reason</div>
+                        </div>
+                    }
+                </div>
+            }
+        </div>
+    }
+</section>
+
+@code {
+    [SupplyParameterFromQuery(Name = "q")] public string? Query { get; set; }
+    [SupplyParameterFromQuery] public string? Notice { get; set; }
+
+    private bool IsAuthorizedAdmin;
+    private IReadOnlyList<VerifiedEmployeeRow> Employees = [];
+    private IReadOnlyList<IdentityRoleAssignment> ActiveAssignments = [];
+    private IReadOnlyList<IdentityRoleHistoryEntry> History = [];
+
+    protected override void OnInitialized()
+    {
+        IsAuthorizedAdmin = RoleStore.CanManageRoles(Actor.Principal, Actor.Subject);
+        if (!IsAuthorizedAdmin) return;
+        Employees = RoleStore.ListVerifiedEmployees(Query);
+        ActiveAssignments = RoleStore.ListActiveAssignments();
+        History = RoleStore.ListHistory(100);
+    }
+}

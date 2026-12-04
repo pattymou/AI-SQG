@@ -1,0 +1,125 @@
+{
+  "review_date": "2026-11-30",
+  "timezone": "Asia/Taipei",
+  "code_baseline": "d37ad81eed217efd6a4080b70aecb335ac3689ad",
+  "document_state": "Submitted planning drafts; not human approved",
+  "sources": [
+    {
+      "path": "docs/planning/AI-SQG_功能需求規格書_v0.2.docx",
+      "bytes": 47671,
+      "sha256": "d7633f31d03f66ebe62edf46c8c6713e439552fe03c9f5871506bda9aa9ca2f7",
+      "status": "readable",
+      "unchanged_since_extraction": true,
+      "text_snapshot": "docs/reviews/phase0/planning-text/AI-SQG_功能需求規格書_v0.2.txt",
+      "text_sha256": "fe7f7f0920fdda38204815af9573a20856918ec08a77c61ad6da187d9f002ea5",
+      "method": "OOXML paragraphs, tables, headers, footers; ZIP and all XML parts parsed",
+      "lf_normalized_sha256": "d7633f31d03f66ebe62edf46c8c6713e439552fe03c9f5871506bda9aa9ca2f7",
+      "text_lf_normalized_sha256": "fe7f7f0920fdda38204815af9573a20856918ec08a77c61ad6da187d9f002ea5",
+      "text_normalization": "Trailing whitespace removed; LF line endings; extraction line numbers retained"
+    },
+    {
+      "path": "docs/planning/AI-SQG_審核規範與驗收基準_v0.2.docx",
+      "bytes": 46880,
+      "sha256": "862baa993d06e53e18e7cc370d48a049148e94019564b0523f93e6c60c8016cb",
+      "status": "readable",
+      "unchanged_since_extraction": true,
+      "text_snapshot": "docs/reviews/phase0/planning-text/AI-SQG_審核規範與驗收基準_v0.2.txt",
+      "text_sha256": "1de3618f6dd2383542e9aef834bd83b4bf525cdf0432351931cd03c354750567",
+      "method": "OOXML paragraphs, tables, headers, footers; ZIP and all XML parts parsed",
+      "lf_normalized_sha256": "862baa993d06e53e18e7cc370d48a049148e94019564b0523f93e6c60c8016cb",
+      "text_lf_normalized_sha256": "1de3618f6dd2383542e9aef834bd83b4bf525cdf0432351931cd03c354750567",
+      "text_normalization": "Trailing whitespace removed; LF line endings; extraction line numbers retained"
+    },
+    {
+      "path": "docs/planning/AI-SQG_專案工作規劃書_v0.2.docx",
+      "bytes": 49039,
+      "sha256": "95213879a1bdc9f2625ddfe73fb3ac8485db5177c350267c3c863fa2a22ac7e9",
+      "status": "readable",
+      "unchanged_since_extraction": true,
+      "text_snapshot": "docs/reviews/phase0/planning-text/AI-SQG_專案工作規劃書_v0.2.txt",
+      "text_sha256": "4b4162bda2109760f94c69476b8989e6d18ecaa90c2e39f3ba93ad4275cae5e1",
+      "method": "OOXML paragraphs, tables, headers, footers; ZIP and all XML parts parsed",
+      "lf_normalized_sha256": "95213879a1bdc9f2625ddfe73fb3ac8485db5177c350267c3c863fa2a22ac7e9",
+      "text_lf_normalized_sha256": "4b4162bda2109760f94c69476b8989e6d18ecaa90c2e39f3ba93ad4275cae5e1",
+      "text_normalization": "Trailing whitespace removed; LF line endings; extraction line numbers retained"
+    },
+    {
+      "path": "docs/planning/AI-SQG_工作追蹤與20週時程_v0.2.xlsx",
+      "bytes": 23065,
+      "sha256": "2a8446067c02413a8abd209f0024ca04913b9b4c2aa19bcee414aaeb226e295e",
+      "status": "readable",
+      "unchanged_since_extraction": true,
+      "text_snapshot": "docs/reviews/phase0/planning-text/AI-SQG_工作追蹤與20週時程_v0.2.txt",
+      "text_sha256": "5b84e54f83237e766c4bbb44a353bf84afc347d8bb508652c910b285e054f932",
+      "method": "All 5 sheets, nonempty cell coordinates/values, 4 formulas and cached values; raw OOXML extensions inspected",
+      "lf_normalized_sha256": "2a8446067c02413a8abd209f0024ca04913b9b4c2aa19bcee414aaeb226e295e",
+      "text_lf_normalized_sha256": "5b84e54f83237e766c4bbb44a353bf84afc347d8bb508652c910b285e054f932",
+      "text_normalization": "Trailing whitespace removed; LF line endings; extraction line numbers retained"
+    },
+    {
+      "path": "docs/planning/AI-SQG_業務流程圖_v0.3.png",
+      "bytes": 384779,
+      "sha256": "d1c7105d6ebdcb6700b04a623a59dea5a9f1f106812683bf2d2ea518cd6b1555",
+      "status": "readable",
+      "unchanged_since_extraction": true,
+      "dimensions": [
+        2300,
+        1390
+      ],
+      "method": "Local visual inspection plus PNG signature/dimensions/chunk inspection",
+      "lf_normalized_sha256": "d1c7105d6ebdcb6700b04a623a59dea5a9f1f106812683bf2d2ea518cd6b1555"
+    },
+    {
+      "path": "docs/planning/AI-SQG_業務流程圖_v0.3.svg",
+      "bytes": 16654,
+      "sha256": "16a5d35efa6017dc6d5c51ddd5a6f38fd13e6ae62b030e91a18484f7e13c788c",
+      "status": "readable",
+      "unchanged_since_extraction": true,
+      "text_snapshot": "docs/reviews/phase0/planning-text/AI-SQG_業務流程圖_v0.3.txt",
+      "text_sha256": "17331d9ddb265ffa68c39caf36c36c161bd59e5278c072581ad691fd0a133b4f",
+      "method": "XML text nodes; corresponding PNG visually inspected",
+      "lf_normalized_sha256": "16a5d35efa6017dc6d5c51ddd5a6f38fd13e6ae62b030e91a18484f7e13c788c",
+      "text_lf_normalized_sha256": "17331d9ddb265ffa68c39caf36c36c161bd59e5278c072581ad691fd0a133b4f",
+      "text_normalization": "Trailing whitespace removed; LF line endings; extraction line numbers retained"
+    },
+    {
+      "path": "docs/planning/AI-SQG_版本修訂說明_v0.2.md",
+      "bytes": 1841,
+      "sha256": "95986cad0d03323dd985c051be1a8f691af06329a272c3071cf4bbe2a7107f91",
+      "status": "readable",
+      "unchanged_since_extraction": true,
+      "text_snapshot": "docs/reviews/phase0/planning-text/AI-SQG_版本修訂說明_v0.2.txt",
+      "text_sha256": "483fb1c94847a7ecd1f4b295e20fd8e5d31b55f4de68d699bfab6b13abb21e1c",
+      "method": "UTF-8 source",
+      "lf_normalized_sha256": "95986cad0d03323dd985c051be1a8f691af06329a272c3071cf4bbe2a7107f91",
+      "text_lf_normalized_sha256": "483fb1c94847a7ecd1f4b295e20fd8e5d31b55f4de68d699bfab6b13abb21e1c",
+      "text_normalization": "Trailing whitespace removed; LF line endings; extraction line numbers retained"
+    },
+    {
+      "path": "docs/planning/AI-SQG_系統架構圖_v0.3.png",
+      "bytes": 539376,
+      "sha256": "99ad42faf18eec20dda1631c3d0e486e5f1e4adbc976c436ebe25afa5143ee98",
+      "status": "readable",
+      "unchanged_since_extraction": true,
+      "dimensions": [
+        2300,
+        1370
+      ],
+      "method": "Local visual inspection plus PNG signature/dimensions/chunk inspection",
+      "lf_normalized_sha256": "99ad42faf18eec20dda1631c3d0e486e5f1e4adbc976c436ebe25afa5143ee98"
+    },
+    {
+      "path": "docs/planning/AI-SQG_系統架構圖_v0.3.svg",
+      "bytes": 24594,
+      "sha256": "7aa631592632b0649b7632d962a85e54cea61159825fc0da11b90448fdf524c9",
+      "status": "readable",
+      "unchanged_since_extraction": true,
+      "text_snapshot": "docs/reviews/phase0/planning-text/AI-SQG_系統架構圖_v0.3.txt",
+      "text_sha256": "486b23885ffa070716ff79e001312091b412562e3abbfc2b30ac48eab92aebe7",
+      "method": "XML text nodes; corresponding PNG visually inspected",
+      "lf_normalized_sha256": "7aa631592632b0649b7632d962a85e54cea61159825fc0da11b90448fdf524c9",
+      "text_lf_normalized_sha256": "486b23885ffa070716ff79e001312091b412562e3abbfc2b30ac48eab92aebe7",
+      "text_normalization": "Trailing whitespace removed; LF line endings; extraction line numbers retained"
+    }
+  ]
+}

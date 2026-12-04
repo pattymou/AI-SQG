@@ -1,0 +1,36 @@
+@page "/advanced"
+@attribute [Authorize]
+@inject ProjectCatalog Catalog
+
+<a class="back-link" href="/">← 返回工作台</a>
+<div class="page-head">
+    <div>
+        <span class="step-kicker">進階管理</span>
+        <h1>專案目錄與審核管理</h1>
+        <p>供維護專案設定、既有軟體能力目錄及進階查閱使用；一般開發與程式審查請直接由工作台操作。</p>
+    </div>
+    <a class="btn secondary" href="/dev">切換測試身分</a>
+</div>
+
+<section class="card">
+    <div class="card-head">
+        <h2>已授權專案與能力目錄（@Projects.Count 筆）</h2>
+        <span class="muted">顯示最新 20 筆</span>
+    </div>
+    <div class="case-table">
+        @foreach (var p in Projects.Take(20))
+        {
+            <a class="case-row" href="/projects/@p.Id">
+                <div><span class="case-title">@p.Name</span></div>
+                <div><span class="badge">專案目錄</span></div>
+                <div class="case-next">專案設定、能力登錄與授權範圍查詢</div>
+                <div class="case-go">進入管理 →</div>
+            </a>
+        }
+    </div>
+</section>
+
+@code {
+    private IReadOnlyList<ProjectView> Projects = [];
+    protected override void OnInitialized() => Projects = Catalog.List();
+}

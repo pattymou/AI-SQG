@@ -1,0 +1,143 @@
+{
+  "database": "ai_sqg_phase1_dev",
+  "project": "f5f3c111-b52c-45e8-8cd3-f94d1dfabb96",
+  "intake": "3619e0ca-30a3-4d26-9d85-1fc337ed69ce",
+  "approvedVersion": "66fa3d95-35fd-43d9-848b-956b81ccf051",
+  "parallelIntake": "1796f500-0a2d-48c5-914c-d9c6ef7b17dd",
+  "results": [
+    {
+      "name": "Anonymous API access denied",
+      "status": "PASS"
+    },
+    {
+      "name": "CSRF required for state changes",
+      "status": "PASS"
+    },
+    {
+      "name": "Independent DB identities preserve project read isolation",
+      "status": "PASS"
+    },
+    {
+      "name": "Unauthorized search does not become no-match",
+      "status": "PASS"
+    },
+    {
+      "name": "Unregistered repository scope is incomplete, not no-match",
+      "status": "PASS"
+    },
+    {
+      "name": "Text-only intake creates persistent design draft without Repository",
+      "status": "PASS"
+    },
+    {
+      "name": "Intake access in another project denied",
+      "status": "PASS"
+    },
+    {
+      "name": "No modules means no submission",
+      "status": "PASS"
+    },
+    {
+      "name": "Explicit AI test double proposes modules and never approves",
+      "status": "PASS"
+    },
+    {
+      "name": "Cannot propose a formally shared module directly",
+      "status": "PASS"
+    },
+    {
+      "name": "Attachment upload uses real multipart UI route",
+      "status": "PASS"
+    },
+    {
+      "name": "Attachment update retains a predecessor",
+      "status": "PASS"
+    },
+    {
+      "name": "Historical attachment remains downloadable",
+      "status": "PASS"
+    },
+    {
+      "name": "Unauthorized attachment download denied",
+      "status": "PASS"
+    },
+    {
+      "name": "Executable attachment is rejected",
+      "status": "PASS"
+    },
+    {
+      "name": "Blazor encodes requirements and renders real form controls",
+      "status": "PASS"
+    },
+    {
+      "name": "Engineer cannot approve even with spoofed request identity",
+      "status": "PASS"
+    },
+    {
+      "name": "Wrong submitted design version denied",
+      "status": "PASS"
+    },
+    {
+      "name": "Human return preserves decision and unapproved version",
+      "status": "PASS"
+    },
+    {
+      "name": "Old version cannot reuse approval after resubmission",
+      "status": "PASS"
+    },
+    {
+      "name": "Independent reviewer freezes exact resubmitted baseline",
+      "status": "PASS"
+    },
+    {
+      "name": "Approved draft cannot be changed",
+      "status": "PASS"
+    },
+    {
+      "name": "Duplicate human approval rejected",
+      "status": "PASS"
+    },
+    {
+      "name": "Real audit history includes return resubmit and approval",
+      "status": "PASS"
+    },
+    {
+      "name": "Authorized cross-project capability lookup",
+      "status": "PASS"
+    },
+    {
+      "name": "Explicit scoped zero-match search persists",
+      "status": "PASS"
+    },
+    {
+      "name": "Engineer has no raw approval write privilege",
+      "status": "PASS"
+    },
+    {
+      "name": "Reviewer has no final release write privilege",
+      "status": "PASS"
+    },
+    {
+      "name": "Application identity cannot overwrite historical decisions",
+      "status": "PASS"
+    },
+    {
+      "name": "Submitted design snapshot membership is sealed",
+      "status": "PASS"
+    },
+    {
+      "name": "Forged cross-project artifact locator is denied before file access",
+      "status": "PASS"
+    },
+    {
+      "name": "Concurrent human decisions freeze once and reject stale version",
+      "status": "PASS"
+    }
+  ],
+  "pass": 32,
+  "fail": 0,
+  "realOidc": "BLOCKED",
+  "realAi": "Not configured; deterministic test double only",
+  "m0E2EBlocked": 4,
+  "companyDecisions": "D-01 through D-06 pending"
+}

@@ -1,0 +1,64 @@
+{
+  "pass": 13,
+  "fail": 0,
+  "results": [
+    {
+      "name": "All three exact Owner answers persist",
+      "status": "PASS"
+    },
+    {
+      "name": "Four-character users and three-character unknown answer are not reasked",
+      "status": "PASS"
+    },
+    {
+      "name": "Unknown outcome is retained as pending",
+      "status": "PASS"
+    },
+    {
+      "name": "Incomplete KM information can enter an initial draft",
+      "status": "PASS"
+    },
+    {
+      "name": "Draft explicitly identifies local rules, uncertainty and pending facts",
+      "status": "PASS"
+    },
+    {
+      "name": "Initial draft never approves or submits itself",
+      "status": "PASS"
+    },
+    {
+      "name": "Unresolved validation still blocks formal confirmation and submission",
+      "status": "PASS"
+    },
+    {
+      "name": "All four uncertainty answers save without repeated questions",
+      "status": "PASS"
+    },
+    {
+      "name": "Returning preserves exact answers and the draft step",
+      "status": "PASS"
+    },
+    {
+      "name": "Viewing an unchanged draft preserves edits and selected modules",
+      "status": "PASS"
+    },
+    {
+      "name": "Cross-project unauthorized access remains denied",
+      "status": "PASS"
+    },
+    {
+      "name": "Basic text alone can draft without pretending documents were read",
+      "status": "PASS"
+    },
+    {
+      "name": "Unparsed source and missing facts cannot reach formal review",
+      "status": "PASS"
+    }
+  ],
+  "ownerCase": {
+    "project": "1793014e-efb1-4a8e-8d7e-36b212eeb874",
+    "intake": "da1d8fdb-6cfa-419e-babe-e92489298852"
+  },
+  "realAi": "NOT ENABLED",
+  "formalApproval": "NOT GRANTED"
+}

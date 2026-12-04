@@ -1,0 +1,22 @@
+flowchart TD
+    I["Requirement Intake: 僅文字即可"] --> A["AI 釐清 / 首案模組化 / RD 流程建議"]
+    A --> S["記錄搜尋範圍 / 授權 / 索引版本 / 新鮮度"]
+    S --> E["已驗證 / 推測 / 資訊不足分開；不可查不等於無相似"]
+    E --> V["DesignArtifact + ModuleProposal / 工程師確認版本"]
+    V --> H1{"Gate 1 授權人工審核"}
+    H1 -->|"退回 / 新草案版本"| A
+    H1 -->|"批准並凍結"| B["DesignBaseline / ApprovalReceipt"]
+    B --> G2["Gate 2 固定 Commit / RuleVersion / 前置 Gate1 批准"]
+    G2 --> C{"DesignConformance"}
+    C -->|"重大偏離 / DesignChangeRequest"| A
+    C -->|"符合 / 補證據後重跑"| H2{"Gate 2 人工品質決策"}
+    H2 -->|"退回: 新 Commit 或新 Run"| G2
+    H2 --> G3["Gate 3 獨立 RD 驗收 / 固定同來源及基準"]
+    G3 --> H3{"RD 人工驗收"}
+    H3 -->|"僅補操作證據: 新 Run"| G3
+    H3 -->|"改程式: 新 Commit"| G2
+    H3 -->|"需求或架構改動"| A
+    H3 -->|"通過不代表放行"| F{"FinalReleaseDecision / 獨立最終人工"}
+    F --> R["核對三 Gate 鏈 / 未解風險 / 有效 RiskAcceptance"]
+    R -->|"到期 / 撤銷 / 版本不符 / 未授權"| HOLD["不得使用放行證據 / 回受影響關卡"]
+    R -->|"全部有效"| X["核准證據交既有發布程序 / 平台不部署"]

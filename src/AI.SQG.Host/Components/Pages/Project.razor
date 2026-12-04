@@ -1,0 +1,24 @@
+@page "/projects/{ProjectId:guid}"
+@attribute [Authorize]
+@inject ProjectCatalog Catalog
+@inject Gate1Workflow Gate
+@inject ICurrentActor Actor
+@inject IdentityRoleStore RoleStore
+<a href="/">← 專案</a><h1>@Name</h1>
+@if(Error is not null){<p class="error">@Error</p>}else{
+@if(RoleStore.IsEngineerActor(Actor)) {
+<section><h2>文字需求建立設計案件</h2><p>不需要 Repository、架構圖或既有程式。</p><form method="post" action="/actions/intake"><AntiforgeryToken /><input type="hidden" name="project" value="@ProjectId" /><label>需求內容<textarea name="text" required rows="5"></textarea></label><button>建立需求草案</button></form></section>
+<details><summary>管理專案名稱</summary><form method="post" action="/actions/rename"><AntiforgeryToken /><input type="hidden" name="project" value="@ProjectId" /><input name="name" value="@Name" required /><button>儲存名稱</button></form></details>
+<details><summary>登錄既有軟體能力</summary><p>只登錄內部能力，不會直接晉升正式共用。</p><form method="post" action="/actions/capability"><AntiforgeryToken /><input type="hidden" name="project" value="@ProjectId" /><label>能力名稱<input name="name" required /></label><label>版本<input name="version" required /></label><label>責任／維護說明<input name="responsibility" required /></label><label>介面契約<textarea name="contract" required></textarea></label><button>登錄內部能力</button></form></details>
+}
+<section><h2>Gate 1 案件</h2>@foreach(var c in Cases){<article><strong>@c.State</strong><p><a href="/design/@ProjectId/@c.Intake">@c.Text</a></p><small>操作版本 @c.RowVersion</small></article>}</section>
+<section><h2>授權能力目錄查詢</h2><p>僅查已登錄的 DEV 即時目錄；零命中不代表企業沒有相似功能。</p><form method="get"><label>關鍵字<input name="q" value="@Query" /></label><fieldset><legend>查詢範圍（僅顯示已授權專案）</legend>@foreach(var p in VisibleProjects){<label><input type="checkbox" name="source" value="@p.Id" checked="@(SelectedSources.Contains(p.Id))" />@p.Name</label>}</fieldset><button>查詢所選範圍</button></form>
+@if(Search is not null){<p>@Search.Conclusion｜@Search.Method</p>@foreach(var m in Search.Matches){<article>@m.Name｜@m.Version｜@m.ProjectName<small>@m.Digest</small></article>}}</section>}
+@code {
+ [Parameter]public Guid ProjectId{get;set;}
+ [SupplyParameterFromQuery(Name="q")]public string? Query{get;set;}
+ [SupplyParameterFromQuery(Name="source")]public Guid[]? Sources{get;set;}
+ private IReadOnlyList<ProjectView> VisibleProjects=[];private Guid[] SelectedSources=>Sources is {Length:>0}?Sources:[ProjectId];
+ private string Name="";private string? Error;private IReadOnlyList<CaseSummary> Cases=[];private SearchView? Search;
+ protected override void OnParametersSet(){try{VisibleProjects=Catalog.List();Name=VisibleProjects.Single(p=>p.Id==ProjectId).Name;Cases=Gate.List(ProjectId);if(!string.IsNullOrWhiteSpace(Query))Search=Catalog.Search(ProjectId,Query,SelectedSources);}catch(Exception e)when(e is UnauthorizedAccessException or InvalidOperationException){Error="專案不存在或未獲授權。";}}
+}

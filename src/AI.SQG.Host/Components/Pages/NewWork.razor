@@ -1,0 +1,88 @@
+@page "/work/new"
+@attribute [Authorize]
+@inject ICurrentActor Actor
+@inject IdentityRoleStore RoleStore
+@inject Microsoft.AspNetCore.Http.IHttpContextAccessor HttpContextAccessor
+
+<a class="back-link" href="/">← 返回工作台</a>
+<div class="page-head">
+    <div>
+        <span class="step-kicker">步驟 1 / 4 · 建立開發案件</span>
+        <h1>你想開發什麼程式？</h1>
+        <p>用平常工作的語言寫下需求即可；不需要先畫好系統架構圖，下一步可直接上傳現有文件或流程圖。</p>
+    </div>
+</div>
+
+@if (!string.IsNullOrEmpty(Notice))
+{
+    <div class="banner amber" role="alert">@Notice</div>
+}
+
+@if (!RoleStore.IsEngineerActor(Actor))
+{
+    <div class="card">
+        <div class="banner amber">
+            <strong>目前身分為「@WorkbenchLabels.Subject(Actor.Subject)」</strong>
+            <p>建立新開發案件需要由「一般工程師」角色操作。</p>
+        </div>
+        <a class="btn" href="/dev">切換為一般工程師 →</a>
+        <a class="btn secondary" href="/">返回工作台</a>
+    </div>
+}
+else
+{
+    <form method="post" action="/work-actions/start">
+        <AntiforgeryToken />
+        <div class="card">
+            <label class="field">
+                <span class="field-label">
+                    案件名稱
+                    <span class="field-hint">選填，空白時會自動以需求摘要命名</span>
+                </span>
+                <input name="name" maxlength="200" value="@DraftName" placeholder="例如：量測 CSV 自動檢查與日報彙整工具" />
+            </label>
+
+            <label class="field">
+                <span class="field-label">
+                    功能需求說明
+                    <span class="field-hint">必填，描述誰要用、輸入什麼、想得到什麼結果</span>
+                </span>
+                <textarea name="text" required rows="7" placeholder="例如：測試工程師每天會產出多份 CSV 量測檔，希望自動檢查欄位格式、標出異常數值，並產出統一 Excel 彙整表，減少人工複製貼上錯誤。">@DraftText</textarea>
+            </label>
+
+            <div class="banner info">
+                <strong>小提示：寫到哪些重點，AI 設計建議會更準確？</strong>
+                <p>1. 誰會操作、目前人工流程卡在哪裡？　2. 輸入檔案／設備與預期產出是什麼？　3. 若尚有未確定項目也沒關係，下一步可標註為「待確認」。</p>
+            </div>
+        </div>
+
+        <div class="step-footer">
+            <div class="step-footer-left">
+                <a class="btn secondary" href="/">← 返回工作台</a>
+            </div>
+            <div class="step-footer-right">
+                <button type="submit">建立案件，下一步上傳文件與流程圖 →</button>
+            </div>
+        </div>
+    </form>
+}
+
+@code {
+    [SupplyParameterFromQuery(Name = "notice")] public string? Notice { get; set; }
+    private string DraftName = "";
+    private string DraftText = "";
+
+    protected override void OnInitialized()
+    {
+        var raw = HttpContextAccessor.HttpContext?.Request.Cookies["AI-SQG.DRAFT.START"];
+        if (string.IsNullOrWhiteSpace(raw)) return;
+        try
+        {
+            var json = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(raw));
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("name", out var n) && n.ValueKind == System.Text.Json.JsonValueKind.String) DraftName = n.GetString() ?? "";
+            if (doc.RootElement.TryGetProperty("text", out var t) && t.ValueKind == System.Text.Json.JsonValueKind.String) DraftText = t.GetString() ?? "";
+        }
+        catch { }
+    }
+}

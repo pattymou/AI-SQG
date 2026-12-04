@@ -1,0 +1,29 @@
+stateDiagram-v2
+    direction LR
+    [*] --> Draft
+    state "舊DEV待開發前審核" as LegacyPending
+    LegacyPending --> Draft: 原工程師撤回至步驟2，保留原送審版本
+    state "需求與文件／步驟1" as Input
+    state "實際讀取與補充／步驟2" as Read
+    state "本機規則初稿／步驟3（真實AI未啟用）" as DraftDesign
+    state "工程師確認與下載／步驟4" as Confirm
+    state Draft {
+        [*] --> Input
+        Input --> Read: 保存需求／選填附件
+        Read --> DraftDesign: 未知保留待確認
+        DraftDesign --> Read: 返回補充
+        DraftDesign --> Confirm: 保存設計與分工
+        Confirm --> DraftDesign: 返回編修
+    }
+    Draft --> EngineerConfirmed: 工程師確認／不可覆寫版本，非公司核准
+    EngineerConfirmed --> Developing: 下載規格／開始DEV開發
+    Developing --> CodeReview: 固定確認版本及來源提交
+    CodeReview --> Developing: 必修／資訊不足／退回，新增來源版本
+    CodeReview --> ChangesRequested: 重大設計偏離
+    ChangesRequested --> Draft: 修訂與新版本，不覆寫舊基準
+    CodeReview --> RDAcceptance: 授權人工品質覆核（AI尚未接入）
+    RDAcceptance --> Developing: RD退回，舊品質核准不沿用
+    RDAcceptance --> FinalHuman: 同來源RD驗收通過
+    FinalHuman --> Developing: 人工退回／修改重送
+    FinalHuman --> ClosedDEV: 獨立授權人工／有效風險／完整版本鏈
+    ClosedDEV --> [*]: DEV結案，不部署Production

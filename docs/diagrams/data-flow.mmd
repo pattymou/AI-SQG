@@ -1,0 +1,17 @@
+flowchart LR
+    I["文字需求 Intake / 無 Repo 無圖"] --> P["AI 草稿與 ModuleProposal"]
+    P --> E["工程師確認 / 追加 Artifact 版本"]
+    E --> B["可信人工批准 / Freeze DesignBaseline"]
+    B --> G2["Gate 2: 固定 Commit / 規則版本 / 前置批准"]
+    G2 --> CF["DesignConformance / 證據確信分級"]
+    CF -->|"重大偏離 / DesignChangeRequest"| P
+    CF --> G3["Gate 3: 獨立 RD / 安全步驟 / 復原"]
+    G3 --> F["最終人工決策: 三 Gate + 風險期限"]
+    F --> X["只交付證據給既有發布程序"]
+    X --> USE["使用時核對預期Scope / 伺服器時間 / 撤銷"]
+    USE --> DENY["失效則拒絕；真實身分整合仍BLOCKED"]
+    DB["DEV補件：40表RLS / Gate鏈 / 專案交易鎖"] -.-> F
+    S["Catalog SearchAttempt / 各 Repo 授權與索引新鮮度"] --> P
+    F --> U["受控能力索引快照 / 晉升事件"]
+    U --> S
+    A["AI / Git / Test / Security: Disabled"] -. "版本化輸入輸出 / 受控 Artifact" .-> P

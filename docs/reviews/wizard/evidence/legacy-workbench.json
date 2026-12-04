@@ -1,0 +1,185 @@
+{
+  "results": [
+    {
+      "name": "Engineer home is task-oriented with four actual entry points",
+      "status": "PASS"
+    },
+    {
+      "name": "Project and first text-only requirement created in one operation",
+      "status": "PASS"
+    },
+    {
+      "name": "Unauthorized project work view denied",
+      "status": "PASS"
+    },
+    {
+      "name": "Premature closure without approved design denied",
+      "status": "PASS"
+    },
+    {
+      "name": "Text-only preflight covers seven evidence-linked topics without claiming AI",
+      "status": "PASS"
+    },
+    {
+      "name": "Changed attachment makes old design preparation stale",
+      "status": "PASS"
+    },
+    {
+      "name": "Requirement revision is persistent and can be reanalyzed",
+      "status": "PASS"
+    },
+    {
+      "name": "AI and engineering submission do not approve design",
+      "status": "PASS"
+    },
+    {
+      "name": "Engineer cannot approve own design",
+      "status": "PASS"
+    },
+    {
+      "name": "Human design return produces actionable task",
+      "status": "PASS"
+    },
+    {
+      "name": "Design resubmission creates a new version",
+      "status": "PASS"
+    },
+    {
+      "name": "Approved design moves engineering task to complete-code submission",
+      "status": "PASS"
+    },
+    {
+      "name": "Approved development document can be obtained",
+      "status": "PASS"
+    },
+    {
+      "name": "Wrong design baseline cannot receive code",
+      "status": "PASS"
+    },
+    {
+      "name": "Git reference is saved but unavailable source is not pretended reviewed",
+      "status": "PASS"
+    },
+    {
+      "name": "Git source lacking contents cannot obtain quality approval",
+      "status": "PASS"
+    },
+    {
+      "name": "Documentation-only ZIP cannot be treated as reviewed program source",
+      "status": "PASS"
+    },
+    {
+      "name": "Unsafe ZIP path rejected without extraction",
+      "status": "PASS"
+    },
+    {
+      "name": "Unregistered identities cannot submit source into another project",
+      "status": "PASS"
+    },
+    {
+      "name": "Static issue has redacted evidence, severity, certainty and improvement",
+      "status": "PASS"
+    },
+    {
+      "name": "Corrections create a new immutable source review version",
+      "status": "PASS"
+    },
+    {
+      "name": "Uploaded Python is never executed by inspection",
+      "status": "PASS"
+    },
+    {
+      "name": "Human quality return is visible and enables resubmission",
+      "status": "PASS"
+    },
+    {
+      "name": "Prior review run cannot approve resubmitted code",
+      "status": "PASS"
+    },
+    {
+      "name": "Human quality confirmation advances to independent RD acceptance",
+      "status": "PASS"
+    },
+    {
+      "name": "Engineer cannot close a quality-approved case",
+      "status": "PASS"
+    },
+    {
+      "name": "Missing RD acceptance prevents authorized closure",
+      "status": "PASS"
+    },
+    {
+      "name": "Engineer cannot stand in for independent RD",
+      "status": "PASS"
+    },
+    {
+      "name": "RD return invalidates forward progress and requests engineering correction",
+      "status": "PASS"
+    },
+    {
+      "name": "RD acceptance is fixed to current quality source version",
+      "status": "PASS"
+    },
+    {
+      "name": "Quality reviewer cannot perform independent final closure",
+      "status": "PASS"
+    },
+    {
+      "name": "Independent authorized DEV closure persists full approval chain",
+      "status": "PASS"
+    },
+    {
+      "name": "Closed version cannot be silently overwritten with another code submission",
+      "status": "PASS"
+    },
+    {
+      "name": "Historical must-fix report remains retrievable after correction and closure",
+      "status": "PASS"
+    },
+    {
+      "name": "No uploaded program executed during complete workflow",
+      "status": "PASS"
+    },
+    {
+      "name": "Major implementation deviation returns to design review without deleting baseline",
+      "status": "PASS"
+    },
+    {
+      "name": "Previous baseline cannot be reused after changed design approval",
+      "status": "PASS"
+    },
+    {
+      "name": "Design change request and three-gate closure links exist durably",
+      "status": "PASS"
+    }
+  ],
+  "pass": 38,
+  "fail": 0,
+  "realAi": "NOT ENABLED",
+  "realOidc": "BLOCKED",
+  "companyDecisions": "D-01 through D-06 pending",
+  "main": {
+    "project": "7f2d9c9e-0bca-424f-a6c0-b51f7fdd56b5",
+    "intake": "11980d38-562d-4ce5-95af-cd3cab9b1642",
+    "closure": "b58a54bd-5ace-471e-a1d0-504a7e1a89b1",
+    "run": "f0df2516-9474-433b-9336-5712df9b288a"
+  },
+  "screenshots": {
+    "main": {
+      "project": "7f2d9c9e-0bca-424f-a6c0-b51f7fdd56b5",
+      "intake": "11980d38-562d-4ce5-95af-cd3cab9b1642"
+    },
+    "mustFix": {
+      "project": "fc5a1271-6348-4a9e-9f1e-876d0aa952a9",
+      "intake": "5ebd5d1c-49a6-43e5-bef3-696fe4228ea6"
+    },
+    "development": {
+      "project": "6fcc74e0-7e2a-4267-8a35-d381327676bb",
+      "intake": "c43262a2-c8d8-41a7-b14b-4da257c1b6f4"
+    },
+    "designChange": {
+      "project": "cad775e1-b2b6-409c-ad1c-3d9b2a043dd2",
+      "intake": "8e4215e3-35b2-451a-9201-abf5319856b9"
+    }
+  }
+}

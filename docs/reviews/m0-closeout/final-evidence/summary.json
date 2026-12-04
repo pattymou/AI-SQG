@@ -1,0 +1,147 @@
+{
+  "date": "2026-12-01 Asia/Taipei",
+  "reviewBaseHead": "e25f10ccac5e09c9403f6b613073d6062e801a97",
+  "postgresql": {
+    "database": "ai_sqg_m0_dev_f997972de437",
+    "pass": 52,
+    "fail": 0,
+    "blocked": 4,
+    "legacyRegressionPass": 27,
+    "additionalPass": 25,
+    "indexes": 74,
+    "tables": 44,
+    "primaryKeys": 44,
+    "foreignKeys": 115,
+    "userTriggers": 56,
+    "allIndexesValid": true,
+    "tableNames": [
+      "catalog.capability",
+      "catalog.index_snapshot",
+      "catalog.module",
+      "catalog.module_promotion",
+      "catalog.project",
+      "catalog.promotion_evidence",
+      "catalog.repository",
+      "catalog.reuse_candidate",
+      "catalog.revision",
+      "catalog.search_attempt",
+      "catalog.search_match",
+      "catalog.search_scope",
+      "design.design_artifact",
+      "design.design_baseline",
+      "design.design_change_request",
+      "design.design_version",
+      "design.module_proposal",
+      "design.requirement",
+      "design.requirement_intake",
+      "design.version_artifact",
+      "design.version_proposal",
+      "governance.approval",
+      "governance.approval_prerequisite",
+      "governance.audit_log",
+      "governance.final_release_decision",
+      "governance.project_membership",
+      "governance.release_gate",
+      "governance.release_risk",
+      "governance.risk_acceptance",
+      "reviews.acceptance_session",
+      "reviews.acceptance_step",
+      "reviews.conformance_difference",
+      "reviews.correction_record",
+      "reviews.design_conformance",
+      "reviews.difference_evidence",
+      "reviews.evidence",
+      "reviews.finding",
+      "reviews.review_case",
+      "reviews.review_rule",
+      "reviews.review_run",
+      "reviews.rule_set_member",
+      "reviews.rule_set_version",
+      "reviews.rule_version",
+      "reviews.run_rule_version"
+    ],
+    "rowSecurityTables": 40
+  },
+  "dotnet": {
+    "sdk": "10.0.404",
+    "runtime": "10.0.15",
+    "target": "net10.0",
+    "projects": 18,
+    "buildWarnings": 0,
+    "buildErrors": 0,
+    "corePass": 66,
+    "architecturePass": 3,
+    "hostSmokePass": 3
+  },
+  "connectionAndRoles": {
+    "version": "18.7",
+    "listenAddresses": "127.0.0.1",
+    "roleFlags": [
+      [
+        "ai_sqg_app",
+        "t",
+        "f",
+        "f",
+        "f",
+        "f"
+      ],
+      [
+        "ai_sqg_dev_admin",
+        "t",
+        "t",
+        "t",
+        "t",
+        "t"
+      ],
+      [
+        "ai_sqg_test_client",
+        "f",
+        "f",
+        "f",
+        "f",
+        "f"
+      ]
+    ]
+  },
+  "ownerPasswordChangedAgain": false,
+  "existingDevDDLChanged": false,
+  "decisionStatus": {
+    "D-01": "Pending human approval",
+    "D-02": "Pending human approval",
+    "D-03": "Pending human approval",
+    "D-04": "Pending human approval",
+    "D-05": "Pending human approval",
+    "D-06": "Pending human approval"
+  },
+  "overallM0Status": "Awaiting authorized human final review; no Phase1 started",
+  "blocked": [
+    {
+      "name": "Cross-project real-user authorization",
+      "status": "BLOCKED",
+      "details": "Shared application login has no verified human-to-project mapping; application remains denied."
+    },
+    {
+      "name": "Gate human authority integration",
+      "status": "BLOCKED",
+      "details": "No trusted issuer/OIDC/RBAC implementation; synthetic SQL subject strings are not human authorization."
+    },
+    {
+      "name": "Final release human authority and unresolved finding completeness",
+      "status": "BLOCKED",
+      "details": "DenyAll Host; authoritative unresolved-finding set, snapshot canonicalization and D-01/D-05 policy integration absent."
+    },
+    {
+      "name": "Risk revocation authority and re-review conditions",
+      "status": "BLOCKED",
+      "details": "Revocation event authority, business re-review evaluation and production evidence consumer require Phase1 and approved policy."
+    }
+  ],
+  "testedSourceSha256": {
+    "database/governance-guards.sql": "935d876d89462a52abf2c2c9a395a2d683456729066d9fc96f56d28dc62d00b4",
+    "tests/postgres/verify_dev.py": "4aadcb28db467d079c994bafb710a032148e19cbb641b72c1ee4554e6da875c1",
+    "tests/postgres/governance_cases.py": "e013cc9a7f98c6b848adc1b87a9c4b8d209529680b370e5f39332e21dc02f843",
+    "scripts/postgres-dev-service.ps1": "ba60e1ade41ff1407de097435152c67ac61b87e89c1e577b914d88bf0a206a93"
+  },
+  "baseDDLNote": "Final full run executed current base DDL, including explanatory header comments. Existing DEV remained read-only.",
+  "logEncodingNote": "PowerShell UTF-16 and UTF-8 outputs normalized to UTF-8 for review; original artifacts retained."
+}

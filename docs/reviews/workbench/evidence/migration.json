@@ -1,0 +1,33 @@
+{
+  "database": "ai_sqg_phase1_dev",
+  "migration": "003+004",
+  "sha256": "60f659652d12e9f97350f6047e6d3e3385745ef245a4278eea2f316c19fcb621",
+  "patch004Sha256": "06c806fbcea6432fd2f59562b8bababaf30d270ac3dfcb494819ef51d1b372ba",
+  "beforeBackup": {
+    "backup": "artifacts\\local-secrets\\postgres-dev\\phase1-backups\\before-workbench-003-447c68ec63af41ebac24e1bcc6ed3e88.dump.dpapi",
+    "ciphertextSha256": "b12bdff44e5020b09691ff845936f54006f7a8ea2e58363e5447846b632af28b",
+    "restoreDatabase": "ai_sqg_phase1_restore_7a1c424c4676",
+    "restorePass": true,
+    "restoredTables": 44,
+    "restoredRowCounts": {
+      "catalog.project": 17,
+      "design.requirement_intake": 10,
+      "design.design_version": 10,
+      "design.design_baseline": 6,
+      "governance.approval": 9,
+      "governance.audit_log": 68
+    },
+    "offMachineRecoveryTested": false,
+    "artifactBackup": "artifacts\\local-secrets\\postgres-dev\\phase1-backups\\before-workbench-003-447c68ec63af41ebac24e1bcc6ed3e88.dump.artifacts.zip.dpapi",
+    "artifactCount": 25,
+    "artifactArchiveIntegrity": "PASS; decrypt/read verification only, not an off-machine restore"
+  },
+  "tables": 44,
+  "newRoles": [
+    "dev-acceptance",
+    "dev-release"
+  ],
+  "originalPasswordsChanged": false,
+  "policies": "D-01 through D-06 pending",
+  "realIdentity": "BLOCKED"
+}

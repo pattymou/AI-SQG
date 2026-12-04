@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Modules/Catalog/Domain/AI.SQG.Catalog.Domain.csproj" />
+    <ProjectReference Include="../../src/Modules/Catalog/Contracts/AI.SQG.Catalog.Contracts.csproj" />
+    <ProjectReference Include="../../src/Modules/Design/Domain/AI.SQG.Design.Domain.csproj" />
+    <ProjectReference Include="../../src/Modules/Reviews/Domain/AI.SQG.Reviews.Domain.csproj" />
+    <ProjectReference Include="../../src/Modules/Governance/Domain/AI.SQG.Governance.Domain.csproj" />
+    <ProjectReference Include="../../src/Adapters/Disabled/AI.SQG.Adapters.Disabled.csproj" />
+  </ItemGroup>
+</Project>

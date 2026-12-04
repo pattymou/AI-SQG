@@ -1,0 +1,6 @@
+PASS Exact dependency graph: 18 projects; only pinned PdfPig 0.1.16 in local document Adapter; no other packages or direct assembly references.
+PASS Negative fixture: SharedKernel -> Reviews.Domain rejected.
+PASS Negative fixture: unapproved package rejected.
+PASS Negative fixture: PDF dependency outside Adapter rejected.
+PASS Negative fixture: unpinned PDF dependency rejected.
+Architecture: 5/5 checks passed.

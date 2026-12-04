@@ -1,0 +1,19 @@
+{
+  "backup": "artifacts\\local-secrets\\postgres-dev\\phase1-backups\\after-validation-8a1ae50b493b4e5489c80aa1b64ab1d7.dump.dpapi",
+  "ciphertextSha256": "2ca5ce06e6f72c41fe3baa8e0ae6c67f86a9a51b5c8a48368f9bb83f93590bc6",
+  "restoreDatabase": "ai_sqg_phase1_restore_11a4be6c76e8",
+  "restorePass": true,
+  "restoredTables": 44,
+  "restoredRowCounts": {
+    "catalog.project": 13,
+    "design.requirement_intake": 8,
+    "design.design_version": 9,
+    "design.design_baseline": 6,
+    "governance.approval": 9,
+    "governance.audit_log": 57
+  },
+  "offMachineRecoveryTested": false,
+  "artifactBackup": "artifacts\\local-secrets\\postgres-dev\\phase1-backups\\after-validation-8a1ae50b493b4e5489c80aa1b64ab1d7.dump.artifacts.zip.dpapi",
+  "artifactCount": 18,
+  "artifactArchiveIntegrity": "PASS; decrypt/read verification only, not an off-machine restore"
+}

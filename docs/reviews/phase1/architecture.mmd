@@ -1,0 +1,19 @@
+flowchart TB
+    UI["Blazor SSR / 原生表單 / 僅127.0.0.1"] --> H["Host / Cookie簽章 / CSRF / 非DEV拒絕"]
+    H --> C["Catalog：專案 / 手動能力 / 授權查詢"]
+    H --> R["Reviews：Gate1同交易協調 / 操作版本CAS"]
+    R --> D["Design.Contracts → Design：Intake / Artifact / Proposal / Version / Baseline"]
+    R --> G["Governance.Contracts → Governance：人工決策 / 職責分離"]
+    H --> ID["ICurrentActor / IWorkspaceAuthorization / IApprovalAuthority"]
+    ID --> DEV["DEV測試身分 / engineer與reviewer分離 / 真實OIDC BLOCKED"]
+    D --> AI["IAiAdvisor / DEV-TEST-DOUBLE / 不外送、不推理"]
+    AI --> F["受控附件位置 / SHA256 / 私有ACL"]
+    C --> TX["共享最小IDataSession交易port"]
+    R --> TX
+    D --> TX
+    G --> TX
+    TX --> PQ["既有Adapter專案 / libpq / 綁定參數 / 非管理員"]
+    PQ --> DB["ai_sqg_phase1_dev / 44表 / 40 RLS / M0防護保留"]
+    DB --> EVT["真實ReviewCase / AuditLog / 未來唯讀看板與3D"]
+    SECRET["CurrentUser DPAPI / 三登入與Cookie金鑰 / Git排除"] -.-> PQ
+    DB --> BK["DPAPI備份 / 新隔離庫還原 / 不覆寫既有庫"]

@@ -1,0 +1,43 @@
+erDiagram
+    REQUIREMENT_INTAKE ||--o{ DESIGN_VERSION : versions
+    DESIGN_VERSION ||--|{ VERSION_ARTIFACT : freezes
+    DESIGN_VERSION ||--|{ VERSION_PROPOSAL : freezes
+    DESIGN_VERSION ||--o{ DESIGN_BASELINE : confirms
+    DESIGN_BASELINE {
+        uuid id PK
+        uuid project_id FK
+        uuid design_version_id FK
+        text baseline_kind "HumanApproved or EngineerConfirmedDEV"
+        uuid approval_id FK "NULL only for engineering mode"
+        text confirmed_by "trusted DEV subject"
+        timestamptz confirmed_at
+        text confirmation_digest
+    }
+    REVIEW_CASE {
+        uuid id PK
+        text state
+        bigint row_version
+        int wizard_step "1 to 4"
+    }
+    REQUIREMENT_INTAKE ||--|{ REVIEW_CASE : stages
+    REVIEW_CASE ||--o{ REVIEW_RUN : immutable_runs
+    DESIGN_BASELINE ||--o{ REVIEW_RUN : exact_design
+    REVISION ||--o{ REVIEW_RUN : fixed_source
+    REVIEW_RUN {
+        uuid id PK
+        uuid previous_run_id FK
+        uuid prerequisite_approval_id FK
+        text engineer_confirmation_digest "Gate2 engineering input only"
+    }
+    REVIEW_RUN ||--o{ APPROVAL : human_quality_and_RD
+    APPROVAL {
+        uuid id PK
+        text human_subject_id
+        text engineer_confirmation_digest "Gate2 or final only"
+    }
+    APPROVAL ||--o{ APPROVAL_PREREQUISITE : exact_chain
+    APPROVAL ||--o{ FINAL_RELEASE_DECISION : independent_final
+    FINAL_RELEASE_DECISION ||--|{ RELEASE_GATE : quality_and_RD
+    FINAL_RELEASE_DECISION ||--o{ RELEASE_RISK : effective_only
+    RISK_ACCEPTANCE ||--o{ RELEASE_RISK : exact_source_expiry_revocation
+    REQUIREMENT_INTAKE ||--o{ AUDIT_LOG : confirmation_navigation_and_transitions

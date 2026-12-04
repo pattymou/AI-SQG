@@ -1,0 +1,23 @@
+@page "/design/{ProjectId:guid}/{IntakeId:guid}"
+@attribute [Authorize]
+@inject Gate1Workflow Gate
+@inject ICurrentActor Actor
+@inject IdentityRoleStore RoleStore
+<a href="/projects/@ProjectId">← 專案</a>
+@if(Case is null){<p class="error">案件不存在或未獲授權。</p>}else{
+<h1>Gate 1 設計案件</h1><p><strong>@Case.State</strong>｜操作版本 @Case.RowVersion｜@Actor.Subject</p><section><h2>需求</h2><p class="preserve">@Case.Draft.Text</p></section>
+@if(RoleStore.IsEngineerActor(Actor) && Case.State is "Draft" or "ChangesRequested"){
+<section><h2>第一支程式的模組化分析</h2><p>目前僅提供規則固定的測試建議，沒有真實AI推理。請檢視責任、介面與不拆分理由，再編修或選擇送審內容。</p><form method="post" action="/actions/analyze"><AntiforgeryToken /><ContextFields Case="Case" /><button>產生明示測試建議</button></form>
+<details><summary>手動新增或修訂模組建議</summary><form method="post" action="/actions/proposal"><AntiforgeryToken /><ContextFields Case="Case" /><label>模組責任<input name="responsibility" required /></label><label>介面契約<textarea name="contract" required></textarea></label><label>變更原因<input name="reason" required /></label><label>重用可能性<input name="reuse" required /></label><label>不拆分理由<input name="noSplit" required /></label><label>分類<select name="classification"><option value="Internal">專案內部</option><option value="SharedCandidate">共用候選（尚未晉升）</option></select></label><button>追加建議</button></form></details></section>
+<section><h2>新增附件／附件版本</h2><form method="post" enctype="multipart/form-data" action="/actions/attachment"><AntiforgeryToken /><ContextFields Case="Case" /><label>類型<select name="kind"><option>Requirement</option><option>FlowDiagram</option><option>ArchitectureDiagram</option><option>UiSketch</option><option>Other</option></select></label><label>取代前一附件版本（選填）<select name="previous"><option value="">新增獨立附件</option>@foreach(var a in Case.Draft.Artifacts.Where(a=>a.Kind!="AiOutput")){<option value="@a.ArtifactId">@a.Kind v@(a.Version) @a.ArtifactId</option>}</select></label><input type="file" name="file" required /><p>最多5MiB；文字、Markdown、Mermaid、PDF、Word與圖片，只提供受控下載。</p><button>上傳並記錄版本</button></form></section>
+}
+<section><h2>模組建議與工程師確認</h2><form method="post" action="/actions/submit"><AntiforgeryToken /><ContextFields Case="Case" />
+@foreach(var m in Case.Draft.Proposals){<article><label><input type="checkbox" name="proposalIds" value="@m.ProposalId" checked />納入此版：@m.Responsibility</label><p>@m.ProposedClassification｜@m.InterfaceContract</p><p>變更：@m.ChangeReason</p><p>重用：@m.ReusePotential</p><p>不拆分：@m.NoSplitRationale</p></article>}
+@if(RoleStore.IsEngineerActor(Actor) && Case.State is "Draft" or "ChangesRequested"){<p>按下送審表示工程師已確認附件與所選建議；不等於Gate 1核准。</p><button>確認內容並@(Case.State=="ChangesRequested"?"重新送審":"送交人工審核")</button>}</form></section>
+@if(RoleStore.CanQualityReview(Actor, null) && Case.State=="AwaitingHuman" && Case.SubmittedVersion is not null){<section><h2>獨立 DEV 人工審核</h2><p>這是DEV功能驗證，不核准公司政策或正式發布。</p><form method="post" action="/actions/decide"><AntiforgeryToken /><ContextFields Case="Case" /><input type="hidden" name="version" value="@Case.SubmittedVersion" /><label>審核理由<textarea name="reason" required></textarea></label><button name="decision" value="ChangesRequested">退回修正</button><button name="decision" value="Approved">人工核准並凍結設計基準</button></form></section>}
+<section><h2>附件與目前版本</h2>@foreach(var a in Case.Draft.Artifacts){<article><a href="/api/projects/@ProjectId/intakes/@IntakeId/artifacts/@a.ArtifactId">下載 @a.Kind v@(a.Version)</a><p>@a.Origin｜@a.AuthorSubject｜@a.ConfirmationStatus</p><small>@a.Digest</small></article>}</section>
+<section><h2>設計版本與基準</h2>@foreach(var v in Case.Draft.Versions){<article>設計 v@(v.Version)｜@v.Id<small>@v.Digest</small><p>基準：@(v.Baseline?.ToString()??"尚未核准")</p></article>}</section>
+<section><h2>決策歷史</h2>@foreach(var d in Case.Decisions){<article>@d[1]｜@d[2]｜@d[4]<p>@d[3]</p><small>設計版本 @d[5]</small></article>}</section>
+<section><h2>真實狀態與稽核事件</h2><p>後續看板與3D流程使用同一狀態來源；本次沒有動畫或事件推送。</p>@foreach(var e in Case.Events){<p>@e[0]｜@e[1]｜@e[2]</p>}</section>
+}
+@code{[Parameter]public Guid ProjectId{get;set;}[Parameter]public Guid IntakeId{get;set;}private CaseDetails? Case;protected override void OnParametersSet(){try{Case=Gate.Read(ProjectId,IntakeId);}catch(UnauthorizedAccessException){Case=null;}}}

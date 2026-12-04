@@ -1,0 +1,104 @@
+{
+  "pass": 23,
+  "fail": 0,
+  "results": [
+    {
+      "name": "A text-only case starts at step 1 without architecture prerequisites",
+      "status": "PASS"
+    },
+    {
+      "name": "Unanalyzed text cannot enter AwaitingHuman",
+      "status": "PASS"
+    },
+    {
+      "name": "A/C KM receives contextual necessary questions",
+      "status": "PASS"
+    },
+    {
+      "name": "Advanced submission cannot bypass preparation",
+      "status": "PASS"
+    },
+    {
+      "name": "F Partial answers persist on returning",
+      "status": "PASS"
+    },
+    {
+      "name": "New attachment invalidates previously read inputs",
+      "status": "PASS"
+    },
+    {
+      "name": "B Text PDF contains actual extracted text",
+      "status": "PASS"
+    },
+    {
+      "name": "B Word body is actually extracted",
+      "status": "PASS"
+    },
+    {
+      "name": "B Scanned PDF and images stay NeedsHuman",
+      "status": "PASS"
+    },
+    {
+      "name": "B Corrupt PDF stays ReadFailed",
+      "status": "PASS"
+    },
+    {
+      "name": "B Names versions digests and unreadable limitations preserved",
+      "status": "PASS"
+    },
+    {
+      "name": "Unconfirmed files allow an initial draft but still block formal confirmation and submission",
+      "status": "PASS"
+    },
+    {
+      "name": "Evidence-based local draft names sources and limitations without claiming AI",
+      "status": "PASS"
+    },
+    {
+      "name": "Engineer can revise and persist design",
+      "status": "PASS"
+    },
+    {
+      "name": "Engineer confirmation makes ready but never approves",
+      "status": "PASS"
+    },
+    {
+      "name": "Preparation preserves unauthorized project isolation",
+      "status": "PASS"
+    },
+    {
+      "name": "E Only actual submission enters awaiting reviewer",
+      "status": "PASS"
+    },
+    {
+      "name": "Engineer cannot self-approve",
+      "status": "PASS"
+    },
+    {
+      "name": "Independent approval creates frozen baseline",
+      "status": "PASS"
+    },
+    {
+      "name": "Frozen export includes guided design and source evidence",
+      "status": "PASS"
+    },
+    {
+      "name": "Changed requirement invalidates read results and old confirmation",
+      "status": "PASS"
+    },
+    {
+      "name": "Human return invalidates the prior engineering confirmation",
+      "status": "PASS"
+    },
+    {
+      "name": "Returned frozen document evidence can be reread safely",
+      "status": "PASS"
+    }
+  ],
+  "realAi": "BLOCKED: no approved model/vision endpoint",
+  "realOidc": "BLOCKED",
+  "case": {
+    "project": "99441ee8-6507-43e7-8eba-157b5db0e6b2",
+    "intake": "2dc780d3-431c-4926-b1e2-8f089587581f"
+  }
+}

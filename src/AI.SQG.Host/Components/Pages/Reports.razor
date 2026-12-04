@@ -1,0 +1,73 @@
+@page "/work/reports"
+@attribute [Authorize]
+@inject WorkbenchCaseIndex CaseIndex
+
+<a class="back-link" href="/">← 返回工作台</a>
+<div class="page-head">
+    <div>
+        <span class="step-kicker">AI 審查與設計紀錄中心</span>
+        <h1>查看 AI 審查報告</h1>
+        <p>集中檢視各案件的 DGX AI 分析、程式碼品質審查與工程師確認設計紀錄。AI 分析僅供輔助，不等於正式人工核准。</p>
+    </div>
+</div>
+
+<section class="card">
+    <div class="card-head">
+        <h2>案件報告列表（共 @Items.Count 筆）</h2>
+        <span class="muted">明確標示是否含 DGX AI 分析或系統整理設計版</span>
+    </div>
+
+    @if (Items.Count == 0)
+    {
+        <div class="empty-box">
+            <p><strong>目前尚未有案件的審查或設計報告。</strong></p>
+            <a class="btn" href="/work/new">建立新開發案件 →</a>
+        </div>
+    }
+    else
+    {
+        <div class="case-table case-table-5">
+            <div class="case-table-head">
+                <span>案件名稱</span>
+                <span>目前進度</span>
+                <span>最後更新</span>
+                <span>報告內容與來源</span>
+                <span class="text-right">操作</span>
+            </div>
+            @foreach (var item in Items)
+            {
+                var href = item.HasCodeReport ? $"/work/{item.Card.Project}/{item.Card.Intake}/report" : item.DirectHref;
+                <div class="case-row">
+                    <div>
+                        <a class="case-title-link" href="@href">@item.Card.Name</a>
+                        <p class="case-sub">@Short(item.Card.Requirement)</p>
+                    </div>
+                    <div><span class="badge @WorkbenchLabels.ProgressTone(item.Card.Progress)">@WorkbenchLabels.ProgressDisplay(item.Card.Progress)</span></div>
+                    <div class="case-time">@item.UpdatedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm")</div>
+                    <div class="case-next">@ReportSummary(item)</div>
+                    <div class="row-actions"><a class="row-btn" href="@href">查看報告 →</a></div>
+                </div>
+            }
+        </div>
+    }
+</section>
+
+@code {
+    private List<WorkbenchCaseItem> Items = [];
+    private static string Short(string text) => text.Length > 68 ? text[..68] + "…" : text;
+
+    private static string ReportSummary(WorkbenchCaseItem item)
+    {
+        var parts = new List<string>();
+        if (item.HasRealAiCodeReview) parts.Add("DGX AI 程式碼審查");
+        else if (item.HasCodeReport) parts.Add("規則靜態初篩報告");
+        if (item.HasRealAiDesign) parts.Add("DGX AI 設計分析");
+        if (item.ConfirmedDesignVersion > 0) parts.Add($"工程師確認設計 v{item.ConfirmedDesignVersion}（非AI產出）");
+        return parts.Count == 0 ? "系統設計整理紀錄（非AI）" : string.Join(" · ", parts);
+    }
+
+    protected override void OnParametersSet()
+    {
+        Items = CaseIndex.ListAll().Where(x => !x.IsTestData && (x.HasCodeReport || x.HasRealAiDesign || x.ConfirmedDesignVersion > 0)).ToList();
+    }
+}

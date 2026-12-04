@@ -1,0 +1,4 @@
+*, *::before, *::after { box-sizing: border-box; }
+html { font-size: 16px; -webkit-text-size-adjust: 100%; }
+body { margin: 0; font-family: "Segoe UI", "Microsoft JhengHei", "Noto Sans TC", system-ui, sans-serif; color: #162436; background: #f5f7fa; line-height: 1.65; }
+img, svg { max-width: 100%; }

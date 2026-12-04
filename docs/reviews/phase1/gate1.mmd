@@ -1,0 +1,15 @@
+stateDiagram-v2
+    [*] --> Draft: 工程師僅文字建立需求
+    Draft --> Draft: 附件版本 / 明示AI替身 / 手動模組建議
+    Draft --> AwaitingHuman: 工程師確認附件並選模組 / 新DesignVersion與Run
+    AwaitingHuman --> ChangesRequested: 獨立DEV reviewer退回 / 保存決策
+    ChangesRequested --> ChangesRequested: 追加修訂與新附件版本
+    ChangesRequested --> AwaitingHuman: 新DesignVersion / PreviousRunId重送
+    AwaitingHuman --> Approved: 獨立DEV reviewer核准精確版本 / FreezeBaseline
+    Approved --> [*]: 保存不可改歷史 / 不是正式放行
+    note right of AwaitingHuman
+      錯版本或競爭操作拒絕409
+      無權身分拒絕403
+      AI不能核准
+      真實OIDC與公司政策仍BLOCKED
+    end note

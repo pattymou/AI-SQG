@@ -1,0 +1,28 @@
+{
+  "database": "ai_sqg_phase1_dev",
+  "migration": "001+002",
+  "sha256": "6561d7a65618ace9e7675b57589b2f18d03798d8606e6f7d3cc4ccf67787b9d5",
+  "migration002Sha256": "1acaf4010038a9e2325dae47cbe7dfbb3ad44032e090fd536857157bf99db1b7",
+  "tables": 44,
+  "rlsTables": 40,
+  "beforeMigrationBackup": {
+    "backup": "artifacts\\local-secrets\\postgres-dev\\phase1-backups\\before-migration-a73b8688782c46c7a506d02df57274c4.dump.dpapi",
+    "ciphertextSha256": "51edb851c192609d5a87b197f37b02dcfe8de7c7c3cb70a0e78445f885069507",
+    "restoreDatabase": "ai_sqg_phase1_restore_3d9e512a7a07",
+    "restorePass": true,
+    "restoredTables": 44,
+    "restoredRowCounts": {
+      "catalog.project": 7,
+      "design.requirement_intake": 2,
+      "design.design_version": 3,
+      "design.design_baseline": 2,
+      "governance.approval": 3,
+      "governance.audit_log": 21
+    },
+    "offMachineRecoveryTested": false
+  },
+  "credentials": "CurrentUser DPAPI; no admin password available to Host",
+  "companyPolicies": "D-01 through D-06 pending",
+  "realIdentityE2E": "BLOCKED",
+  "realAi": "Not configured; explicit DEV test double only"
+}

@@ -1,0 +1,94 @@
+@using AI.SQG.Governance.Domain
+@inject AI.SQG.Adapters.Abstractions.IAiAnalysis Ai
+@inject AI.SQG.Adapters.Abstractions.ISharedIdentityProvider SharedIdentity
+@inject IdentityRoleStore RoleStore
+@inject ICurrentActor Actor
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <base href="/" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link href="/app.css" rel="stylesheet" />
+    <link href="/workbench.css" rel="stylesheet" />
+    <title>AI-SQG｜工程師開發與 AI 審查工作台</title>
+    <HeadOutlet />
+</head>
+<body>
+    @{
+        var isSharedUser = Actor.Principal.HasClaim("identity_mode", "SHARED-IDENTITY-OIDC");
+        var activeRoles = isSharedUser ? RoleStore.GetActiveRoles(Actor.Subject) : Array.Empty<IdentityRole>();
+        var showReviewWorkbench = IdentityRolePolicy.HasAnyReviewerWorkbenchRole(activeRoles)
+            || Actor.Subject is "dev-reviewer" or "dev-acceptance" or "dev-release";
+        var showAdminReviewers = RoleStore.CanManageRoles(Actor.Principal, Actor.Subject);
+        var displayAccount = Actor.Principal.FindFirst("account")?.Value ?? Actor.Principal.Identity?.Name ?? Actor.Subject;
+    }
+    <header class="topbar">
+        <div class="topbar-inner">
+            <a class="brand" href="/">
+                <span class="brand-mark" aria-hidden="true">SQ</span>
+                <span class="brand-text">
+                    <strong>AI-SQG</strong>
+                    <small>AI 輔助開發與品質審查</small>
+                </span>
+            </a>
+            <nav class="main-nav" aria-label="主要導覽">
+                <a href="/">我的開發案件</a>
+                <a href="/work/new">開發新程式</a>
+                <a href="/work/submit">提交程式審查</a>
+                <a href="/work/reports">AI 審查報告</a>
+                @if (showReviewWorkbench)
+                {
+                    <a href="/review">審核工作台</a>
+                }
+                @if (showAdminReviewers)
+                {
+                    <a href="/admin/reviewers">審核人員管理</a>
+                }
+            </nav>
+            <div class="topbar-meta">
+                @if (Ai.Availability.IsRealModel)
+                {
+                    <span class="status-pill ai-live" title="純內網 DGX 本機模型推論，不外送雲端">
+                        <span class="dot"></span>DGX AI 就緒
+                    </span>
+                }
+                else
+                {
+                    <span class="status-pill ai-off">本機檢核模式</span>
+                }
+                @if (isSharedUser)
+                {
+                    <span class="status-pill">@displayAccount</span>
+                    <form method="post" action="/auth/logout" class="m-0">
+                        <AntiforgeryToken />
+                        <button type="submit" class="role-switch">登出</button>
+                    </form>
+                }
+                else if (SharedIdentity.Status.IsConfigured)
+                {
+                    <a class="role-switch" href="/login">公司帳號登入</a>
+                }
+                else
+                {
+                    <a class="role-switch" href="/dev" title="切換操作身分">
+                        @(string.IsNullOrEmpty(Actor.Subject) ? "登入" : WorkbenchLabels.Subject(Actor.Subject) + " · 切換")
+                    </a>
+                }
+            </div>
+        </div>
+    </header>
+    <main class="page-shell">
+        <Routes />
+    </main>
+    <footer class="app-footer">
+        <div class="footer-inner">
+            <span>AI-SQG 軟體品質治理平台 · AI 僅供開發與審查輔助，最終核准由授權人員決定，不會自動部署正式環境</span>
+            <div class="footer-links">
+                <a href="/advanced">進階與目錄管理</a>
+            </div>
+        </div>
+    </footer>
+</body>
+</html>

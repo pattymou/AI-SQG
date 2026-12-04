@@ -1,0 +1,135 @@
+{
+  "pass": 30,
+  "fail": 0,
+  "results": [
+    {
+      "name": "Exactly one step and matching progress on creation",
+      "status": "PASS"
+    },
+    {
+      "name": "Saved navigation restores from a new authenticated session",
+      "status": "PASS"
+    },
+    {
+      "name": "Image is not falsely analyzed without visual AI",
+      "status": "PASS"
+    },
+    {
+      "name": "Unknown facts allow a clearly local draft",
+      "status": "PASS"
+    },
+    {
+      "name": "Fourth page and progress both persist as 4",
+      "status": "PASS"
+    },
+    {
+      "name": "Engineer can confirm with no pre-development reviewer",
+      "status": "PASS"
+    },
+    {
+      "name": "Engineering basis is not fabricated as an approved Gate1 receipt",
+      "status": "PASS"
+    },
+    {
+      "name": "Fourth-step specification downloads with provenance and non-quality label",
+      "status": "PASS"
+    },
+    {
+      "name": "Start development leaves the Wizard and exposes code submission",
+      "status": "PASS"
+    },
+    {
+      "name": "Other project identities remain isolated",
+      "status": "PASS"
+    },
+    {
+      "name": "Wrong design version and engineer final release are rejected",
+      "status": "PASS"
+    },
+    {
+      "name": "Blocking source issues still require correction in engineering mode",
+      "status": "PASS"
+    },
+    {
+      "name": "Code review is bound to exact engineering baseline and source",
+      "status": "PASS"
+    },
+    {
+      "name": "Human code return allows correction without discarding engineering design",
+      "status": "PASS"
+    },
+    {
+      "name": "Resubmission rejects approval of prior source run",
+      "status": "PASS"
+    },
+    {
+      "name": "Post-code quality remains human-authorized and missing RD blocks final release",
+      "status": "PASS"
+    },
+    {
+      "name": "Independent final human may return without producing a release",
+      "status": "PASS"
+    },
+    {
+      "name": "Returned final decision cannot be bypassed by reusing old approvals",
+      "status": "PASS"
+    },
+    {
+      "name": "Database independently blocks release of a finally returned source",
+      "status": "PASS"
+    },
+    {
+      "name": "Final return requires new quality and RD evidence after resubmission",
+      "status": "PASS"
+    },
+    {
+      "name": "Only independent final human can close after exact quality and RD evidence",
+      "status": "PASS"
+    },
+    {
+      "name": "Engineer design history cannot be overwritten",
+      "status": "PASS"
+    },
+    {
+      "name": "Database rejects a forged engineering confirmer",
+      "status": "PASS"
+    },
+    {
+      "name": "Database permits only one engineering basis per design version",
+      "status": "PASS"
+    },
+    {
+      "name": "Concurrent engineer confirmation freezes exactly once",
+      "status": "PASS"
+    },
+    {
+      "name": "Major code difference returns engineering design to a revisable version",
+      "status": "PASS"
+    },
+    {
+      "name": "Reconfirmed changed design creates a new basis and rejects the old one",
+      "status": "PASS"
+    },
+    {
+      "name": "Historical baselines do not block withdrawing a newer pending submission",
+      "status": "PASS"
+    },
+    {
+      "name": "Legacy pending submission can continue without a pre-development approver",
+      "status": "PASS"
+    },
+    {
+      "name": "Withdrawn legacy submission receives a new engineering version, not a forged approval",
+      "status": "PASS"
+    }
+  ],
+  "case": {
+    "project": "18ea691b-2c9b-449a-b202-a1e75f25d3ba",
+    "intake": "624500c3-e204-48bb-ab57-bbba81ca4ae1"
+  },
+  "baseline": "f3f1d1eb-e4b4-4ce8-8c28-d05585bce047",
+  "closure": "52c863ed-7110-4638-86b5-187dcc09d51b",
+  "realAi": "NOT ENABLED",
+  "realOidc": "BLOCKED",
+  "companyPolicies": "D-01 through D-06 pending"
+}

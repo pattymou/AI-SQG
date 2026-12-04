@@ -1,0 +1,86 @@
+using System.Collections.Immutable;
+using AI.SQG.SharedKernel;
+
+namespace AI.SQG.Adapters.Abstractions;
+
+public enum AiAnalysisTask { Design, CodeReview }
+public enum AiInputKind { Requirement, DocumentText, Image, DesignBasis, SourceCode, CatalogCoverage }
+
+// Controlled local references, never a client-supplied URL or permission to send data.
+public sealed record AiInputReference(ProjectId Project,Guid Id,AiInputKind Kind,ArtifactLocation Location,
+    string ContentDigest,string MediaType,string ReadStatus);
+public sealed class AiAnalysisRequest
+{
+    public string SchemaVersion=>"ai-analysis-request/1.0";
+    public Guid CorrelationId{get;}
+    public ProjectId Project{get;}
+    public AiAnalysisTask Task{get;}
+    public ReviewScope? Scope{get;}
+    public ImmutableArray<AiInputReference> Inputs{get;}
+    public string InputDigest{get;}
+    public AiAnalysisRequest(Guid correlation,ProjectId project,AiAnalysisTask task,
+        IEnumerable<AiInputReference> inputs,ReviewScope? scope=null)
+    {
+        CorrelationId=Contract.Id(correlation);Project=Contract.Project(project);Task=Contract.Defined(task);Scope=scope;
+        Inputs=inputs.ToImmutableArray();
+        if(Inputs.IsEmpty || Inputs.Select(x=>x.Id).Distinct().Count()!=Inputs.Length)throw new ArgumentException("Distinct controlled inputs required.");
+        foreach(var input in Inputs){
+            if(input.Project!=project)throw new UnauthorizedAccessException("Cross-project inputs require a separately authorized catalog snapshot, not foreign raw artifacts.");
+            Contract.Id(input.Id);Contract.Defined(input.Kind);Contract.Digest(input.ContentDigest);Contract.Text(input.MediaType);Contract.Text(input.ReadStatus);ArgumentNullException.ThrowIfNull(input.Location);
+        }
+        if(scope is not null && scope.ProjectId!=project)throw new UnauthorizedAccessException("Wrong scope project.");
+        if(task==AiAnalysisTask.Design && !Inputs.Any(x=>x.Kind==AiInputKind.Requirement))throw new ArgumentException("Design needs a requirement input.");
+        if(task==AiAnalysisTask.CodeReview){
+            if(scope is null)throw new ArgumentException("Code review needs a frozen design and source scope.");scope.RequireCode();
+            if(!Inputs.Any(x=>x.Kind==AiInputKind.DesignBasis)||!Inputs.Any(x=>x.Kind==AiInputKind.SourceCode))throw new ArgumentException("Exact design and code evidence required.");
+        }
+        InputDigest=Contract.Hash(new[]{SchemaVersion,project.Value.ToString(),task.ToString(),scope?.Digest??""}
+            .Concat(Inputs.OrderBy(x=>x.Id).Select(x=>Contract.Hash(x.Id.ToString(),x.Kind.ToString(),x.Location.StoreId,x.Location.ObjectKey,x.ContentDigest,x.MediaType,x.ReadStatus))).ToArray());
+    }
+}
+public sealed record AiAvailability(bool Available,bool IsRealModel,string[] MissingConfiguration)
+{
+    public string? Provider {get;init;}
+    public string? TextModel {get;init;}
+    public string? VisionModel {get;init;}
+    public string? CodeModel {get;init;}
+    public bool LocalOnly {get;init;}
+}
+public interface IAiAnalysis
+{
+    AiAvailability Availability{get;}
+    Task<AdapterResult> AnalyzeAsync(AiAnalysisRequest request,CancellationToken cancellationToken);
+}
+
+// Model output is a proposal, never an ApprovalReceipt. Citations must resolve to exact inputs.
+public sealed record AiCitation(Guid InputId,string ContentDigest,string Locator);
+public sealed record AiObservation(string Topic,string Conclusion,string Severity,string Certainty,
+    ImmutableArray<AiCitation> Citations,string Improvement);
+public sealed record AiAnalysisReport(string SchemaVersion,string InputDigest,string Provider,string ModelVersion,
+    AiAnalysisTask Task,DateTimeOffset CapturedAt,AiObservation[] Observations);
+public sealed class AiAnalysisOutput
+{
+    public string SchemaVersion=>"ai-analysis-output/1.0";
+    public string InputDigest{get;}
+    public string Provider{get;}
+    public string ModelVersion{get;}
+    public ImmutableArray<AiObservation> Observations{get;}
+    public AiAnalysisOutput(AiAnalysisRequest request,string inputDigest,string provider,string modelVersion,IEnumerable<AiObservation> observations)
+    {
+        if(inputDigest!=request.InputDigest)throw new InvalidOperationException("Stale AI input snapshot.");
+        InputDigest=Contract.Digest(inputDigest);Provider=Contract.Text(provider);ModelVersion=Contract.Text(modelVersion);Observations=observations.ToImmutableArray();
+        if(Observations.IsEmpty)throw new ArgumentException("An empty answer is not completed analysis.");
+        foreach(var item in Observations){
+            if(item.Citations.IsDefault)throw new ArgumentException("An explicit citation array is required, even when information is insufficient.");
+            Contract.Text(item.Topic);Contract.Text(item.Conclusion);Contract.Text(item.Improvement);
+            if(item.Severity is not("Informational" or "Low" or "Medium" or "High" or "Critical")||item.Certainty is not("Verified" or "Inferred" or "InsufficientInformation"))throw new ArgumentException("Separate severity from certainty.");
+            if(item.Certainty=="Verified" && item.Citations.IsEmpty)throw new ArgumentException("Verified observations need source citations.");
+            foreach(var citation in item.Citations){
+                var input=request.Inputs.SingleOrDefault(x=>x.Id==citation.InputId);
+                if(input is null || input.ContentDigest!=citation.ContentDigest)throw new InvalidOperationException("Unknown or stale citation.");
+                Contract.Text(citation.Locator);
+                if(item.Certainty=="Verified" && input.ReadStatus!="ReadSuccess")throw new InvalidOperationException("Unread evidence cannot support a verified claim.");
+            }
+        }
+    }
+}

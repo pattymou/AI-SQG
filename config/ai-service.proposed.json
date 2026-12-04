@@ -1,0 +1,17 @@
+{
+  "status": "UNCONFIGURED_NOT_AUTHORIZATION",
+  "authorizationReference": null,
+  "authorizedBy": null,
+  "authorizationExpiresAt": null,
+  "allowedProjectIds": [],
+  "allowedDataCategories": [],
+  "internalEndpoint": null,
+  "protocol": null,
+  "textModelAndVersion": null,
+  "visionModelAndVersion": null,
+  "credentialReferenceOnly": null,
+  "tlsAndRetentionPolicyReference": null,
+  "limits": { "inputBytes": null, "contextTokens": null, "timeoutSeconds": null },
+  "nonSensitiveSmokeAuthorized": false,
+  "note": "Checklist only. Not loaded to enable network calls. No keys or passwords. Company authorization must be independently verified before a provider adapter is implemented and enabled."
+}

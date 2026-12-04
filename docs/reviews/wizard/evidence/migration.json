@@ -1,0 +1,30 @@
+{
+  "database": "ai_sqg_phase1_dev",
+  "migration": "005 through 009",
+  "sha256": "08863be3343ac253cf1c46e5962eba7e06f986c06f2075ef482592260b25f187",
+  "sha256_006": "283ea9d57726af76d6955647917bf16de14d34b0efc0d18eec2569205e00fda9",
+  "sha256_007": "c18b67ca9b3e8a0326b383b502ab46628d6e894545ee75ed5b9200c8d661c94b",
+  "sha256_008": "b9c0d8a54dd17894604a5cec9c1176883bb109bec047be907892554bb4ef7cf9",
+  "sha256_009": "2badf1c27be4aff07d3ceb0f8789b21a2cbfc2cc2d72a6aad70de0c71c2343ce",
+  "backup": {
+    "backup": "artifacts\\local-secrets\\postgres-dev\\phase1-backups\\before-wizard005-458c41a262d64bb58a5525d707bb7dad.dump.dpapi",
+    "ciphertextSha256": "aabc05f6355d5722d1b1269ce3a0aca87718278d033b8ea29db2d36865e80928",
+    "restoreDatabase": "ai_sqg_phase1_restore_5b4f03e40f48",
+    "restorePass": true,
+    "restoredTables": 44,
+    "restoredRowCounts": {
+      "catalog.project": 132,
+      "design.requirement_intake": 123,
+      "design.design_version": 117,
+      "design.design_baseline": 90,
+      "governance.approval": 193,
+      "governance.audit_log": 1680
+    },
+    "offMachineRecoveryTested": false,
+    "artifactBackup": "artifacts\\local-secrets\\postgres-dev\\phase1-backups\\before-wizard005-458c41a262d64bb58a5525d707bb7dad.dump.artifacts.zip.dpapi",
+    "artifactCount": 1151,
+    "artifactArchiveIntegrity": "PASS; decrypt/read verification only, not an off-machine restore"
+  },
+  "tables": 44,
+  "policies": "D-01 through D-06 pending"
+}

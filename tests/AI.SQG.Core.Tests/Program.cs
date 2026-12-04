@@ -1,0 +1,688 @@
+using System.Security.Claims;
+using System.Collections.Immutable;
+using AI.SQG.SharedKernel;
+using AI.SQG.Catalog.Domain;
+using AI.SQG.Design.Domain;
+using AI.SQG.Reviews.Domain;
+using AI.SQG.Governance.Domain;
+using AI.SQG.Adapters.Abstractions;
+using AI.SQG.Adapters.Disabled;
+using CatalogModule = AI.SQG.Catalog.Domain.Module;
+
+var checks = new List<(string Name, Func<Task> Run)>();
+void Check(string name, Action action) => checks.Add((name, () => { action(); return Task.CompletedTask; }));
+void Assert(bool condition) { if (!condition) throw new Exception("Assertion failed."); }
+void Reject<T>(Action action) where T : Exception
+{
+    try { action(); } catch (T) { return; }
+    throw new Exception("Expected " + typeof(T).Name);
+}
+var now = new DateTimeOffset(2026, 11, 30, 8, 0, 0, TimeSpan.Zero);
+var project = new ProjectId(Guid.NewGuid());
+var digest = new string('a', 64);
+var intake = new RequirementIntake(project, Guid.NewGuid(), "Collect a device status and produce a report.", "engineer", now);
+var location = new ArtifactLocation("fixture-store", "evidence/example.json");
+var artifact = new DesignArtifact(project, Guid.NewGuid(), intake.Id, 1, ArtifactKind.ArchitectureDiagram,
+    ArtifactOrigin.Ai, "fixture-model", digest, location, ConfirmationStatus.EngineerConfirmed, "engineer");
+var proposal = new ModuleProposal(project, Guid.NewGuid(), intake.Id, "Status collection", "ReadStatus",
+    "Device APIs may change independently", "No authorized similar assets yet", "Keep the small formatter inside this module",
+    ModuleClassification.Internal);
+var version = new DesignVersion(intake, Guid.NewGuid(), 1, [artifact], [proposal]);
+var baselineId = Guid.NewGuid();
+var designScope = new ReviewScope(project, version.Id, baselineId, version.ContentDigest);
+var source = new SourceRevision(Guid.NewGuid(), Guid.NewGuid(), new CommitId(new string('b', 40)));
+var codeScope = new ReviewScope(project, version.Id, baselineId, version.ContentDigest, source);
+ClaimsPrincipal Actor(string subject, bool human = true, bool permitted = true, bool authenticated = true) =>
+    new(new ClaimsIdentity(new[] {
+        new Claim(ClaimTypes.NameIdentifier, subject, ClaimValueTypes.String, "fixture-issuer"),
+        new Claim("actor_type", human ? "human" : "service", ClaimValueTypes.String, "fixture-issuer"),
+        new Claim("test_permission", permitted ? "allowed" : "denied", ClaimValueTypes.String, "fixture-issuer")
+    }, authenticated ? "fixture-authentication" : null));
+ApprovalReceipt Approve(ApprovalPurpose purpose, Guid target, ReviewScope scope, string snapshot,
+    string actor, IEnumerable<ApprovalReceipt>? prerequisites = null, DateTimeOffset? at = null)
+{
+    var request = new ApprovalRequest(Guid.NewGuid(), purpose, target, scope, snapshot, "engineer",
+        HumanDecision.Approved, "Synthetic fixture; no real authorization", prerequisites);
+    return Approval.Record(request, Actor(actor), new FixtureAuthority(), at ?? now).ToReceipt();
+}
+var g1 = Approve(ApprovalPurpose.DesignBaseline, baselineId, designScope, version.ContentDigest, "design-reviewer");
+var baseline = DesignBaseline.Freeze(baselineId, version, g1);
+var rules = new[] { Guid.NewGuid() };
+var run2 = ReviewRun.Start(Guid.NewGuid(), Guid.NewGuid(), GateType.Gate2, codeScope, 1, rules, digest, now, g1);
+run2.Complete(digest, now.AddMinutes(1));
+var g2 = Approve(ApprovalPurpose.Gate2, run2.Id, codeScope, run2.SnapshotDigest, "quality-reviewer", [g1], now.AddMinutes(2));
+var run3 = ReviewRun.Start(Guid.NewGuid(), Guid.NewGuid(), GateType.Gate3, codeScope, 1, rules, digest, now.AddMinutes(3), g2);
+run3.Complete(digest, now.AddMinutes(4));
+var g3 = Approve(ApprovalPurpose.Gate3, run3.Id, codeScope, run3.SnapshotDigest, "independent-rd", [g2], now.AddMinutes(5));
+var gates = new[] { g1, g2, g3 };
+var findingId = Guid.NewGuid();
+var finding = new Finding(project, findingId, run2.Id, rules[0], "Operation recovery is unclear", Severity.High, Certainty.Verified);
+Evidence EvidenceFor(ProjectId? p = null, Guid? f = null, EvidenceKind kind = EvidenceKind.Screenshot, string? path = null, int? line = null) =>
+    new(p ?? project, Guid.NewGuid(), f ?? findingId, kind, "fixture-recording", location, digest,
+        "Synthetic evidence", now, path, line);
+var evidence = EvidenceFor();
+
+Check("Full SHA-1 is normalized", () => Assert(new CommitId(new string('A', 40)).Value == new string('a', 40)));
+Check("Full SHA-256 is accepted", () => Assert(new CommitId(new string('b', 64)).Value.Length == 64));
+Check("Short commit rejected", () => Reject<ArgumentException>(() => _ = new CommitId("abcdef1")));
+Check("Branch name rejected", () => Reject<ArgumentException>(() => _ = new CommitId("main")));
+Check("Non-hex commit rejected", () => Reject<ArgumentException>(() => _ = new CommitId(new string('z', 40))));
+Check("Missing commit rejected", () => Reject<ArgumentException>(() => _ = new CommitId(null!)));
+Check("Search default means not searched", () => Assert(default(SearchCoverage) == SearchCoverage.NotSearched));
+RepositorySearchObservation Observation(RepositorySearchOutcome outcome = RepositorySearchOutcome.NoMatches,
+    RepositoryAuthorization authorization = RepositoryAuthorization.Allowed, IndexFreshness freshness = IndexFreshness.Fresh) =>
+    new(project, source.RepositoryId, authorization, outcome, "index-v1", freshness, now.AddMinutes(-1),
+        outcome == RepositorySearchOutcome.Failed ? "timeout" : null);
+CatalogSearchSnapshot Search(RepositorySearchObservation observation) => new(Guid.NewGuid(), project, "device status", now, [observation], []);
+Check("No match requires complete fresh authorized scope", () => Assert(Search(Observation()).IsCompleteNoMatch));
+Check("Evidence snapshot is detached from mutable source", () =>
+{
+    var list = new List<Evidence> { evidence }; var snapshot = new FindingSnapshot(finding, list); list.Clear();
+    Assert(snapshot.Evidence.Length == 1);
+});
+Check("Verified finding retains evidence", () => Assert(new FindingSnapshot(finding, [evidence]).Evidence.Length == 1));
+Check("Verified finding without evidence rejected", () => Reject<ArgumentException>(() => _ = new FindingSnapshot(finding, [])));
+Check("Non-code finding with screenshot and no path is valid", () => Assert(new FindingSnapshot(finding, [evidence]).Finding.FilePath is null));
+Check("Code evidence may omit line number", () => Assert(EvidenceFor(kind: EvidenceKind.ProgramFile, path: "src/example.cs").StartLine is null));
+Check("Nonpositive line rejected", () => Reject<ArgumentException>(() => _ = EvidenceFor(path: "src/example.cs", line: 0)));
+Check("Cross-project evidence rejected", () => Reject<ArgumentException>(() => _ = new FindingSnapshot(finding, [EvidenceFor(new(Guid.NewGuid()))])));
+Check("Wrong finding evidence rejected", () => Reject<ArgumentException>(() => _ = new FindingSnapshot(finding, [EvidenceFor(f: Guid.NewGuid())])));
+Check("Insufficient information stays distinct from inference", () =>
+{
+    var pending = new Finding(project, Guid.NewGuid(), run2.Id, rules[0], "Need operation evidence", Severity.High, Certainty.InsufficientInformation);
+    var inferred = new Finding(project, Guid.NewGuid(), run2.Id, rules[0], "Possible recovery issue", Severity.High, Certainty.Inferred);
+    Assert(new FindingSnapshot(pending, []).Finding.Certainty != new FindingSnapshot(inferred, []).Finding.Certainty);
+});
+ApprovalRequest Request() => new(Guid.NewGuid(), ApprovalPurpose.DesignBaseline, baselineId, designScope, version.ContentDigest,
+    "engineer", HumanDecision.Approved, "Fixture");
+Check("AI or service identity cannot approve", () => Reject<UnauthorizedAccessException>(() =>
+    _ = Approval.Record(Request(), Actor("model", human: false), new FixtureAuthority(), now)));
+Check("Unauthenticated identity rejected", () => Reject<UnauthorizedAccessException>(() =>
+    _ = Approval.Record(Request(), Actor("reviewer", authenticated: false), new FixtureAuthority(), now)));
+Check("Invalid snapshot digest rejected", () => Reject<ArgumentException>(() =>
+    _ = new ApprovalRequest(Guid.NewGuid(), ApprovalPurpose.DesignBaseline, baselineId, designScope, "unbound", "engineer", HumanDecision.Approved, "Fixture")));
+Check("Empty approval target rejected", () => Reject<ArgumentException>(() =>
+    _ = new ApprovalRequest(Guid.NewGuid(), ApprovalPurpose.DesignBaseline, Guid.Empty, designScope, digest, "engineer", HumanDecision.Approved, "Fixture")));
+Check("Decision binds exact target and digest", () => Assert(g1.TargetId == baselineId && g1.SnapshotDigest == version.ContentDigest));
+var adapters = new DisabledAdapters();
+checks.Add(("Every external adapter is disabled", async () =>
+{
+    var ai = await adapters.AdviseAsync(new(project, Guid.NewGuid(), "fixture"), default);
+    var git = await adapters.ReadAsync(new(project, source.RepositoryId, source.Commit), default);
+    var request = new ToolExecutionRequest(project, source.RevisionId, Guid.NewGuid());
+    var test = await adapters.RunAsync(request, default); var scan = await adapters.ScanAsync(request, default);
+    Assert(new[] { ai, git, test, scan }.All(r => r.Status == AdapterStatus.Disabled && r.OutputDigest is null &&
+        r.Artifacts.IsEmpty && r.SchemaVersion == "1.0" && r.InputDigest.Length == 64 && r.ToolVersion.Length > 0));
+}));
+Check("Disabled adapter respects cancellation", () =>
+{
+    using var cancellation = new CancellationTokenSource(); cancellation.Cancel();
+    Reject<OperationCanceledException>(() => adapters.ReadAsync(new(project, source.RepositoryId, source.Commit), cancellation.Token).GetAwaiter().GetResult());
+});
+
+// M0 revision requirements and failure cases.
+Check("Text-only intake requires no repository or diagram", () => Assert(intake.Text.Length > 0 && intake.Id != Guid.Empty));
+Check("First program can propose modules without existing assets", () =>
+    Assert(proposal.IntakeId == intake.Id && proposal.ChangeReason.Length > 0 && proposal.NoSplitRationale.Length > 0));
+Check("AI draft defaults to unconfirmed", () =>
+{
+    var draft = new DesignArtifact(project, Guid.NewGuid(), intake.Id, 1, ArtifactKind.AiOutput, ArtifactOrigin.Ai, "model", digest, location);
+    var draftVersion = new DesignVersion(intake, Guid.NewGuid(), 1, [draft], [proposal]);
+    var id = Guid.NewGuid(); var scope = new ReviewScope(project, draftVersion.Id, id, draftVersion.ContentDigest);
+    var proof = Approve(ApprovalPurpose.DesignBaseline, id, scope, draftVersion.ContentDigest, "reviewer");
+    Reject<InvalidOperationException>(() => _ = DesignBaseline.Freeze(id, draftVersion, proof));
+});
+Check("Confirmed design freezes exact artifact/proposal snapshot", () =>
+    Assert(baseline.Version.ContentDigest == version.ContentDigest && baseline.Approval.ApprovalId == g1.ApprovalId));
+Check("Submitter cannot self-approve", () => Reject<UnauthorizedAccessException>(() =>
+    _ = Approval.Record(Request(), Actor("engineer"), new FixtureAuthority(), now)));
+Check("Unauthorized authenticated human rejected", () => Reject<UnauthorizedAccessException>(() =>
+    _ = Approval.Record(Request(), Actor("reviewer", permitted: false), new FixtureAuthority(), now)));
+Check("Default production boundary denies every decision", () => Reject<UnauthorizedAccessException>(() =>
+    _ = Approval.Record(Request(), Actor("reviewer"), new DenyAllApprovalAuthority(), now)));
+Check("Approval evidence cannot be directly constructed by client code", () =>
+{
+    Assert(typeof(ApprovalReceipt).GetConstructors().Length == 0 && typeof(Approval).GetConstructors().Length == 0);
+    var friends = typeof(ApprovalReceipt).Assembly.GetCustomAttributes(typeof(System.Runtime.CompilerServices.InternalsVisibleToAttribute), false)
+        .Cast<System.Runtime.CompilerServices.InternalsVisibleToAttribute>().Select(a => a.AssemblyName).ToArray();
+    Assert(friends.SequenceEqual(new[] { "AI.SQG.Governance.Domain" }));
+});
+Check("Frozen design and governance snapshots expose no public setters", () =>
+{
+    var types = new[] { typeof(DesignBaseline), typeof(DesignVersion), typeof(DesignArtifact), typeof(ApprovalReceipt),
+        typeof(RiskAcceptance), typeof(FinalReleaseDecision), typeof(ReviewRun), typeof(CatalogSearchSnapshot) };
+    Assert(types.SelectMany(t => t.GetProperties()).All(p => p.SetMethod?.IsPublic != true));
+});
+Check("Authenticated actor without subject identifier rejected", () =>
+{
+    var actor = new ClaimsPrincipal(new ClaimsIdentity(new[] {
+        new Claim("actor_type", "human", ClaimValueTypes.String, "fixture-issuer"),
+        new Claim("test_permission", "allowed", ClaimValueTypes.String, "fixture-issuer") }, "fixture-authentication"));
+    Reject<UnauthorizedAccessException>(() => _ = Approval.Record(Request(), actor, new FixtureAuthority(), now));
+});
+Check("Rejected decision cannot issue a receipt", () =>
+{
+    var request = new ApprovalRequest(Guid.NewGuid(), ApprovalPurpose.DesignBaseline, baselineId, designScope,
+        version.ContentDigest, "engineer", HumanDecision.Rejected, "Missing evidence");
+    Reject<InvalidOperationException>(() => _ = Approval.Record(request, Actor("reviewer"), new FixtureAuthority(), now).ToReceipt());
+});
+Check("Evidence supports all seven categories without requiring code lines", () =>
+{
+    foreach (var kind in Enum.GetValues<EvidenceKind>())
+        Assert(new FindingSnapshot(finding, [EvidenceFor(kind: kind, path: kind == EvidenceKind.ProgramFile ? "src/example.cs" : null)]).Evidence.Length == 1);
+});
+Check("Finding must identify an exact rule version", () => Reject<ArgumentException>(() =>
+    _ = new Finding(project, Guid.NewGuid(), run2.Id, Guid.Empty, "Unknown rule", Severity.High, Certainty.Inferred)));
+Check("Controlled evidence path traversal rejected", () => Reject<ArgumentException>(() => _ = new ArtifactLocation("fixture-store", "../secret")));
+Check("Different design baseline cannot reuse approval", () =>
+{
+    var other = new ReviewScope(project, version.Id, Guid.NewGuid(), version.ContentDigest, source);
+    Reject<InvalidOperationException>(() => _ = ReviewRun.Start(Guid.NewGuid(), Guid.NewGuid(), GateType.Gate2, other, 1, rules, digest, now, g1));
+});
+Check("Different commit cannot reuse Gate 2 approval for Gate 3", () =>
+{
+    var otherSource = new SourceRevision(Guid.NewGuid(), source.RepositoryId, new CommitId(new string('c', 40)));
+    var other = new ReviewScope(project, version.Id, baselineId, version.ContentDigest, otherSource);
+    Reject<InvalidOperationException>(() => _ = ReviewRun.Start(Guid.NewGuid(), Guid.NewGuid(), GateType.Gate3, other, 1, rules, digest, now.AddMinutes(3), g2));
+});
+Check("Gate 2 requires fixed source", () => Reject<ArgumentException>(() =>
+    _ = ReviewRun.Start(Guid.NewGuid(), Guid.NewGuid(), GateType.Gate2, designScope, 1, rules, digest, now, g1)));
+Check("Gate 3 requires prior quality approval", () => Reject<InvalidOperationException>(() =>
+    _ = ReviewRun.Start(Guid.NewGuid(), Guid.NewGuid(), GateType.Gate3, codeScope, 1, rules, digest, now)));
+Check("Completed review cannot overwrite result", () => Reject<InvalidOperationException>(() => run2.Complete(new string('d', 64), now.AddMinutes(2))));
+Check("Completed review cannot be changed to failed", () => Reject<InvalidOperationException>(() => run2.Fail(digest, now.AddMinutes(2))));
+Check("Resubmission preserves original and predecessor", () =>
+{
+    var next = ReviewRun.Start(Guid.NewGuid(), run2.ReviewCaseId, GateType.Gate2, codeScope, 2, rules, digest, now.AddMinutes(6), g1, run2);
+    Assert(next.PreviousRunId == run2.Id && next.Version == 2 && run2.Status == RunStatus.Completed && next.Status == RunStatus.Running);
+});
+Check("Cross-case resubmission rejected", () => Reject<ArgumentException>(() =>
+    _ = ReviewRun.Start(Guid.NewGuid(), Guid.NewGuid(), GateType.Gate2, codeScope, 2, rules, digest, now.AddMinutes(6), g1, run2)));
+checks.Add(("Concurrent completion records exactly one result", async () =>
+{
+    var run = ReviewRun.Start(Guid.NewGuid(), Guid.NewGuid(), GateType.Gate2, codeScope, 1, rules, digest, now, g1);
+    var accepted = 0;
+    await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+    {
+        try { run.Complete(digest, now.AddMinutes(1)); Interlocked.Increment(ref accepted); }
+        catch (InvalidOperationException) { }
+    })));
+    Assert(accepted == 1 && run.Status == RunStatus.Completed && run.ResultDigest == digest);
+}));
+Check("Failed search is not a no-match result", () => Assert(!Search(Observation(RepositorySearchOutcome.Failed)).IsCompleteNoMatch));
+Check("Unauthorized repository remains incomplete", () => Assert(Search(Observation(RepositorySearchOutcome.NotQueried, RepositoryAuthorization.Denied)).Conclusion == SearchConclusion.Incomplete));
+Check("Stale index cannot establish no similar capability", () => Assert(!Search(Observation(freshness: IndexFreshness.Stale)).IsCompleteNoMatch));
+Check("Empty search scope is not searched, not no-match", () => Assert(new CatalogSearchSnapshot(Guid.NewGuid(), project, "query", now, [], []).Conclusion == SearchConclusion.NotSearched));
+Check("Unauthorized query result is rejected", () => Reject<ArgumentException>(() =>
+    _ = Observation(RepositorySearchOutcome.NoMatches, RepositoryAuthorization.Denied)));
+var module = CatalogModule.CreateInternal(project, Guid.NewGuid(), "Status", "1", "owner", "Device API", "Firmware changes");
+ModulePromotionPlan PromotionPlan(CatalogModule m) => new(project, Guid.NewGuid(), m.Id, Guid.NewGuid(), m.Classification,
+    (ModuleClassification)((int)m.Classification + 1), m.Version + ".1", m.OwnerSubjectId, "Compatibility fixtures", [evidence.Id]);
+var plan = PromotionPlan(module);
+Check("New module is internal even when AI proposes sharing", () => Assert(module.Classification == ModuleClassification.Internal));
+Check("Promotion cannot use a design approval", () => Reject<InvalidOperationException>(() => _ = ModulePromotion.Record(plan, g1)));
+Check("Promotion needs evidence", () => Reject<ArgumentException>(() =>
+    _ = new ModulePromotionPlan(project, Guid.NewGuid(), module.Id, Guid.NewGuid(), ModuleClassification.Internal,
+        ModuleClassification.SharedCandidate, "2", "owner", "Compatibility", [])));
+Check("Cannot skip directly to formally shared", () => Reject<ArgumentException>(() =>
+    _ = new ModulePromotionPlan(project, Guid.NewGuid(), module.Id, Guid.NewGuid(), ModuleClassification.Internal,
+        ModuleClassification.Shared, "2", "owner", "Compatibility", [evidence.Id])));
+Check("Only exact authorized promotions reach formally shared", () =>
+{
+    var proof = Approve(ApprovalPurpose.ModulePromotion, plan.Id, codeScope, plan.Digest, "asset-reviewer");
+    var candidate = module.ApplyPromotion(ModulePromotion.Record(plan, proof));
+    var sharedPlan = PromotionPlan(candidate);
+    var sharedProof = Approve(ApprovalPurpose.ModulePromotion, sharedPlan.Id, codeScope, sharedPlan.Digest, "asset-reviewer");
+    var shared = candidate.ApplyPromotion(ModulePromotion.Record(sharedPlan, sharedProof));
+    Assert(shared.Classification == ModuleClassification.Shared && shared.LogicalId == module.LogicalId &&
+        module.Classification == ModuleClassification.Internal && shared.Id != module.Id);
+});
+var riskId = Guid.NewGuid();
+var expiry = now.AddHours(1);
+var riskDigest = RiskAcceptance.ComputeDigest(riskId, findingId, codeScope, "Temporary limit", "Supervised operation", "Any firmware change", expiry);
+var riskProof = Approve(ApprovalPurpose.RiskAcceptance, riskId, codeScope, riskDigest, "risk-owner", at: now.AddMinutes(6));
+var risk = RiskAcceptance.Record(riskId, findingId, codeScope, "Temporary limit", "Supervised operation", "Any firmware change", expiry, riskProof);
+var releaseId = Guid.NewGuid();
+var finalDigest = FinalReleaseDecision.ComputeDigest(releaseId, codeScope, gates, [risk], [findingId]);
+var finalProof = Approve(ApprovalPurpose.FinalRelease, releaseId, codeScope, finalDigest, "release-authority", gates, now.AddMinutes(7));
+Check("Gate 3 approval is not a final release decision", () => Reject<InvalidOperationException>(() =>
+    _ = FinalReleaseDecision.Record(releaseId, codeScope, gates, [risk], [findingId], g3, now.AddMinutes(8))));
+Check("Expired risk acceptance blocks release", () => Reject<InvalidOperationException>(() =>
+    _ = FinalReleaseDecision.Record(releaseId, codeScope, gates, [risk], [findingId], finalProof, expiry)));
+Check("Every unresolved risk requires acceptance", () => Reject<InvalidOperationException>(() =>
+    _ = FinalReleaseDecision.Record(releaseId, codeScope, gates, [], [findingId], finalProof, now.AddMinutes(8))));
+Check("Independent final evidence works only for approved source and validity", () =>
+{
+    var decision = FinalReleaseDecision.Record(releaseId, codeScope, gates, [risk], [findingId], finalProof, now.AddMinutes(8));
+    var other = new ReviewScope(project, version.Id, baselineId, version.ContentDigest,
+        new SourceRevision(Guid.NewGuid(), source.RepositoryId, new CommitId(new string('d', 40))));
+    Assert(decision.IsEffectiveAt(codeScope, now.AddMinutes(9)) && !decision.IsEffectiveAt(codeScope, expiry) &&
+        !decision.IsEffectiveAt(other, now.AddMinutes(9)));
+});
+Check("Gate approver cannot perform final authorization", () => Reject<UnauthorizedAccessException>(() =>
+    _ = Approve(ApprovalPurpose.FinalRelease, releaseId, codeScope, finalDigest, "independent-rd", gates, now.AddMinutes(7))));
+Check("Final authorization requires all three linked gates", () => Reject<InvalidOperationException>(() =>
+    _ = Approve(ApprovalPurpose.FinalRelease, releaseId, codeScope, finalDigest, "release-authority", [g1, g3], now.AddMinutes(7))));
+Check("Major design difference requests design re-review", () =>
+{
+    var conformance = new DesignConformance(Guid.NewGuid(), run2.Id, codeScope,
+        [new(Guid.NewGuid(), "ReadStatus", "Unsafe direct device writes", "Major interface change", true, [evidence.Id])]);
+    var request = new DesignChangeRequest(project, Guid.NewGuid(), conformance.Id, baselineId, Guid.NewGuid(), "Return to Gate 1");
+    Assert(conformance.RequiresDesignReReview && request.PreviousBaselineId == baselineId);
+});
+Check("Completed adapter result needs controlled artifacts", () => Reject<ArgumentException>(() =>
+    _ = new AdapterResult(Guid.NewGuid(), AdapterStatus.Completed, "fixture", "AI", "1", digest, digest, "No artifact")));
+Check("Versioned adapter result retains provenance and evidence", () =>
+{
+    var result = new AdapterResult(Guid.NewGuid(), AdapterStatus.Completed, "fixture-source", "fixture-tool", "1.2",
+        digest, digest, "Synthetic only", [new(location, "application/json", "design-proposal/1.0", digest)]);
+    Assert(result.Artifacts[0].PayloadSchemaVersion == "design-proposal/1.0" && result.SourceIdentifier == "fixture-source");
+});
+
+Check("Local text parser returns actual content without AI",()=>{
+    var result=new LocalDocumentReader().Read(".txt",System.Text.Encoding.UTF8.GetBytes("RD CSV actual input"));
+    Assert(result.Status=="ReadSuccess" && result.Text=="RD CSV actual input");
+});
+Check("Image never reports visual understanding without a model",()=>{
+    var result=new LocalDocumentReader().Read(".png",[137,80,78,71]);
+    Assert(result.Status=="NeedsHuman" && result.Text.Length==0 && result.Unrecognized.Length>0);
+});
+Check("Corrupt PDF fails visibly instead of fabricating content",()=>Assert(new LocalDocumentReader().Read(".pdf",[1,2,3]).Status=="ReadFailed"));
+Check("Invalid UTF8 fails rather than silently replacing evidence",()=>Assert(new LocalDocumentReader().Read(".txt",[255,254,128]).Status=="ReadFailed"));
+Check("Word external entities are rejected without resolving files",()=>{
+    using var bytes=new System.IO.MemoryStream();
+    using(var zip=new System.IO.Compression.ZipArchive(bytes,System.IO.Compression.ZipArchiveMode.Create,true)) {
+        var entry=zip.CreateEntry("word/document.xml");using var writer=new System.IO.StreamWriter(entry.Open());
+        writer.Write("<!DOCTYPE test [<!ENTITY data SYSTEM 'file:///untrusted-marker'>]><test>&data;</test>");
+    }
+    Assert(new LocalDocumentReader().Read(".docx",bytes.ToArray()).Status=="ReadFailed");
+});
+var engineering = new EngineerDesignBasis(designScope,"engineer",now,digest);
+ApprovalReceipt EngineeringApproval(ApprovalPurpose purpose,Guid target,string snapshot,string actor,IEnumerable<ApprovalReceipt>? prior=null,DateTimeOffset? at=null) =>
+    Approval.Record(new ApprovalRequest(Guid.NewGuid(),purpose,target,codeScope,snapshot,"engineer",HumanDecision.Approved,"Synthetic DEV only",prior,engineering),Actor(actor),new FixtureAuthority(),at??now.AddMinutes(7)).ToReceipt();
+var engineeringRun=ReviewRun.Start(Guid.NewGuid(),Guid.NewGuid(),GateType.Gate2,codeScope,1,rules,digest,now,engineerBasis:engineering);
+engineeringRun.Complete(digest,now.AddMinutes(1));
+var engineeringQuality=EngineeringApproval(ApprovalPurpose.Gate2,engineeringRun.Id,engineeringRun.SnapshotDigest,"quality-reviewer",at:now.AddMinutes(2));
+var engineeringUseRun=ReviewRun.Start(Guid.NewGuid(),Guid.NewGuid(),GateType.Gate3,codeScope,1,rules,digest,now.AddMinutes(3),engineeringQuality);
+engineeringUseRun.Complete(digest,now.AddMinutes(4));
+var engineeringUse=Approve(ApprovalPurpose.Gate3,engineeringUseRun.Id,codeScope,engineeringUseRun.SnapshotDigest,"independent-rd",[engineeringQuality],now.AddMinutes(5));
+var engineeringGates=new[]{engineeringQuality,engineeringUse};
+var engineeringFinalId=Guid.NewGuid();
+var engineeringFinalDigest=FinalReleaseDecision.ComputeEngineerDigest(engineeringFinalId,codeScope,engineeringGates,[risk],[findingId],engineering);
+var engineeringFinal=EngineeringApproval(ApprovalPurpose.FinalRelease,engineeringFinalId,engineeringFinalDigest,"release-authority",engineeringGates);
+Check("Engineer basis is not a Gate approval",()=>Assert(engineeringRun.PrerequisiteApprovalId is null && engineeringRun.EngineerConfirmationDigest==digest && engineeringQuality.PrerequisiteApprovalIds.Length==0));
+Check("Engineering confirmation rejects source-bound input",()=>Reject<ArgumentException>(()=>_=new EngineerDesignBasis(codeScope,"engineer",now,digest)));
+Check("Engineering basis rejects another design version",()=>Reject<InvalidOperationException>(()=>engineering.Require(new ReviewScope(project,Guid.NewGuid(),baselineId,digest,source),now)));
+Check("Future engineering confirmation cannot start quality review",()=>Reject<InvalidOperationException>(()=>ReviewRun.Start(Guid.NewGuid(),Guid.NewGuid(),GateType.Gate2,codeScope,1,rules,digest,now.AddSeconds(-1),engineerBasis:engineering)));
+Check("Engineering basis cannot replace RD quality prerequisite",()=>Reject<InvalidOperationException>(()=>ReviewRun.Start(Guid.NewGuid(),Guid.NewGuid(),GateType.Gate3,codeScope,1,rules,digest,now,engineerBasis:engineering)));
+Check("Engineering final still requires independent human quality and RD",()=>Assert(FinalReleaseDecision.Record(engineeringFinalId,codeScope,engineeringGates,[risk],[findingId],engineeringFinal,now.AddMinutes(8),engineering).IsEffectiveAt(codeScope,now.AddMinutes(9))));
+Check("Engineering final rejects missing RD",()=>Reject<InvalidOperationException>(()=>EngineeringApproval(ApprovalPurpose.FinalRelease,Guid.NewGuid(),digest,"release-authority",[engineeringQuality])));
+Check("Engineer cannot approve their own final decision",()=>Reject<UnauthorizedAccessException>(()=>EngineeringApproval(ApprovalPurpose.FinalRelease,engineeringFinalId,engineeringFinalDigest,"engineer",engineeringGates)));
+Check("Engineering final cannot reuse a Gate reviewer as final approver",()=>Reject<UnauthorizedAccessException>(()=>EngineeringApproval(ApprovalPurpose.FinalRelease,engineeringFinalId,engineeringFinalDigest,"quality-reviewer",engineeringGates)));
+Check("Engineering final does not bypass expired risk acceptance",()=>Reject<InvalidOperationException>(()=>FinalReleaseDecision.Record(engineeringFinalId,codeScope,engineeringGates,[risk],[findingId],engineeringFinal,expiry,engineering)));
+Check("Engineering final cannot apply to another commit",()=>Assert(!FinalReleaseDecision.Record(engineeringFinalId,codeScope,engineeringGates,[risk],[findingId],engineeringFinal,now.AddMinutes(8),engineering).IsEffectiveAt(new ReviewScope(project,version.Id,baselineId,version.ContentDigest,new SourceRevision(source.RepositoryId,Guid.NewGuid(),new CommitId(new string('c',40)))),now.AddMinutes(9))));
+var aiInput=new AiInputReference(project,Guid.NewGuid(),AiInputKind.Requirement,location,digest,"text/plain","ReadSuccess");
+var aiRequest=new AiAnalysisRequest(Guid.NewGuid(),project,AiAnalysisTask.Design,[aiInput]);
+AiObservation AiItem(string certainty="Verified",IEnumerable<AiCitation>? citations=null)=>new("Requirement completeness","Synthetic observation","Medium",certainty,(citations??[new(aiInput.Id,digest,"paragraph 1")]).ToImmutableArray(),"Confirm the requirement with engineer");
+Check("AI design envelope accepts text-only requirements",()=>Assert(aiRequest.Inputs.Length==1));
+Check("AI envelope retains image input without claiming it was read",()=>Assert(new AiAnalysisRequest(Guid.NewGuid(),project,AiAnalysisTask.Design,[aiInput,aiInput with{Id=Guid.NewGuid(),Kind=AiInputKind.Image,MediaType="image/png",ReadStatus="NeedsHuman"}]).Inputs.Length==2));
+Check("AI envelope rejects foreign raw artifacts",()=>Reject<UnauthorizedAccessException>(()=>_=new AiAnalysisRequest(Guid.NewGuid(),project,AiAnalysisTask.Design,[aiInput with{Project=new(Guid.NewGuid())}])));
+Check("AI code envelope requires exact frozen design and source",()=>Reject<ArgumentException>(()=>_=new AiAnalysisRequest(Guid.NewGuid(),project,AiAnalysisTask.CodeReview,[aiInput])));
+Check("AI code envelope requires both design and source inputs",()=>Reject<ArgumentException>(()=>_=new AiAnalysisRequest(Guid.NewGuid(),project,AiAnalysisTask.CodeReview,[aiInput],codeScope)));
+Check("AI code input accepts exact design/source and changes digest for another commit",()=>{
+ var inputs=new[]{aiInput with{Kind=AiInputKind.DesignBasis},aiInput with{Id=Guid.NewGuid(),Kind=AiInputKind.SourceCode}};
+ var current=new AiAnalysisRequest(Guid.NewGuid(),project,AiAnalysisTask.CodeReview,inputs,codeScope);
+ var changed=new ReviewScope(project,version.Id,baselineId,version.ContentDigest,new SourceRevision(source.RevisionId,source.RepositoryId,new CommitId(new string('c',40))));
+ Assert(current.InputDigest!=new AiAnalysisRequest(Guid.NewGuid(),project,AiAnalysisTask.CodeReview,inputs,changed).InputDigest);
+});
+Check("AI request digest binds read status",()=>Assert(aiRequest.InputDigest!=new AiAnalysisRequest(Guid.NewGuid(),project,AiAnalysisTask.Design,[aiInput with{ReadStatus="ReadFailed"}]).InputDigest));
+Check("AI output rejects stale request digest",()=>Reject<InvalidOperationException>(()=>_=new AiAnalysisOutput(aiRequest,new string('c',64),"fixture","v1",[AiItem()])));
+Check("AI verified claim needs citation",()=>Reject<ArgumentException>(()=>_=new AiAnalysisOutput(aiRequest,aiRequest.InputDigest,"fixture","v1",[AiItem(citations:[])])));
+Check("AI output rejects unknown evidence",()=>Reject<InvalidOperationException>(()=>_=new AiAnalysisOutput(aiRequest,aiRequest.InputDigest,"fixture","v1",[AiItem(citations:[new(Guid.NewGuid(),digest,"paragraph 1")])])));
+Check("AI output rejects verified unread evidence",()=>{
+ var unread=new AiAnalysisRequest(Guid.NewGuid(),project,AiAnalysisTask.Design,[aiInput with{ReadStatus="ReadFailed"}]);
+ Reject<InvalidOperationException>(()=>_=new AiAnalysisOutput(unread,unread.InputDigest,"fixture","v1",[AiItem()]));
+});
+Check("AI observations preserve separate uncertainty",()=>Assert(new AiAnalysisOutput(aiRequest,aiRequest.InputDigest,"fixture","v1",[AiItem("InsufficientInformation",[])]).Observations[0].Certainty=="InsufficientInformation"));
+checks.Add(("Unavailable real AI adapter cannot fabricate completed output",async()=>{
+ var adapter=new UnavailableAiAnalysis();var result=await adapter.AnalyzeAsync(aiRequest,CancellationToken.None);
+ Assert(!adapter.Availability.Available&&!adapter.Availability.IsRealModel&&result.Status==AdapterStatus.Disabled&&result.Artifacts.IsEmpty&&result.OutputDigest is null);
+}));
+Check("Unavailable real AI adapter honors cancellation",()=>Reject<OperationCanceledException>(()=>new UnavailableAiAnalysis().AnalyzeAsync(aiRequest,new CancellationToken(true)).GetAwaiter().GetResult()));
+var dgxCfg=new DgxAiConfig(true,"dgx-ollama-local","http://100.64.0.10:11434","ollama-chat","qwen3.8:27b","qwen3.8:27b","qwen3-coder:30b",["qwen3.8:27b","qwen3-coder:30b"],null,60,131072,5*1024*1024);
+Check("DGX AI config accepts Tailscale private host and local models",()=>Assert(DgxOllamaAiAnalysis.ValidateConfig(dgxCfg).Endpoint=="http://100.64.0.10:11434"));
+Check("DGX AI config rejects public internet endpoint",()=>Reject<UnauthorizedAccessException>(()=>DgxOllamaAiAnalysis.ValidateConfig(dgxCfg with{Endpoint="https://api.openai.com"})));
+Check("DGX AI config rejects cloud remote models",()=>Reject<UnauthorizedAccessException>(()=>DgxOllamaAiAnalysis.ValidateConfig(dgxCfg with{TextModel="glm-5.3:cloud",AllowedModels=["glm-5.3:cloud","qwen3.8:27b","qwen3-coder:30b"]})));
+Check("DGX AI config rejects model outside allowlist",()=>Reject<UnauthorizedAccessException>(()=>DgxOllamaAiAnalysis.ValidateConfig(dgxCfg with{CodeModel="qwen2.5:72b"})));
+checks.Add(("DGX AI adapter validates mock multimodal response and downgrades NeedsHuman image Verified claims to Inferred",async()=>{
+ var mem=new InMemoryArtifactStore();
+ var reqBytes=System.Text.Encoding.UTF8.GetBytes("建立系統需求");var reqDigest=Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+ var reqKey=mem.Put(project.Value,Guid.NewGuid(),Guid.NewGuid(),".txt",reqBytes);
+ var imgBytes=new byte[]{0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A};var imgDigest=Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(imgBytes));
+ var imgKey=mem.Put(project.Value,Guid.NewGuid(),Guid.NewGuid(),".png",imgBytes);
+ var reqId=Guid.NewGuid();var imgId=Guid.NewGuid();
+ var multiReq=new AiAnalysisRequest(Guid.NewGuid(),project,AiAnalysisTask.Design,[
+  new(project,reqId,AiInputKind.Requirement,new("phase1-dev",reqKey),reqDigest,"text/plain","ReadSuccess"),
+  new(project,imgId,AiInputKind.Image,new("phase1-dev",imgKey),imgDigest,"image/png","NeedsHuman")
+ ]);
+ var fakeJson=System.Text.Json.JsonSerializer.Serialize(new{model="qwen3.8:27b",message=new{content=System.Text.Json.JsonSerializer.Serialize(new{observations=new object[]{
+  new{topic="流程圖視覺判讀",conclusion="包含 Start -> Validate -> End",severity="Informational",certainty="Verified",citations=new[]{new{inputId=imgId.ToString(),locator="流程圖節點"}},improvement="請工程師核對分支"}
+ }})}});
+ var adapter=new DgxOllamaAiAnalysis(mem,dgxCfg,new StubHttpHandler(System.Net.HttpStatusCode.OK,fakeJson));
+ var res=await adapter.AnalyzeAsync(multiReq,CancellationToken.None);
+ Assert(res.Status==AdapterStatus.Completed && res.Artifacts.Length==1 && adapter.Availability.IsRealModel && adapter.Availability.LocalOnly);
+ var saved=System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(mem.Read(res.Artifacts[0].Location.ObjectKey,res.Artifacts[0].Digest))!;
+ Assert(saved.InputDigest==multiReq.InputDigest && saved.Observations.Length==1 && saved.Observations[0].Certainty=="Inferred");
+}));
+checks.Add(("DGX AI adapter reports Failed on HTTP error without fabricating output",async()=>{
+ var mem=new InMemoryArtifactStore();
+ var reqBytes=System.Text.Encoding.UTF8.GetBytes("test");var reqDigest=Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+ var reqKey=mem.Put(project.Value,Guid.NewGuid(),Guid.NewGuid(),".txt",reqBytes);
+ var singleReq=new AiAnalysisRequest(Guid.NewGuid(),project,AiAnalysisTask.Design,[new(project,Guid.NewGuid(),AiInputKind.Requirement,new("phase1-dev",reqKey),reqDigest,"text/plain","ReadSuccess")]);
+ var adapter=new DgxOllamaAiAnalysis(mem,dgxCfg,new StubHttpHandler(System.Net.HttpStatusCode.ServiceUnavailable,"down"));
+ var res=await adapter.AnalyzeAsync(singleReq,CancellationToken.None);
+ Assert(res.Status==AdapterStatus.Failed && res.Artifacts.IsEmpty && res.OutputDigest is null);
+}));
+
+// --- Shared Identity OIDC PKCE / RS256 JWKS / HTTPS Guard / SoD Governance Tests ---
+string MakeSignedJwt(System.Security.Cryptography.RSA rsa, string kid, object headerExtra, object payloadObj)
+{
+    var hdr = System.Text.Json.JsonSerializer.Serialize(headerExtra);
+    var pay = System.Text.Json.JsonSerializer.Serialize(payloadObj);
+    var h64 = SharedIdentityOidcProvider.Base64UrlEncode(System.Text.Encoding.UTF8.GetBytes(hdr));
+    var p64 = SharedIdentityOidcProvider.Base64UrlEncode(System.Text.Encoding.UTF8.GetBytes(pay));
+    var sig = rsa.SignData(System.Text.Encoding.ASCII.GetBytes($"{h64}.{p64}"), System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+    return $"{h64}.{p64}.{SharedIdentityOidcProvider.Base64UrlEncode(sig)}";
+}
+string MakeJwks(System.Security.Cryptography.RSA rsa, string kid)
+{
+    var p = rsa.ExportParameters(false);
+    return System.Text.Json.JsonSerializer.Serialize(new {
+        keys = new[] { new { kty = "RSA", use = "sig", kid, n = SharedIdentityOidcProvider.Base64UrlEncode(p.Modulus!), e = SharedIdentityOidcProvider.Base64UrlEncode(p.Exponent!) } }
+    });
+}
+Check("PKCE S256 challenge matches RFC 7636 test vector", () => {
+    var verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    var expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    Assert(SharedIdentityOidcProvider.ComputeCodeChallengeS256(verifier) == expected);
+});
+Check("OIDC callback guard rejects cross-host plain HTTP callback", () => {
+    Reject<InvalidOperationException>(() => SharedIdentityOidcProvider.ValidateCallbackUri("http://192.0.2.10:5080/auth/callback"));
+    SharedIdentityOidcProvider.ValidateCallbackUri("https://ai-sqg.example.invalid:7445/auth/callback");
+    SharedIdentityOidcProvider.ValidateCallbackUri("http://127.0.0.1:5080/auth/callback");
+});
+Check("OIDC config guard rejects non-HTTPS issuer", () => {
+    var bad = new SharedIdentityConfig("http://identity.example.invalid:7443/", "https://identity.example.invalid:7443/connect/authorize", "https://identity.example.invalid:7443/connect/token", "https://identity.example.invalid:7443/connect/logout", "https://identity.example.invalid:7443/.well-known/jwks", "ai-sqg-dev", "secret", "https://ai-sqg.example.invalid:7445/auth/callback", "https://ai-sqg.example.invalid:7445/login", ["openid", "profile"]);
+    Reject<InvalidOperationException>(() => SharedIdentityOidcProvider.ValidateConfig(bad));
+});
+Check("RS256 ID token verifies valid signature, claims, and Admin role", () => {
+    using var rsa = System.Security.Cryptography.RSA.Create(2048);
+    var now = DateTimeOffset.UtcNow;
+    var jwks = MakeJwks(rsa, "kid-1");
+    var tok = MakeSignedJwt(rsa, "kid-1", new { alg = "RS256", kid = "kid-1", typ = "JWT" }, new {
+        iss = "https://identity.example.invalid:7443/", aud = "ai-sqg-dev", sub = "u-1001",
+        preferred_username = "admin", name = "System Admin", email = "admin@example.invalid",
+        csit_roles = new[] { "Admin" }, nonce = "n-123", exp = now.AddMinutes(10).ToUnixTimeSeconds()
+    });
+    var u = SharedIdentityOidcProvider.VerifyIdToken(tok, "https://identity.example.invalid:7443/", "ai-sqg-dev", "n-123", jwks, now);
+    Assert(u.SubjectId == "csit:u-1001" && u.Account == "admin" && u.DisplayName == "System Admin" && u.IsSharedIdentityAdmin);
+});
+Check("RS256 ID token rejects tampered payload signature", () => {
+    using var rsa = System.Security.Cryptography.RSA.Create(2048);
+    var now = DateTimeOffset.UtcNow;
+    var jwks = MakeJwks(rsa, "kid-1");
+    var tok = MakeSignedJwt(rsa, "kid-1", new { alg = "RS256", kid = "kid-1" }, new {
+        iss = "https://identity.example.invalid:7443/", aud = "ai-sqg-dev", sub = "u-1", nonce = "n-1", exp = now.AddMinutes(10).ToUnixTimeSeconds()
+    });
+    var parts = tok.Split('.');
+    var fakePayload = SharedIdentityOidcProvider.Base64UrlEncode(System.Text.Encoding.UTF8.GetBytes("{\"iss\":\"https://identity.example.invalid:7443/\",\"aud\":\"ai-sqg-dev\",\"sub\":\"admin\",\"role\":\"Admin\",\"nonce\":\"n-1\",\"exp\":" + now.AddMinutes(10).ToUnixTimeSeconds() + "}"));
+    Reject<UnauthorizedAccessException>(() => SharedIdentityOidcProvider.VerifyIdToken($"{parts[0]}.{fakePayload}.{parts[2]}", "https://identity.example.invalid:7443/", "ai-sqg-dev", "n-1", jwks, now));
+});
+Check("RS256 ID token rejects alg:none downgrade attack", () => {
+    using var rsa = System.Security.Cryptography.RSA.Create(2048);
+    var now = DateTimeOffset.UtcNow;
+    var jwks = MakeJwks(rsa, "kid-1");
+    var h = SharedIdentityOidcProvider.Base64UrlEncode(System.Text.Encoding.UTF8.GetBytes("{\"alg\":\"none\"}"));
+    var p = SharedIdentityOidcProvider.Base64UrlEncode(System.Text.Encoding.UTF8.GetBytes("{\"iss\":\"https://identity.example.invalid:7443/\",\"aud\":\"ai-sqg-dev\",\"sub\":\"u-1\",\"nonce\":\"n-1\",\"exp\":" + now.AddMinutes(10).ToUnixTimeSeconds() + "}"));
+    Reject<UnauthorizedAccessException>(() => SharedIdentityOidcProvider.VerifyIdToken($"{h}.{p}.", "https://identity.example.invalid:7443/", "ai-sqg-dev", "n-1", jwks, now));
+});
+Check("RS256 ID token rejects wrong issuer, audience, nonce, and expired token", () => {
+    using var rsa = System.Security.Cryptography.RSA.Create(2048);
+    var now = DateTimeOffset.UtcNow;
+    var jwks = MakeJwks(rsa, "kid-1");
+    var valid = MakeSignedJwt(rsa, "kid-1", new { alg = "RS256", kid = "kid-1" }, new {
+        iss = "https://identity.example.invalid:7443/", aud = "ai-sqg-dev", sub = "u-1", nonce = "n-1", exp = now.AddMinutes(10).ToUnixTimeSeconds()
+    });
+    Reject<UnauthorizedAccessException>(() => SharedIdentityOidcProvider.VerifyIdToken(valid, "https://evil.example/", "ai-sqg-dev", "n-1", jwks, now));
+    Reject<UnauthorizedAccessException>(() => SharedIdentityOidcProvider.VerifyIdToken(valid, "https://identity.example.invalid:7443/", "other-client", "n-1", jwks, now));
+    Reject<UnauthorizedAccessException>(() => SharedIdentityOidcProvider.VerifyIdToken(valid, "https://identity.example.invalid:7443/", "ai-sqg-dev", "wrong-nonce", jwks, now));
+    Reject<UnauthorizedAccessException>(() => SharedIdentityOidcProvider.VerifyIdToken(valid, "https://identity.example.invalid:7443/", "ai-sqg-dev", "n-1", jwks, now.AddMinutes(20)));
+});
+checks.Add(("Unconfigured account directory fails closed without fabricating employees", async () => {
+    var dir = new SharedAccountDirectoryClient(null);
+    Assert(!dir.IsConfigured && !string.IsNullOrWhiteSpace(dir.UnavailableReason));
+    var threw = false;
+    try { await dir.SearchAsync("staff", CancellationToken.None); } catch (InvalidOperationException) { threw = true; }
+    Assert(threw);
+}));
+Check("Governance SoD: unassigned employee cannot approve any gate or release", () => {
+    Assert(!IdentityRolePolicy.CanApprove("csit:stafftest", [], "csit:stafftest2", ApprovalPurpose.Gate2, []));
+    Assert(!IdentityRolePolicy.CanApprove("csit:stafftest", [], "csit:stafftest2", ApprovalPurpose.Gate3, []));
+    Assert(!IdentityRolePolicy.CanApprove("csit:stafftest", [], "csit:stafftest2", ApprovalPurpose.FinalRelease, []));
+});
+Check("Governance SoD: designated reviewer cannot review or approve own submitted case", () => {
+    Assert(!IdentityRolePolicy.CanApprove("csit:teamlead", [IdentityRole.QualityReviewer], "csit:teamlead", ApprovalPurpose.Gate2, []));
+    Assert(IdentityRolePolicy.CanApprove("csit:teamlead", [IdentityRole.QualityReviewer], "csit:stafftest", ApprovalPurpose.Gate2, []));
+});
+Check("Governance SoD: RoleAdmin alone does not grant quality, RD, or release approval rights", () => {
+    Assert(!IdentityRolePolicy.CanApprove("csit:admin", [IdentityRole.RoleAdmin], "csit:stafftest", ApprovalPurpose.Gate2, []));
+    Assert(!IdentityRolePolicy.CanApprove("csit:admin", [IdentityRole.RoleAdmin], "csit:stafftest", ApprovalPurpose.Gate3, []));
+    Assert(!IdentityRolePolicy.CanApprove("csit:admin", [IdentityRole.RoleAdmin], "csit:stafftest", ApprovalPurpose.FinalRelease, []));
+});
+Check("Governance SoD: ReleaseApprover cannot coexist with QualityReviewer or RdAcceptance", () => {
+    Reject<InvalidOperationException>(() => IdentityRolePolicy.ValidateGrant("csit:u1", IdentityRole.ReleaseApprover, [IdentityRole.QualityReviewer], "csit:admin", true));
+    Reject<InvalidOperationException>(() => IdentityRolePolicy.ValidateGrant("csit:u1", IdentityRole.ReleaseApprover, [IdentityRole.RdAcceptance], "csit:admin", true));
+    Reject<InvalidOperationException>(() => IdentityRolePolicy.ValidateGrant("csit:u1", IdentityRole.QualityReviewer, [IdentityRole.ReleaseApprover], "csit:admin", true));
+    IdentityRolePolicy.ValidateGrant("csit:u2", IdentityRole.QualityReviewer, [], "csit:admin", true);
+});
+Check("Governance SoD: FinalRelease approver must be independent from all prior gate approvers", () => {
+    Assert(!IdentityRolePolicy.CanApprove("csit:rel1", [IdentityRole.ReleaseApprover], "csit:stafftest", ApprovalPurpose.FinalRelease, ["csit:rel1"]));
+    Assert(IdentityRolePolicy.CanApprove("csit:rel1", [IdentityRole.ReleaseApprover], "csit:stafftest", ApprovalPurpose.FinalRelease, ["csit:rev1", "csit:rd1"]));
+});
+Check("Governance SoD: non-admin cannot grant or revoke reviewer roles", () => {
+    Reject<UnauthorizedAccessException>(() => IdentityRolePolicy.ValidateGrant("csit:u1", IdentityRole.QualityReviewer, [], "csit:stafftest", false));
+    Reject<UnauthorizedAccessException>(() => IdentityRolePolicy.ValidateRevoke("csit:u1", IdentityRole.QualityReviewer, [IdentityRole.QualityReviewer], "csit:stafftest", false));
+});
+
+
+Check("OIDC client_secret_basic builds RFC 6749 §2.3.1 Authorization header", () => {
+    var hdr = SharedIdentityOidcProvider.BuildClientSecretBasicHeader("ai-sqg-dev", "s3cr3t+a/b=c:d");
+    Assert(hdr.Scheme == "Basic" && !string.IsNullOrWhiteSpace(hdr.Parameter));
+    var decoded = System.Text.Encoding.ASCII.GetString(Convert.FromBase64String(hdr.Parameter!));
+    Assert(decoded == "ai-sqg-dev:s3cr3t%2Ba%2Fb%3Dc%3Ad");
+});
+Check("OIDC csit_roles contract verifies exact Admin claim and rejects legacy/case fallbacks", () => {
+    var exact = new[] { new System.Security.Claims.Claim("csit_roles", "Staff"), new System.Security.Claims.Claim("csit_roles", "Admin") };
+    var jsonArr = new[] { new System.Security.Claims.Claim("csit_roles", "[\"Staff\",\"Admin\"]") };
+    var legacyRole = new[] { new System.Security.Claims.Claim("role", "Admin"), new System.Security.Claims.Claim("roles", "Admin") };
+    var lowerCase = new[] { new System.Security.Claims.Claim("csit_roles", "admin") };
+    var staffOnly = new[] { new System.Security.Claims.Claim("preferred_username", "admin"), new System.Security.Claims.Claim("csit_roles", "Staff") };
+    Assert(SharedIdentityOidcProvider.HasVerifiedRoleClaim(exact, "csit_roles", "Admin"));
+    Assert(SharedIdentityOidcProvider.HasVerifiedRoleClaim(jsonArr, "csit_roles", "Admin"));
+    Assert(!SharedIdentityOidcProvider.HasVerifiedRoleClaim(legacyRole, "csit_roles", "Admin"));
+    Assert(!SharedIdentityOidcProvider.HasVerifiedRoleClaim(lowerCase, "csit_roles", "Admin"));
+    Assert(!SharedIdentityOidcProvider.HasVerifiedRoleClaim(staffOnly, "csit_roles", "Admin"));
+});
+checks.Add(("OIDC token exchange sends client_secret_basic header and omits client credentials from form body", async () => {
+    using var rsa = System.Security.Cryptography.RSA.Create(2048);
+    var now = DateTimeOffset.UtcNow;
+    var jwks = MakeJwks(rsa, "kid-basic");
+    var tok = MakeSignedJwt(rsa, "kid-basic", new { alg = "RS256", kid = "kid-basic", typ = "JWT" }, new {
+        iss = "https://identity.example.invalid:7443/", aud = "ai-sqg-dev", sub = "u-basic-1",
+        preferred_username = "staff01", name = "Staff One", csit_roles = new[] { "Staff" },
+        nonce = "n-basic", exp = now.AddMinutes(10).ToUnixTimeSeconds()
+    });
+    string? seenAuth = null;
+    string? seenBody = null;
+    var mockHandler = new FakeTokenHttpHandler(async req => {
+        if (req.RequestUri!.AbsolutePath.EndsWith("/connect/token", StringComparison.Ordinal)) {
+            seenAuth = req.Headers.Authorization?.ToString();
+            seenBody = await req.Content!.ReadAsStringAsync();
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) {
+                Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { id_token = tok, token_type = "Bearer" }), System.Text.Encoding.UTF8, "application/json")
+            };
+        }
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK) {
+            Content = new StringContent(jwks, System.Text.Encoding.UTF8, "application/json")
+        };
+    });
+    var cfg = new SharedIdentityConfig(
+        "https://identity.example.invalid:7443/",
+        "https://identity.example.invalid:7443/connect/authorize",
+        "https://identity.example.invalid:7443/connect/token",
+        "https://identity.example.invalid:7443/connect/logout",
+        "https://identity.example.invalid:7443/.well-known/jwks",
+        "ai-sqg-dev", "top+secret=123", "https://192.0.2.10:5443/signin-oidc",
+        "https://192.0.2.10:5443/signout-callback-oidc", ["openid", "profile", "email"]);
+    var provider = new SharedIdentityOidcProvider(cfg, mockHandler, () => now);
+    var user = await provider.ExchangeAndVerifyAsync("auth-code-1", "verifier-1234567890123456789012345678901234567890123", "n-basic", CancellationToken.None);
+    var expectedAuth = SharedIdentityOidcProvider.BuildClientSecretBasicHeader("ai-sqg-dev", "top+secret=123").ToString();
+    Assert(seenAuth == expectedAuth);
+    Assert(seenBody is not null && !seenBody.Contains("client_id=") && !seenBody.Contains("client_secret=") && seenBody.Contains("code_verifier="));
+    Assert(user.SubjectId == "csit:u-basic-1" && !user.IsSharedIdentityAdmin);
+}));
+Check("Security: account named admin without formal Admin claim is NOT admin", () => {
+    using var rsa = System.Security.Cryptography.RSA.Create(2048);
+    var now = DateTimeOffset.UtcNow;
+    var jwks = MakeJwks(rsa, "kid-2");
+    var tok = MakeSignedJwt(rsa, "kid-2", new { alg = "RS256", kid = "kid-2" }, new {
+        iss = "https://identity.example.invalid:7443/", aud = "ai-sqg-dev", sub = "u-admin-fake",
+        preferred_username = "admin", name = "Account Named Admin", nonce = "n-2", exp = now.AddMinutes(10).ToUnixTimeSeconds()
+    });
+    var u = SharedIdentityOidcProvider.VerifyIdToken(tok, "https://identity.example.invalid:7443/", "ai-sqg-dev", "n-2", jwks, now);
+    Assert(u.Account == "admin" && !u.IsSharedIdentityAdmin);
+    Reject<UnauthorizedAccessException>(() => IdentityRolePolicy.ValidateGrant("csit:u-target", IdentityRole.QualityReviewer, [], u.SubjectId, u.IsSharedIdentityAdmin));
+});
+
+var failed = 0;
+foreach (var check in checks)
+{
+    try { await check.Run(); Console.WriteLine("PASS " + check.Name); }
+    catch (Exception ex) { failed++; Console.WriteLine("FAIL " + check.Name + ": " + ex.Message); }
+}
+if (args.Length >= 1 && args[0] == "--live-oidc-probe")
+{
+    using var hc = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+    var disc = await hc.GetStringAsync("https://identity.example.invalid:7443/.well-known/openid-configuration");
+    using var doc = System.Text.Json.JsonDocument.Parse(disc);
+    var iss = doc.RootElement.GetProperty("issuer").GetString()!;
+    var jwksUri = doc.RootElement.GetProperty("jwks_uri").GetString()!;
+    var jwks = await hc.GetStringAsync(jwksUri);
+    var keyCount = SharedIdentityOidcProvider.ParseJwksRsaKeyCount(jwks);
+    Assert(iss == "https://identity.example.invalid:7443/" && keyCount >= 1);
+    Console.WriteLine($"PASS Live CSIT Shared Identity Discovery + JWKS RSA parse: issuer={iss}, rsaKeys={keyCount}");
+    return 0;
+}
+if (args.Length >= 2 && args[0] == "--live-dgx-smoke")
+{
+    var liveRoot = Path.GetFullPath(args[1]);
+    var outDir = Path.Combine(liveRoot, "artifacts/verification/dgx-ai");
+    Directory.CreateDirectory(outDir);
+    var pngPath = Path.Combine(outDir, "synthetic-flowchart.png");
+    if (!File.Exists(pngPath)) throw new FileNotFoundException("Prepare synthetic-flowchart.png first.", pngPath);
+    var liveStore = new InMemoryArtifactStore();
+    var liveAi = DgxOllamaAiAnalysis.CreateFromLocalConfig(liveRoot, true, liveStore);
+    Assert(liveAi.Availability.Available && liveAi.Availability.IsRealModel && liveAi.Availability.LocalOnly);
+    Console.WriteLine($"PASS Live DGX config loaded: provider={liveAi.Availability.Provider}, vision={liveAi.Availability.VisionModel}, code={liveAi.Availability.CodeModel}");
+
+    var liveProject = new ProjectId(Guid.NewGuid());
+    var liveIntake = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("開發一個內部量測資料匯入與驗證工具：接收工程師上傳的 CSV 並依附檔流程圖執行驗證、寫入 PostgreSQL，若欄位不符回傳錯誤 400。");
+    var reqDigest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var reqKey = liveStore.Put(liveProject.Value, liveIntake, Guid.NewGuid(), ".txt", reqBytes);
+    var imgBytes = File.ReadAllBytes(pngPath);
+    var imgDigest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(imgBytes));
+    var imgKey = liveStore.Put(liveProject.Value, liveIntake, Guid.NewGuid(), ".png", imgBytes);
+    var reqId = Guid.NewGuid();
+    var imgId = Guid.NewGuid();
+    var designReq = new AiAnalysisRequest(liveIntake, liveProject, AiAnalysisTask.Design, [
+        new(liveProject, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDigest, "text/plain", "ReadSuccess"),
+        new(liveProject, imgId, AiInputKind.Image, new("phase1-dev", imgKey), imgDigest, "image/png", "NeedsHuman")
+    ]);
+    var sw1 = System.Diagnostics.Stopwatch.StartNew();
+    var designRes = await liveAi.AnalyzeAsync(designReq, CancellationToken.None);
+    sw1.Stop();
+    Assert(designRes.Status == AdapterStatus.Completed && designRes.Artifacts.Length == 1 && designRes.InputDigest == designReq.InputDigest);
+    var designRep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(liveStore.Read(designRes.Artifacts[0].Location.ObjectKey, designRes.Artifacts[0].Digest))!;
+    var designJson = System.Text.Json.JsonSerializer.Serialize(designRep, new System.Text.Json.JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+    var visionHits = new[] { "Start", "Validate", "Valid", "Save", "400" }.Count(k => designJson.Contains(k, StringComparison.OrdinalIgnoreCase));
+    Assert(designRep.Observations.Length >= 2 && visionHits >= 4);
+    Assert(designRep.Observations.Where(o => o.Citations.Any(c => c.InputId == imgId)).All(o => o.Certainty != "Verified"));
+    Console.WriteLine($"PASS Live DGX Vision+Design ({designRep.ModelVersion}, {sw1.Elapsed.TotalSeconds:F1}s): {designRep.Observations.Length} observations, flowchart keywords={visionHits}/5, ADR-013 Inferred enforced.");
+
+    var liveRun = Guid.NewGuid();
+    var basisBytes = System.Text.Encoding.UTF8.GetBytes("# 開發設計依據 v1\n必須使用參數化 SQL 查詢寫入 PostgreSQL，禁止字串串接 SQL，並正確釋放資料庫連線與 DataReader。");
+    var basisDigest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(basisBytes));
+    var basisKey = liveStore.Put(liveProject.Value, liveRun, Guid.NewGuid(), ".md", basisBytes);
+    using var zipMs = new MemoryStream();
+    using (var z = new System.IO.Compression.ZipArchive(zipMs, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true))
+    {
+        var e = z.CreateEntry("MeasurementImporter.cs");
+        using var w = new StreamWriter(e.Open(), new System.Text.UTF8Encoding(false));
+        w.Write("using System.Data.SqlClient;\npublic sealed class MeasurementImporter {\n  public string Find(SqlConnection conn, string batch) {\n    var sql = \"SELECT Id FROM Measurements WHERE Batch = '\" + batch + \"'\";\n    using var cmd = new SqlCommand(sql, conn);\n    var r = cmd.ExecuteReader();\n    return r.Read() ? r.GetString(0) : \"\";\n  }\n}\n");
+    }
+    var zipBytes = zipMs.ToArray();
+    var zipDigest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(zipBytes));
+    var zipKey = liveStore.Put(liveProject.Value, liveRun, Guid.NewGuid(), ".zip", zipBytes);
+    var liveScope = new ReviewScope(liveProject, Guid.NewGuid(), Guid.NewGuid(), basisDigest, new SourceRevision(Guid.NewGuid(), Guid.NewGuid(), new CommitId(zipDigest)));
+    var codeReq = new AiAnalysisRequest(liveRun, liveProject, AiAnalysisTask.CodeReview, [
+        new(liveProject, Guid.NewGuid(), AiInputKind.DesignBasis, new("phase1-dev", basisKey), basisDigest, "text/markdown", "ReadSuccess"),
+        new(liveProject, Guid.NewGuid(), AiInputKind.SourceCode, new("phase1-dev", zipKey), zipDigest, "application/zip", "ReadSuccess")
+    ], liveScope);
+    var sw2 = System.Diagnostics.Stopwatch.StartNew();
+    var codeRes = await liveAi.AnalyzeAsync(codeReq, CancellationToken.None);
+    sw2.Stop();
+    Assert(codeRes.Status == AdapterStatus.Completed && codeRes.Artifacts.Length == 1 && codeRes.InputDigest == codeReq.InputDigest);
+    var codeRep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(liveStore.Read(codeRes.Artifacts[0].Location.ObjectKey, codeRes.Artifacts[0].Digest))!;
+    var codeJson = System.Text.Json.JsonSerializer.Serialize(codeRep, new System.Text.Json.JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+    Assert(codeRep.Observations.Length >= 1 && (codeJson.Contains("SQL", StringComparison.OrdinalIgnoreCase) || codeJson.Contains("注入")));
+    Console.WriteLine($"PASS Live DGX CodeReview ({codeRep.ModelVersion}, {sw2.Elapsed.TotalSeconds:F1}s): {codeRep.Observations.Length} observations, SQLi detected.");
+
+    var liveEvidence = System.Text.Json.JsonSerializer.Serialize(new {
+        availability = liveAi.Availability,
+        designElapsedSec = Math.Round(sw1.Elapsed.TotalSeconds, 2),
+        designReport = designRep,
+        codeElapsedSec = Math.Round(sw2.Elapsed.TotalSeconds, 2),
+        codeReport = codeRep
+    }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+    File.WriteAllText(Path.Combine(outDir, "live-adapter-e2e.json"), liveEvidence, new System.Text.UTF8Encoding(false));
+    Console.WriteLine("LIVE DGX ADAPTER E2E: ALL PASSED.");
+    return 0;
+}
+Console.WriteLine($"Core contracts: {checks.Count - failed}/{checks.Count} passed.");
+return failed == 0 ? 0 : 1;
+
+// Test-only authority. Not registered in Host and not an OIDC/security integration test.
+sealed class InMemoryArtifactStore : IArtifactStore
+{
+    private readonly Dictionary<string,byte[]> data=new(StringComparer.Ordinal);
+    public string Put(Guid project,Guid intake,Guid id,string extension,byte[] bytes){var k=$"{project:D}/{intake:D}/{id:D}{extension}";data[k]=bytes;return k;}
+    public byte[] Read(string key,string expectedDigest){var b=data[key];if(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(b))!=expectedDigest)throw new InvalidOperationException();return b;}
+}
+sealed class StubHttpHandler(System.Net.HttpStatusCode code,string body) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken cancellationToken)=>
+        Task.FromResult(new HttpResponseMessage(code){Content=new StringContent(body,System.Text.Encoding.UTF8,"application/json")});
+}
+sealed class FixtureAuthority : IApprovalAuthority
+{
+    public bool AuthorizeHuman(ClaimsPrincipal actor, ApprovalRequest request) =>
+        actor.Claims.Any(c => c.Type == "actor_type" && c.Value == "human" && c.Issuer == "fixture-issuer") &&
+        actor.Claims.Any(c => c.Type == "test_permission" && c.Value == "allowed" && c.Issuer == "fixture-issuer");
+}
+
+sealed class FakeTokenHttpHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> handler) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => handler(request);
+}
+

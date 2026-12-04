@@ -1,0 +1,424 @@
+{
+  "environment": "localhost DEV only",
+  "database": "ai_sqg_m0_dev_a68f2e020e40",
+  "applicationDatabase": "ai_sqg_dev",
+  "results": [
+    {
+      "name": "44 tables / PK / 115 FK / 56 user triggers / valid indexes",
+      "status": "PASS",
+      "details": {
+        "tables": 44,
+        "primaryKeys": 44,
+        "foreignKeys": 115,
+        "userTriggers": 56,
+        "allIndexesValid": true,
+        "tableNames": [
+          "catalog.capability",
+          "catalog.index_snapshot",
+          "catalog.module",
+          "catalog.module_promotion",
+          "catalog.project",
+          "catalog.promotion_evidence",
+          "catalog.repository",
+          "catalog.reuse_candidate",
+          "catalog.revision",
+          "catalog.search_attempt",
+          "catalog.search_match",
+          "catalog.search_scope",
+          "design.design_artifact",
+          "design.design_baseline",
+          "design.design_change_request",
+          "design.design_version",
+          "design.module_proposal",
+          "design.requirement",
+          "design.requirement_intake",
+          "design.version_artifact",
+          "design.version_proposal",
+          "governance.approval",
+          "governance.approval_prerequisite",
+          "governance.audit_log",
+          "governance.final_release_decision",
+          "governance.project_membership",
+          "governance.release_gate",
+          "governance.release_risk",
+          "governance.risk_acceptance",
+          "reviews.acceptance_session",
+          "reviews.acceptance_step",
+          "reviews.conformance_difference",
+          "reviews.correction_record",
+          "reviews.design_conformance",
+          "reviews.difference_evidence",
+          "reviews.evidence",
+          "reviews.finding",
+          "reviews.review_case",
+          "reviews.review_rule",
+          "reviews.review_run",
+          "reviews.rule_set_member",
+          "reviews.rule_set_version",
+          "reviews.rule_version",
+          "reviews.run_rule_version"
+        ],
+        "rowSecurityTables": 40
+      }
+    },
+    {
+      "name": "SQL commit and rollback",
+      "status": "PASS",
+      "details": "Committed row persists; rolled-back update does not."
+    },
+    {
+      "name": "Duplicate primary key rejected",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE 23505"
+    },
+    {
+      "name": "Cross-project repository reference rejected",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE 23503"
+    },
+    {
+      "name": "Malformed commit constraint rejected",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE 23514"
+    },
+    {
+      "name": "Verified finding requires deferred evidence",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Verified non-code video needs no file or line",
+      "status": "PASS",
+      "details": []
+    },
+    {
+      "name": "Append-only UPDATE governance.approval",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Append-only DELETE governance.approval",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Append-only UPDATE reviews.evidence",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Append-only DELETE reviews.evidence",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Append-only UPDATE reviews.finding",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Append-only DELETE reviews.finding",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Append-only UPDATE design.design_baseline",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Append-only DELETE design.design_baseline",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Append-only UPDATE reviews.rule_version",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Append-only DELETE reviews.rule_version",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Completed run cannot be overwritten",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Running run can complete exactly once",
+      "status": "PASS",
+      "details": []
+    },
+    {
+      "name": "SQL concurrent completion",
+      "status": "PASS",
+      "details": "Two SQL sessions: one commit, competing completion rejected."
+    },
+    {
+      "name": "Application least privilege and SCRAM",
+      "status": "PASS",
+      "details": "Application role connects only; no governance read/write, no privileged attributes; SCRAM verifier stored."
+    },
+    {
+      "name": "Incorrect password authentication rejected",
+      "status": "PASS",
+      "details": "Incorrect random password rejected without logging credentials."
+    },
+    {
+      "name": "Unauthorized cross-project reads are filtered",
+      "status": "PASS",
+      "details": "Authorized project A visible; unauthorized project B and its repositories invisible."
+    },
+    {
+      "name": "Gate3 rejects wrong prior Gate purpose",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Final decision without three Gate approvals rejected",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Risk expiry before approval is rejected",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "RLS ignores forged project and subject context",
+      "status": "PASS",
+      "details": "Caller-set project/subject context cannot change authenticated DB membership."
+    },
+    {
+      "name": "Writer cannot grant itself project membership",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE 42501"
+    },
+    {
+      "name": "Writer cannot insert another project repository",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE 42501"
+    },
+    {
+      "name": "Gate3 accepts exact Gate2 prerequisite",
+      "status": "PASS",
+      "details": []
+    },
+    {
+      "name": "Gate2 rejects Gate3 prerequisite",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Gate2 rejects frozen design digest mismatch",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Gate3 rejects different Commit",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Gate approval rejects missing completed run",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Risk acceptance rejects a finding from another Commit",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Exact Gate chain and valid risk permit synthetic final evidence",
+      "status": "PASS",
+      "details": "Three exact Gates, independent synthetic final actor and effective risk accepted."
+    },
+    {
+      "name": "Final evidence cannot be consumed for another Commit",
+      "status": "PASS",
+      "details": "Evidence is ineffective; historical snapshot was retained."
+    },
+    {
+      "name": "Final decision rejects missing Gate2",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Final decision rejects design digest mismatch",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Final decision rejects different Commit",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Final decision rejects Gate approver reuse",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Rejected human decision cannot release",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Historical expired risk cannot authorize a new release",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Revoked risk cannot authorize a new release",
+      "status": "PASS",
+      "details": "Rejected with SQLSTATE P0001"
+    },
+    {
+      "name": "Previously recorded evidence becomes ineffective after revocation",
+      "status": "PASS",
+      "details": "Evidence is ineffective; historical snapshot was retained."
+    },
+    {
+      "name": "Evidence consumption rejects stale isolation snapshots",
+      "status": "PASS",
+      "details": "Stale isolation cannot return effective release evidence."
+    },
+    {
+      "name": "Final evidence rechecks expiry when consumed",
+      "status": "PASS",
+      "details": "Stored final evidence rechecked against server clock; expiration rejected."
+    },
+    {
+      "name": "Concurrent risk revocation versus final release",
+      "status": "PASS",
+      "details": "Two independent sessions: committed revocation wins, waiting release rejected."
+    },
+    {
+      "name": "Concurrent unfinished run cannot receive Gate approval",
+      "status": "PASS",
+      "details": "Uncommitted completion cannot be used as prior approval evidence."
+    },
+    {
+      "name": "Concurrent cross-project reads preserve isolation",
+      "status": "PASS",
+      "details": "Concurrent authorized/unauthorized reads remain isolated."
+    },
+    {
+      "name": "Concurrent final decisions cannot overwrite history",
+      "status": "PASS",
+      "details": "Exactly one immutable final snapshot committed; duplicate rejected."
+    },
+    {
+      "name": "Cross-project real-user authorization",
+      "status": "BLOCKED",
+      "details": "Shared application login has no verified human-to-project mapping; application remains denied."
+    },
+    {
+      "name": "Gate human authority integration",
+      "status": "BLOCKED",
+      "details": "No trusted issuer/OIDC/RBAC implementation; synthetic SQL subject strings are not human authorization."
+    },
+    {
+      "name": "Final release human authority and unresolved finding completeness",
+      "status": "BLOCKED",
+      "details": "DenyAll Host; authoritative unresolved-finding set, snapshot canonicalization and D-01/D-05 policy integration absent."
+    },
+    {
+      "name": "Risk revocation authority and re-review conditions",
+      "status": "BLOCKED",
+      "details": "Revocation event authority, business re-review evaluation and production evidence consumer require Phase1 and approved policy."
+    },
+    {
+      "name": "Service restart and connection recovery",
+      "status": "PASS",
+      "details": "Service restarted; persisted fixture and DEV application connection recovered."
+    }
+  ],
+  "fixtureData": "Synthetic only; no company decisions or M0 approval issued",
+  "serverVersion": "18.7",
+  "seedScope": {
+    "p": "99f2551f-f496-4235-a9a7-3fce5f3e5b51",
+    "p2": "28b71f35-4b84-4e1f-a1d0-4ffc52d13eb5",
+    "repo": "2fb45e2c-9b3a-4a61-ab1f-441057b79166",
+    "repo2": "3f0967cb-7588-46fa-bf41-f1a0b1e45acb",
+    "rev": "3dc04e08-8f1a-4219-8ba8-323247829bc7",
+    "rev2": "2607c049-e327-454c-8ab1-433291179b87",
+    "intake": "3cd69251-4da8-4408-9e59-e0bdae245ecd",
+    "design": "4ac8a425-d3a9-4614-bc78-c7940f95c427",
+    "baseline": "80adc16c-5d58-4c19-8576-d05935ad0588",
+    "g1": "8e6cdea7-bfe8-4614-a46e-c622a10dff94",
+    "case2": "c716f673-f9d0-466e-912e-26842c3509fe",
+    "run2": "7a742e2a-6e1f-47a5-9cfc-345e7e3b3e39",
+    "case3": "2fe9a06e-25de-4fa5-8145-cf70f70592ae",
+    "run3": "bad14eda-cefe-4871-b0ad-df03a54b5129",
+    "g2": "5611380f-a959-4586-b1eb-06d466204f1b",
+    "g3": "04775e53-abd6-4860-abf7-2c55f6bf33d7",
+    "rule": "906d3790-cbd1-4625-b821-b7f7b93728af",
+    "rv": "0e14f279-7caf-4b86-967d-36c294e27e82",
+    "rrv": "f4a54d37-f143-406e-ba22-e1552c79db23",
+    "finding": "1b982241-8baf-4100-837d-8ccf6f812ef4",
+    "evidence": "0c9757ff-2b5b-4219-9286-519bbc69708a"
+  },
+  "inventory": {
+    "tables": 44,
+    "primaryKeys": 44,
+    "foreignKeys": 115,
+    "userTriggers": 56,
+    "allIndexesValid": true,
+    "tableNames": [
+      "catalog.capability",
+      "catalog.index_snapshot",
+      "catalog.module",
+      "catalog.module_promotion",
+      "catalog.project",
+      "catalog.promotion_evidence",
+      "catalog.repository",
+      "catalog.reuse_candidate",
+      "catalog.revision",
+      "catalog.search_attempt",
+      "catalog.search_match",
+      "catalog.search_scope",
+      "design.design_artifact",
+      "design.design_baseline",
+      "design.design_change_request",
+      "design.design_version",
+      "design.module_proposal",
+      "design.requirement",
+      "design.requirement_intake",
+      "design.version_artifact",
+      "design.version_proposal",
+      "governance.approval",
+      "governance.approval_prerequisite",
+      "governance.audit_log",
+      "governance.final_release_decision",
+      "governance.project_membership",
+      "governance.release_gate",
+      "governance.release_risk",
+      "governance.risk_acceptance",
+      "reviews.acceptance_session",
+      "reviews.acceptance_step",
+      "reviews.conformance_difference",
+      "reviews.correction_record",
+      "reviews.design_conformance",
+      "reviews.difference_evidence",
+      "reviews.evidence",
+      "reviews.finding",
+      "reviews.review_case",
+      "reviews.review_rule",
+      "reviews.review_run",
+      "reviews.rule_set_member",
+      "reviews.rule_set_version",
+      "reviews.rule_version",
+      "reviews.run_rule_version"
+    ],
+    "rowSecurityTables": 40
+  },
+  "testRoleDisabledAfterRun": true,
+  "pass": 52,
+  "fail": 0,
+  "gap": 0,
+  "blocked": 4
+}

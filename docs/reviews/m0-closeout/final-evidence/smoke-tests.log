@@ -1,0 +1,3 @@
+PASS Development /health: HTTP 200, architectureApproved=false.
+PASS /reviews: HTTP 404; no review endpoint.
+PASS Production: nonzero exit with expected Development-only guard.

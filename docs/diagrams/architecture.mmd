@@ -1,0 +1,22 @@
+flowchart TB
+    H["ASP.NET Core Host / Development / 組合根"] --> C["Catalog.Application"]
+    H --> D["Design.Application"]
+    H --> R["Reviews.Application"]
+    H --> G["Governance.Application"]
+    C --> CC["Catalog.Contracts / Domain"]
+    D --> DC["Design.Contracts / Domain"]
+    R --> RC["Reviews.Contracts / Domain"]
+    G --> GC["Governance.Contracts / Domain"]
+    D --> Q["跨模組只引用 Contracts"]
+    R --> Q
+    G --> Q
+    D --> P["Adapter Abstractions / envelope 1.0"]
+    R --> P
+    H --> A["Disabled Adapters"]
+    A -. implements .-> P
+    H --> AUTH["IApprovalAuthority: 預設 DenyAll"]
+    AUTH -. "未配置: 驗證過的身分 / RBAC / 職責分離" .-> TRUST["未來可信安全邊界"]
+    CC --> S["SharedKernel: 固定來源 / Scope / 不透明核准收據"]
+    DC --> S
+    RC --> S
+    GC --> S

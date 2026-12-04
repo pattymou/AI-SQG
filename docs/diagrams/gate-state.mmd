@@ -1,0 +1,17 @@
+stateDiagram-v2
+    [*] --> Draft
+    Draft --> InAnalysis: 僅需求可開始
+    InAnalysis --> PendingConfirmation: 證據不足或工具不可用
+    PendingConfirmation --> InAnalysis: 補件建立新快照
+    InAnalysis --> AwaitingHuman: 草案與證據版本完整
+    AwaitingHuman --> ChangesRequested: 授權人工退回
+    ChangesRequested --> Draft: 新設計版本或新 Run / 保留前次關聯
+    AwaitingHuman --> Approved: 可信身分 + 授權 + 職責分離
+    AwaitingHuman --> Rejected: 人工否決
+    Draft --> Cancelled
+    InAnalysis --> Cancelled
+    PendingConfirmation --> Cancelled
+    AwaitingHuman --> Cancelled
+    Approved --> [*]: 後續變更建立新個案或版本
+    Rejected --> [*]
+    Cancelled --> [*]

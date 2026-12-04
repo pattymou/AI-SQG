@@ -1,0 +1,675 @@
+@page "/work/{ProjectId:guid}/{IntakeId:guid}"
+@page "/work/{ProjectId:guid}/{IntakeId:guid}/{Stage}"
+@attribute [Authorize]
+@using AI.SQG.Adapters.Abstractions
+@inject DevelopmentWorkbench Workbench
+@inject ICurrentActor Actor
+@inject IdentityRoleStore RoleStore
+@inject IAiAnalysis Ai
+@inject WorkbenchCaseIndex CaseIndex
+
+<a class="back-link" href="/">← 返回工作台</a>
+
+@if (Deleted)
+{
+    <section class="card">
+        <h1>此案件已刪除</h1>
+        <p>此案件已於送入人工審核前由建立者刪除並移出工作台。</p>
+        <a class="btn" href="/">返回工作台</a>
+    </section>
+}
+else if (View is null)
+{
+    <section class="card">
+        <h1>無法存取此案件</h1>
+        <p>請確認目前登入的角色具備此案件權限，或返回工作台查看其他案件。</p>
+        <a class="btn" href="/">返回工作台</a>
+        <a class="btn secondary" href="/dev">切換角色</a>
+    </section>
+}
+else
+{
+    <div class="page-head">
+        <div>
+            <span class="step-kicker">開發案件</span>
+            <h1>@View.Name</h1>
+            <p><strong>下一步：</strong>@View.Next</p>
+        </div>
+        <div class="head-actions">
+            <span class="badge lg @WorkbenchLabels.ProgressTone(View.Progress)">@WorkbenchLabels.ProgressDisplay(View.Progress)</span>
+            @if (CanDelete)
+            {
+                <details class="inline-del">
+                    <summary>刪除案件</summary>
+                    <div class="inline-del-pop">
+                        <span>送入人工審核前可刪除，確定刪除？</span>
+                        <form method="post" action="/work-actions/delete-case">
+                            <AntiforgeryToken />
+                            <input type="hidden" name="project" value="@ProjectId" />
+                            <input type="hidden" name="intake" value="@IntakeId" />
+                            <button type="submit" class="danger-solid">確認刪除案件</button>
+                        </form>
+                    </div>
+                </details>
+            }
+        </div>
+    </div>
+
+    @if (!string.IsNullOrEmpty(Notice))
+    {
+        <div class="banner amber" role="alert">@Notice</div>
+    }
+
+    @if (View.Design.State is "Draft" or "ChangesRequested" or "EngineerConfirmed" or "AwaitingHuman")
+    {
+        <GuidedDesign View="View.Design" Mutable="Mutable" />
+    }
+    else
+    {
+        <nav class="stepper-bar five" aria-label="案件階段進度">
+            @for (var n = 0; n < Steps.Length; n++)
+            {
+                var key = StageKeys[n];
+                var isCurrent = key == PageStage || (key == "closure" && PageStage == "completed");
+                var isDone = n == 0
+                    || View.Closure is not null
+                    || (key == "code" && View.Report is not null && PageStage != "code")
+                    || (key == "report" && View.QualityApproval is not null && PageStage != "report")
+                    || (key == "acceptance" && View.AcceptanceApproval is not null && PageStage != "acceptance");
+
+                if (n == 0)
+                {
+                    <div class="step-item done">
+                        <span class="step-num">✓</span>
+                        <span>@Steps[n]</span>
+                    </div>
+                }
+                else if (CanVisit(key))
+                {
+                    <a class="step-item @(isCurrent ? "current" : isDone ? "done" : "")"
+                       href="@StageUrl(key)"
+                       aria-current="@(isCurrent ? "step" : null)">
+                        <span class="step-num">@(isDone && !isCurrent ? "✓" : (n + 1).ToString())</span>
+                        <span>@Steps[n]</span>
+                    </a>
+                }
+                else if (isDone)
+                {
+                    <div class="step-item done">
+                        <span class="step-num">✓</span>
+                        <span>@Steps[n]</span>
+                    </div>
+                }
+                else
+                {
+                    <div class="step-item step-locked">
+                        <span class="step-num">@(n + 1)</span>
+                        <span>@Steps[n]</span>
+                    </div>
+                }
+            }
+        </nav>
+
+        <div data-operation-page="@PageStage">
+            @if (PageStage == "code")
+            {
+                @if (View.Baseline is not null)
+                {
+                    var docFile = FileProvenance?.FileName ?? "開發設計-v1.md";
+                    var verNum = FileProvenance?.VersionNumber ?? 1;
+                    <section class="card">
+                        <div class="flex-between">
+                            <div>
+                                <span class="step-kicker">工程師確認的開發設計版本（v@(verNum)）</span>
+                                <h2 class="mb-4">@(View.Design.State is "Approved" or "Developing" ? $"開發設計文件已就緒（{docFile}）" : "設計版本重審中")</h2>
+                                <p class="m-0">
+                                    <code>@docFile</code> 為系統彙整「原始需求 ＋ 本機規則整理草稿 ＋ 工程師編修」經確認後匯出之開發依據（<strong>非 AI 直接生成</strong>；版本號 <code>v@(verNum)</code> 僅代表設計版次，不代表 AI 或公司審核通過）。
+                                    @if (FileProvenance?.HasRealAiDesign == true)
+                                    {
+                                        <span> 本案另已留存 DGX AI 設計分析紀錄。</span>
+                                    }
+                                </p>
+                            </div>
+                            <a class="btn secondary" href="/api/work/@ProjectId/@IntakeId/design-file">↓ 下載 @docFile</a>
+                        </div>
+                    </section>
+                }
+
+                @if (RoleStore.IsCaseAuthor(Actor, CaseOwner) && (View.Design.State is "Approved" or "Developing") && View.Closure is null)
+                {
+                    <section class="card">
+                        <span class="step-kicker">步驟 2 / 5 · 提交程式碼</span>
+                        <h2>@(View.Report is null ? "上傳程式碼進行 AI 品質審查" : "修正問題後，重新提交程式碼")</h2>
+
+                        @if (View.Progress == "品質待人工確認")
+                        {
+                            <div class="banner info">
+                                <strong>目前版本已提交，正在等待品質審核者確認</strong>
+                                <p>你可先前往查看審查報告與 DGX AI 建議；若審核者退回修正，即可在此重新上傳新版程式。</p>
+                            </div>
+                        }
+                        else
+                        {
+                            <p>上傳的原始碼只會做受控靜態讀取與 DGX 內網 AI 分析，不會直接執行你的程式。</p>
+                            <form id="code-submit-form" method="post" enctype="multipart/form-data" action="/work-actions/code">
+                                <AntiforgeryToken />
+                                <WorkContext View="View" />
+                                <input type="hidden" name="baseline" value="@View.Baseline" />
+
+                                <div class="upload-box m-0 mb-18">
+                                    <h3>上傳程式碼壓縮檔 (.zip)</h3>
+                                    <p class="muted mb-12">上限 20MB，建議排除 <code>bin</code>、<code>obj</code>、<code>node_modules</code> 等編譯產物。</p>
+                                    <input type="file" name="code" accept=".zip" />
+                                </div>
+
+                                <details class="drawer">
+                                    <summary>選填：附帶 Git 網址與 Commit SHA</summary>
+                                    <p class="muted">目前尚未自動拉取遠端 Git；若僅填 Git 資訊而未附 ZIP，系統會標記來源待補充。建議一併上傳 ZIP 以執行完整 AI 審查。</p>
+                                    <div class="form-row-2">
+                                        <label class="field">
+                                            <span class="field-label">Git 網址</span>
+                                            <input name="repository" type="url" value="@View.Report?.RepositoryUri" placeholder="https://...（勿含帳號密碼）" />
+                                        </label>
+                                        <label class="field">
+                                            <span class="field-label">完整 Commit SHA</span>
+                                            <input name="commit" value="@View.Report?.DeclaredCommit" placeholder="40 或 64 字元十六進位 SHA" />
+                                        </label>
+                                    </div>
+                                </details>
+
+                                <label class="field">
+                                    <span class="field-label">
+                                        執行與設定說明
+                                        <span class="field-hint">必填，說明程式進入點、設定方式（切勿貼密碼）</span>
+                                    </span>
+                                    <textarea name="instructions" required rows="3" placeholder="例如：執行 dotnet run 或啟動工具主程式，設定檔位於 config.json">@View.Report?.Instructions</textarea>
+                                </label>
+
+                                <label class="field mb-0">
+                                    <span class="field-label">
+                                        工程師自測紀錄
+                                        <span class="field-hint">必填，寫下你測試了哪些情境與結果</span>
+                                    </span>
+                                    <textarea name="tests" required rows="3" placeholder="例如：已實測 3 份真實 CSV 匯入與格式錯誤檔案，皆正確產生報表與錯誤提示">@View.Report?.TestRecord</textarea>
+                                </label>
+                            </form>
+                        }
+                    </section>
+                }
+                else
+                {
+                    <div class="card">
+                        <div class="banner amber">
+                            <strong>目前角色為「@WorkbenchLabels.Subject(Actor.Subject)」</strong>
+                            <p>上傳或重新提交程式碼需由「一般工程師」執行。</p>
+                        </div>
+                        <a class="btn secondary" href="/dev">切換角色</a>
+                    </div>
+                }
+            }
+
+            @if (PageStage == "report" && View.Report is not null)
+            {
+                var report = View.Report;
+                var aiCount = View.AiCodeReview?.Report.Observations.Length ?? 0;
+
+                <section class="ai-hero-card">
+                    <div class="ai-hero-top">
+                        <div>
+                            <span class="step-kicker">步驟 3 / 5 · 程式品質審查</span>
+                            <h2>AI 程式碼審查與問題修正指引</h2>
+                            @if (Ai.Availability.IsRealModel)
+                            {
+                                <p class="m-0">
+                                    <strong>DGX 本機 AI 程式碼審查已連線</strong>（模型：<code>@Ai.Availability.CodeModel</code>，純內網分析、不外送雲端）。AI 審查協助找出風險與修法，<strong>不可替代正式人工核准</strong>。
+                                </p>
+                            }
+                            else
+                            {
+                                <p class="m-0">目前為受控靜態規則初篩模式，仍需人工品質覆核。</p>
+                            }
+                        </div>
+                        @if (Ai.Availability.IsRealModel && report.SourceKind == "ControlledZip" && (RoleStore.IsCaseAuthor(Actor, CaseOwner) || RoleStore.CanQualityReview(Actor, CaseOwner)))
+                        {
+                            <form method="post" action="/work-actions/ai-code-review" class="m-0">
+                                <AntiforgeryToken />
+                                <WorkContext View="View" />
+                                <input type="hidden" name="run" value="@report.Run" />
+                                <button type="submit" class="ai-btn">
+                                    @(View.AiCodeReview is null ? $"啟動 DGX AI 程式碼審查（{Ai.Availability.CodeModel}）" : $"重新執行 DGX AI 審查（{Ai.Availability.CodeModel}）")
+                                </button>
+                            </form>
+                        }
+                    </div>
+                </section>
+
+                @if (report.Baseline != View.Baseline || View.Design.State is not ("Approved" or "Developing"))
+                {
+                    <div class="banner amber">
+                        <strong>注意：此報告對應的是舊版設計</strong>
+                        <p>請依最新確認的設計版本重新提交程式碼。</p>
+                    </div>
+                }
+
+                <div class="summary-strip" id="quality-report">
+                    <div class="summary-box">
+                        <span>初篩整體判定</span>
+                        <strong>@WorkbenchLabels.Category(report.Inspection.Category)</strong>
+                    </div>
+                    <div class="summary-box">
+                        <span>實際讀取原始碼</span>
+                        <strong>@(report.SourceKind == "ControlledZip" ? $"{report.Inspection.Files.Length} 份檔案" : "尚未上傳 ZIP")</strong>
+                    </div>
+                    <div class="summary-box">
+                        <span>待檢視項目</span>
+                        <strong>靜態 @report.Inspection.Issues.Length 項 · AI @aiCount 項</strong>
+                    </div>
+                </div>
+
+                @if (View.AiCodeReview is not null)
+                {
+                    <section class="card" id="ai-code-review">
+                        <div class="card-head">
+                            <div>
+                                <h2>DGX AI 程式碼與設計一致性審查報告</h2>
+                                <small>模型：@View.AiCodeReview.Report.ModelVersion · 分析時間：@View.AiCodeReview.Report.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm")</small>
+                            </div>
+                            <span class="badge ai">AI 輔助審查（非人工核准）</span>
+                        </div>
+
+                        @foreach (var obs in View.AiCodeReview.Report.Observations)
+                        {
+                            <article class="finding-card @WorkbenchLabels.SeverityTone(obs.Severity)">
+                                <div class="finding-head">
+                                    <h4>@obs.Topic</h4>
+                                    <div class="finding-badges">
+                                        <span class="badge @WorkbenchLabels.SeverityTone(obs.Severity)">@WorkbenchLabels.Severity(obs.Severity)</span>
+                                        <span class="badge">@WorkbenchLabels.Certainty(obs.Certainty)</span>
+                                    </div>
+                                </div>
+                                <div class="finding-grid">
+                                    @if (obs.Citations.Length > 0)
+                                    {
+                                        <span class="finding-loc">問題位置：@string.Join("；", obs.Citations.Select(c => WorkbenchLabels.FormatLocator(c.Locator)))</span>
+                                    }
+                                    <div>
+                                        <strong>為什麼有問題：</strong>
+                                        <p class="preserve mt-4-0">@obs.Conclusion</p>
+                                    </div>
+                                    <div class="finding-fix">
+                                        <strong>建議怎麼修改：</strong>@obs.Improvement
+                                    </div>
+                                </div>
+                            </article>
+                        }
+                    </section>
+                }
+                else if (Ai.Availability.IsRealModel && report.SourceKind == "ControlledZip")
+                {
+                    <div class="banner info">
+                        <strong>尚未執行 DGX AI 深度審查</strong>
+                        <p>請點擊上方藍色按鈕「啟動 DGX AI 程式碼審查（@Ai.Availability.CodeModel）」，讓 AI 對照開發前設計幫你逐檔檢查風險與修法。</p>
+                    </div>
+                }
+
+                <section class="card">
+                    <div class="card-head">
+                        <h2>規則初篩檢查結果（@report.Inspection.Issues.Length 項）</h2>
+                        <span class="badge @(report.Inspection.Category == "MustFix" ? "danger" : "info")">@WorkbenchLabels.Category(report.Inspection.Category)</span>
+                    </div>
+
+                    @if (report.Inspection.Issues.Length == 0)
+                    {
+                        <div class="banner @(report.Inspection.Category == "InsufficientInformation" ? "amber" : "success")">
+                            <strong>@(report.Inspection.Category == "InsufficientInformation" ? "缺少可讀原始碼" : "靜態規則未發現阻擋項目")</strong>
+                            <p>@(report.Inspection.Category == "InsufficientInformation" ? "請補上程式碼 ZIP 後再審查。" : "仍請搭配上方 DGX AI 深度審查與人工品質覆核確認無遺漏。")</p>
+                        </div>
+                    }
+                    else
+                    {
+                        @foreach (var issue in report.Inspection.Issues)
+                        {
+                            <article class="finding-card @WorkbenchLabels.SeverityTone(issue.Severity)">
+                                <div class="finding-head">
+                                    <h4>@issue.Summary</h4>
+                                    <div class="finding-badges">
+                                        <span class="badge @WorkbenchLabels.SeverityTone(issue.Severity)">@WorkbenchLabels.Severity(issue.Severity)</span>
+                                        <span class="badge">@WorkbenchLabels.Certainty(issue.Certainty)</span>
+                                    </div>
+                                </div>
+                                <div class="finding-grid">
+                                    <span class="finding-loc">問題位置：@issue.File，第 @issue.Line 行</span>
+                                    <blockquote class="code-snippet">@issue.Evidence</blockquote>
+                                    <div class="finding-fix">
+                                        <strong>建議怎麼修改：</strong>@issue.Improvement
+                                    </div>
+                                </div>
+                            </article>
+                        }
+                    }
+
+                    <div class="banner info mt-16 mb-0">
+                        <strong>修正後要做什麼？</strong>
+                        @if (View.QualityApproval is not null)
+                        {
+                            <p>本版程式已通過人工品質確認，可直接前往下一步「RD 使用驗收」。</p>
+                        }
+                        else if (View.Progress is "程式需要修正" or "程式資料待補充")
+                        {
+                            <p>請依上方「必須修正」項目修改程式碼、重新打包 ZIP，再點擊下方「修正後重新提交程式碼 →」進行複審。</p>
+                        }
+                        else
+                        {
+                            <p>若上方有待修項目，可先與品質審核者確認或待退回後修正重送；若已確認無虞，請由具權限的「品質審核者」完成下方人工確認。</p>
+                        }
+                    </div>
+                </section>
+
+                @if (RoleStore.CanQualityReview(Actor, CaseOwner) && View.Progress == "品質待人工確認")
+                {
+                    <section class="card card-highlight">
+                        <span class="step-kicker">品質審核者專用</span>
+                        <h2>人工品質覆核與決策</h2>
+                        <p>請對照開發前確認設計、規則初篩與上方 DGX AI 審查報告，做出獨立人工判定（AI 報告不可自動核准）。</p>
+                        <form method="post" action="/work-actions/quality">
+                            <AntiforgeryToken />
+                            <WorkContext View="View" Counter="View.CodeCounter" />
+                            <input type="hidden" name="run" value="@report.Run" />
+
+                            <label class="check-row"><input type="checkbox" name="conformance" /><span>已核對程式碼符合開發前確認的設計與分工方向</span></label>
+                            <label class="check-row"><input type="checkbox" name="security" /><span>已核對資安風險與 AI／規則提出的所有必改問題，確認無未解阻擋項</span></label>
+                            <label class="check-row"><input type="checkbox" name="maintenance" /><span>已核對可維護性、執行說明與工程師自測紀錄</span></label>
+                            <label class="check-row"><input type="checkbox" name="major" /><span>發現重大設計偏離，需退回重新檢視設計（勾選時僅能退回，不可核准）</span></label>
+
+                            <label class="field mt-14">
+                                <span class="field-label">審核意見或退回修正重點（必填）</span>
+                                <textarea name="reason" required rows="3" placeholder="說明確認通過的依據，或明確列出工程師必須修正的項目"></textarea>
+                            </label>
+                            <div class="flex-row">
+                                <button type="submit" class="danger-outline" name="decision" value="return">退回要求修正</button>
+                                <button type="submit" name="decision" value="approve">人工確認品質通過，交 RD 驗收 →</button>
+                            </div>
+                        </form>
+                    </section>
+                }
+
+                <details class="drawer">
+                    <summary>檢視工程師自測紀錄、檔案清單與技術佐證</summary>
+                    <h3>執行與設定說明</h3>
+                    <p class="preserve">@report.Instructions</p>
+                    <h3>工程師自測紀錄</h3>
+                    <p class="preserve">@report.TestRecord</p>
+                    <h3>受控原始碼檔案（@report.Inspection.Files.Length 份）</h3>
+                    <ul>
+                        @foreach (var file in report.Inspection.Files)
+                        {
+                            <li><code>@file</code></li>
+                        }
+                    </ul>
+                    @if (report.PackageKey is not null)
+                    {
+                        <a class="btn secondary" href="/api/work/@ProjectId/@IntakeId/source/@report.Run">↓ 下載本次受控程式碼 ZIP</a>
+                    }
+                    <p class="muted mt-12">設計摘要：<code>@report.DesignDigest</code> · 來源版本：<code>@report.Commit</code></p>
+                </details>
+            }
+
+            @if (PageStage == "acceptance" && View.QualityApproval is not null)
+            {
+                <section class="card">
+                    <span class="step-kicker">步驟 4 / 5 · 使用驗收</span>
+                    <h2>RD 實際使用驗收</h2>
+                    <p>由獨立 RD 在核准環境實機操作，確認操作流暢、沒有多餘重複輸入，且錯誤與復原流程正常。</p>
+
+                    @if (RoleStore.CanRdAccept(Actor, CaseOwner) && View.AcceptanceApproval is null && View.Closure is null)
+                    {
+                        <form method="post" action="/work-actions/accept">
+                            <AntiforgeryToken />
+                            <WorkContext View="View" />
+                            <input type="hidden" name="run" value="@View.Report!.Run" />
+
+                            <label class="field">
+                                <span class="field-label">實際驗收情境（必填）</span>
+                                <textarea name="scenario" required rows="3" placeholder="說明實測的使用情境與測試資料"></textarea>
+                            </label>
+                            <label class="field">
+                                <span class="field-label">操作結果、卡點與異常復原觀察（必填）</span>
+                                <textarea name="observations" required rows="3" placeholder="記錄實際操作順暢度、是否有卡點及錯誤復原結果"></textarea>
+                            </label>
+                            <div class="form-row-3">
+                                <label class="field"><span class="field-label">人工操作步驟數</span><input type="number" name="manual" min="0" value="0" required /></label>
+                                <label class="field"><span class="field-label">重複輸入次數</span><input type="number" name="repeats" min="0" value="0" required /></label>
+                                <label class="field"><span class="field-label">畫面切換次數</span><input type="number" name="switches" min="0" value="0" required /></label>
+                            </div>
+                            <label class="check-row">
+                                <input type="checkbox" name="operated" required />
+                                <span>確認以上為獨立 RD 在核准環境實機操作之紀錄，已檢查必要安全與復原步驟。</span>
+                            </label>
+                            <div class="flex-row mt-14">
+                                <button type="submit" class="danger-outline" name="outcome" value="changes">需改善，退回工程師修正</button>
+                                <button type="submit" name="outcome" value="accepted">保存使用驗收通過 →</button>
+                            </div>
+                        </form>
+                    }
+                    else
+                    {
+                        <div class="banner @(View.AcceptanceApproval is not null ? "success" : "info")">
+                            <strong>@(View.AcceptanceApproval is not null ? "已完成 RD 使用驗收通過紀錄" : "等待「RD 使用驗收者」執行驗收")</strong>
+                            <p>@(View.AcceptanceApproval is not null ? "可前往最後一步「授權人工結案」。" : "為保持獨立性，開發工程師與品質審核者不可代為驗收。")</p>
+                        </div>
+                        @if (View.AcceptanceApproval is null)
+                        {
+                            <a class="btn secondary" href="/dev">切換為 RD 使用驗收者 →</a>
+                        }
+                    }
+                </section>
+            }
+
+            @if (PageStage == "closure" && View.AcceptanceApproval is not null && View.Closure is null)
+            {
+                <section class="card">
+                    <span class="step-kicker">步驟 5 / 5 · 最終核准</span>
+                    <h2>授權人工核准與結案</h2>
+                    <p>核對同一版本的設計確認、AI 與人工品質審查、以及 RD 使用驗收紀錄。AI 永不自動核准或部署。</p>
+
+                    @if (RoleStore.CanFinalClose(Actor, CaseOwner))
+                    {
+                        <form method="post" action="/work-actions/close" class="mb-24">
+                            <AntiforgeryToken />
+                            <WorkContext View="View" />
+                            <input type="hidden" name="run" value="@View.Report!.Run" />
+                            <label class="field">
+                                <span class="field-label">最終結案核准意見（必填）</span>
+                                <textarea name="reason" required rows="3" placeholder="說明已核對設計、品質審查與 RD 驗收紀錄，同意結案"></textarea>
+                            </label>
+                            <label class="check-row">
+                                <input type="checkbox" name="confirm" required />
+                                <span>我以獨立授權結案角色確認三階段證據齊全且無阻擋問題（此為 DEV 流程結案，不自動部署正式環境）。</span>
+                            </label>
+                            <button type="submit">確認核准並結案 →</button>
+                        </form>
+
+                        <details class="drawer">
+                            <summary>若發現阻擋問題：執行最終人工退件</summary>
+                            <form method="post" action="/work-actions/final-return">
+                                <AntiforgeryToken />
+                                <WorkContext View="View" />
+                                <input type="hidden" name="run" value="@View.Report!.Run" />
+                                <label class="field">
+                                    <span class="field-label">退件原因與必須修正項目</span>
+                                    <textarea name="reason" required rows="3"></textarea>
+                                </label>
+                                <button type="submit" class="danger-outline">退回要求修正重送</button>
+                            </form>
+                        </details>
+                    }
+                    else
+                    {
+                        <div class="banner info">
+                            <strong>等待「結案授權者」進行最終人工核准</strong>
+                            <p>先前的開發者與品質審核者不可自行最終結案。</p>
+                        </div>
+                        <a class="btn secondary" href="/dev">切換為結案授權者 →</a>
+                    }
+                </section>
+            }
+
+            @if (PageStage == "completed" && View.Closure is not null)
+            {
+                <section class="card">
+                    <div class="banner success">
+                        <strong>本案件已完成授權人工結案</strong>
+                        <p>開發前設計、原始碼版本、AI 與人工品質審查、RD 使用驗收及最終人工核准紀錄均已完整留存（本平台不會自動部署正式環境）。</p>
+                    </div>
+                    <div class="flex-row mt-12">
+                        <a class="btn" href="@StageUrl("report")">查看最終審查報告</a>
+                        <a class="btn secondary" href="/work/reports">瀏覽所有 AI 審查報告</a>
+                        <a class="btn secondary" href="/">返回工作台</a>
+                    </div>
+                </section>
+            }
+
+            @if (PageStage != "completed")
+            {
+            <nav class="step-footer" aria-label="本步主要操作">
+                <div class="step-footer-left">
+                    @if (PageStage == "code" && View.Closure is null)
+                    {
+                        <a class="btn secondary" href="/">← 返回工作台</a>
+                    }
+                    else if (PageStage != "code" && View.Closure is null)
+                    {
+                        <a class="btn secondary" href="@StageUrl(PageStage == "report" ? "code" : PageStage == "acceptance" ? "report" : "acceptance")">← 上一步</a>
+                    }
+                </div>
+                <div class="step-footer-right">
+                    @if (View.Closure is not null && PageStage != "completed")
+                    {
+                        <a class="btn" href="@StageUrl("completed")">返回已結案摘要 →</a>
+                    }
+                    else if (PageStage == "code")
+                    {
+                        if (RoleStore.IsCaseAuthor(Actor, CaseOwner) && (View.Design.State is "Approved" or "Developing") && View.Closure is null && View.Progress != "品質待人工確認")
+                        {
+                            <button type="submit" form="code-submit-form">提交程式碼並產生審查報告 →</button>
+                        }
+                        if (View.Report is not null)
+                        {
+                            <a class="btn @(View.Progress == "品質待人工確認" ? "" : "secondary")" href="@StageUrl("report")">前往查看程式審查報告 →</a>
+                        }
+                    }
+                    else if (PageStage == "report")
+                    {
+                        if (View.QualityApproval is not null)
+                        {
+                            <a class="btn" href="@StageUrl("acceptance")">下一步：RD 使用驗收 →</a>
+                        }
+                        else if (View.Progress is "程式需要修正" or "程式資料待補充")
+                        {
+                            <a class="btn" href="@StageUrl("code")">修正後重新提交程式碼 →</a>
+                        }
+                        else if (!RoleStore.CanQualityReview(Actor, CaseOwner))
+                        {
+                            <span class="muted">等待指定品質審核人員進行獨立覆核</span>
+                        }
+                    }
+                    else if (PageStage == "acceptance" && View.AcceptanceApproval is not null)
+                    {
+                        <a class="btn" href="@StageUrl("closure")">下一步：授權人工結案 →</a>
+                    }
+                    else if (PageStage == "completed")
+                    {
+                        <a class="btn" href="@StageUrl("report")">查看本版審查報告 →</a>
+                    }
+                </div>
+            </nav>
+            }
+
+            <details class="drawer mt-24">
+                <summary>案件人工決策與版本歷史（人工紀錄 @View.Decisions.Count 筆 · 版本 @View.History.Count 筆）</summary>
+                <div class="form-row-2">
+                    <div>
+                        <h3>人工處理紀錄</h3>
+                        @if (View.Decisions.Count == 0)
+                        {
+                            <p class="muted">目前尚未有人工決策紀錄。</p>
+                        }
+                        else
+                        {
+                            <div class="timeline">
+                                @foreach (var decision in View.Decisions.Reverse())
+                                {
+                                    <div class="timeline-item">
+                                        <span class="badge">@WorkbenchLabels.Stage(decision[0]!)</span>
+                                        <strong class="ml-6">@WorkbenchLabels.Decision(decision[1]!)</strong>
+                                        <p class="my-6-4">@WorkbenchLabels.Reason(decision[2]!)</p>
+                                        <small>@WorkbenchLabels.Subject(decision[3]!) · @decision[4]</small>
+                                    </div>
+                                }
+                            </div>
+                        }
+                    </div>
+                    <div>
+                        <h3>版本與證據歷史</h3>
+                        <div class="timeline">
+                            @foreach (var row in View.History.Reverse())
+                            {
+                                <div class="timeline-item">
+                                    <strong>@WorkbenchLabels.Stage(row[2]!) · 第 @row[1] 版</strong>
+                                    <small class="block-mt-2">@row[3]</small>
+                                    @if (row[2] == "Gate2")
+                                    {
+                                        <a href="/api/work/@ProjectId/@IntakeId/reports/@row[0]" class="small-link">下載此版完整 JSON 證據</a>
+                                    }
+                                </div>
+                            }
+                        </div>
+                        <p class="mt-12"><a href="/design/@ProjectId/@IntakeId">檢視進階設計稽核資料 →</a></p>
+                    </div>
+                </div>
+            </details>
+        </div>
+    }
+}
+
+@code {
+    [Parameter] public string? Stage { get; set; }
+    [Parameter] public Guid ProjectId { get; set; }
+    [Parameter] public Guid IntakeId { get; set; }
+    [SupplyParameterFromQuery(Name = "notice")] public string? Notice { get; set; }
+
+    private DevelopmentView? View;
+    private DesignFileProvenance? FileProvenance;
+    private bool Deleted;
+    private bool CanDelete;
+    private string? CaseOwner;
+    private bool Mutable => RoleStore.IsCaseAuthor(Actor, CaseOwner) && (View?.Design.State is "Draft" or "ChangesRequested");
+    private static readonly string[] Steps = ["需求與設計", "上傳程式碼", "AI 程式審查", "RD 使用驗收", "授權人工結案"];
+    private static readonly string[] StageKeys = ["design", "code", "report", "acceptance", "closure"];
+
+    private string CurrentStage =>
+        View?.Closure is not null ? "completed" :
+        View?.AcceptanceApproval is not null ? "closure" :
+        View?.QualityApproval is not null ? "acceptance" :
+        View?.Report is not null ? "report" : "code";
+
+    private string PageStage => Stage is not null && CanVisit(Stage) ? Stage : CurrentStage;
+
+    private bool CanVisit(string stage) => View is not null && (stage switch
+    {
+        "code" => View.Closure is null,
+        "report" => View.Report is not null,
+        "acceptance" => View.QualityApproval is not null,
+        "closure" => View.AcceptanceApproval is not null && View.Closure is null,
+        "completed" => View.Closure is not null,
+        _ => false
+    });
+
+    private string StageUrl(string stage) => $"/work/{ProjectId}/{IntakeId}/{stage}";
+
+    protected override void OnParametersSet()
+    {
+        try { Deleted = CaseIndex.IsDeleted(ProjectId, IntakeId); if (!Deleted) { View = Workbench.Read(ProjectId, IntakeId); FileProvenance = CaseIndex.ReadDesignFileProvenance(ProjectId, IntakeId); var card = CaseIndex.ListAll().FirstOrDefault(x => x.Card.Project == ProjectId && x.Card.Intake == IntakeId); CaseOwner = card?.Card.Owner; CanDelete = card is not null && card.CanDelete(Actor.Subject); } }
+        catch (UnauthorizedAccessException) { View = null; }
+    }
+}
