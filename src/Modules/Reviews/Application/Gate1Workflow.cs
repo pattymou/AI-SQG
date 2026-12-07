@@ -84,12 +84,28 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
 
         // Deterministic canonical context snapshot (ONLY depends on Answers + HumanNotes + Extracted PDF/DOCX text + Authorized CatalogCoverage).
         // Editing Step 3 DesignText or selecting modules does NOT mutate this digest -> accurate staleness detection!
+        var priorAiQuestions=s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),RealDesignAiAuthor)
+            .Select(r=>JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(r[0]!,r[1]!)))
+            .Where(rep=>rep?.DesignBlueprint?.ClarifyingQuestions is {Length:>0})
+            .SelectMany(rep=>rep!.DesignBlueprint!.ClarifyingQuestions)
+            .GroupBy(q=>"ai:"+q.Id,StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g=>g.Key,g=>g.First().Question,StringComparer.OrdinalIgnoreCase);
+
+        var answeredQa=prep.Answers
+            .OrderBy(kv=>kv.Key,StringComparer.Ordinal)
+            .Select(kv=>new{
+                key=kv.Key,
+                question=priorAiQuestions.TryGetValue(kv.Key,out var qText)?qText:kv.Key,
+                answer=kv.Value
+            }).ToArray();
+
         var catalogCaps=s.Query("SELECT p.name,c.name,c.version,c.contract_digest FROM catalog.capability c JOIN catalog.project p ON p.id=c.project_id ORDER BY p.name,c.name LIMIT 100")
             .Select(r=>new{project=r[0],name=r[1],version=r[2],contractDigest=r[3]}).ToArray();
         var ctxObj=new{
-            schemaVersion="ai-design-context/1.0",
+            schemaVersion="ai-design-context/1.1",
             answers=prep.Answers.OrderBy(kv=>kv.Key,StringComparer.Ordinal).ToDictionary(kv=>kv.Key,kv=>kv.Value),
-            documents=prep.Documents.OrderBy(d=>d.Id).Select(d=>new{
+            answeredQuestions=answeredQa,
+            documents=prep.Documents.Where(d=>!d.IsSystemGenerated).OrderBy(d=>d.Id).Select(d=>new{
                 id=d.Id,fileName=d.FileName,version=d.Version,digest=d.Digest,status=d.Status,
                 extractedText=d.Text.Length>20000?d.Text[..20000]:d.Text,
                 humanSummary=d.HumanSummary,unrecognized=d.Unrecognized
@@ -153,11 +169,11 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         }
     }
 
-    public async Task<AiAnalysisSnapshot> RunAiDesignAnalysisAsync(Guid p,Guid i,CancellationToken ct,bool applyToDraft=true)
+    public async Task<AiAnalysisSnapshot> RunAiDesignAnalysisAsync(Guid p,Guid i,CancellationToken ct,bool applyToDraft=true,bool stayOnStep2=false,PreparationEdit? pendingAnswers=null)
     {
         authorization.Require(actor,WorkspaceAction.AuthorDraft);
         if(!ai.Availability.Available || !ai.Availability.IsRealModel)
-            throw new InvalidOperationException("DGX 真實 AI 服務尚未啟用或無法連線；未套用固定範本，請確認 DGX 設定後重試，或手動選擇「僅使用本機草稿繼續」。");
+            throw new InvalidOperationException("DGX AI 服務無法連線：尚未啟用本機 DGX 模型服務；未套用固定範本，請確認設定後重試，或手動選擇「僅使用本機草稿繼續」。");
 
         AiAnalysisRequest request;
         using(var s=sessions.Open(actor.Subject))
@@ -167,6 +183,8 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             if(c[1] is not("Draft" or "ChangesRequested"))throw new StaleVersionException("案件目前不可更新設計分析。");
             if(!preparation.Read(s,p,i).ReadCompleted)
                 preparation.Edit(s,p,i,new("read"));
+            if(pendingAnswers is not null && (pendingAnswers.Answers?.Count>0 || pendingAnswers.DocumentNotes?.Count>0))
+                preparation.Edit(s,p,i,pendingAnswers with{Action="answers"});
             request=BuildDesignAiRequest(s,p,i,persistContext:true);
             s.Commit();
         }
@@ -174,12 +192,12 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         var result=await ai.AnalyzeAsync(request,ct);
         if(result.Status!=AdapterStatus.Completed || result.Artifacts.Length!=1 || result.InputDigest!=request.InputDigest)
             throw new InvalidOperationException(string.IsNullOrWhiteSpace(result.Message)
-                ? "DGX AI 分析未完成；未改用固定範本，請重試。"
+                ? "DGX AI 分析失敗：未取得完整結果，系統未改用固定範本，請重試。"
                 : result.Message);
 
         var artifact=result.Artifacts[0];
         var report=JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(artifact.Location.ObjectKey,artifact.Digest))
-            ?? throw new InvalidOperationException("AI 分析結果無法驗證。");
+            ?? throw new InvalidOperationException("DGX AI 輸出格式不完整：分析結果無法驗證。");
 
         authorization.Require(actor,WorkspaceAction.AuthorDraft);
         using(var s=sessions.Open(actor.Subject))
@@ -192,7 +210,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             {
                 ApplyAiReportToPreparation(s,p,i,report,artifact.Location.ObjectKey);
                 var currentStep=int.Parse(c[3]!);
-                var nextStep=currentStep<3?3:currentStep;
+                var nextStep=stayOnStep2 ? 2 : (currentStep<3?3:currentStep);
                 s.Query("UPDATE reviews.review_case SET wizard_step=$3::int,row_version=row_version+1 WHERE project_id=$1::uuid AND id=$2::uuid",p.ToString(),c[0],nextStep.ToString());
                 Event(s,p,i,"WizardStepSaved",Contract.Hash(nextStep.ToString()));
             }

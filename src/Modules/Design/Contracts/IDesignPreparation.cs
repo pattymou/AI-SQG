@@ -1,7 +1,10 @@
 using AI.SQG.SharedKernel;
 namespace AI.SQG.Design.Contracts;
 
-public sealed record PreparationDocument(Guid Id,string FileName,int Version,string Digest,string Status,string Text,string[] Unrecognized,string Tool,string ToolVersion,string? HumanSummary,string? ConfirmedBy);
+public sealed record PreparationDocument(Guid Id,string FileName,int Version,string Digest,string Status,string Text,string[] Unrecognized,string Tool,string ToolVersion,string? HumanSummary,string? ConfirmedBy)
+{
+    public bool IsSystemGenerated {get;init;}
+}
 public sealed record PreparationQuestion(string Id,string Prompt,string Reason,string Answer);
 public sealed record ProposedModuleInput(string Responsibility,string InterfaceContract,string ChangeReason,string ReusePotential,string NoSplitRationale,string Classification);
 public sealed record PreparationState(string SchemaVersion,string InputDigest,DateTimeOffset RecordedAt,bool ReadCompleted,

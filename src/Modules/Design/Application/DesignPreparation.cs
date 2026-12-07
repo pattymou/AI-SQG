@@ -18,22 +18,38 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
     public PreparationState Read(IDataSession s,Guid p,Guid i)
     {
         var d=drafts.Read(s,p,i);var fingerprint=Fingerprint(d);
+        var names=new Dictionary<string,string>(StringComparer.Ordinal);
+        foreach(var r in s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject='ATTACHMENT-METADATA/1.0'",p.ToString(),i.ToString())) {
+            var meta=JsonSerializer.Deserialize<AttachmentName>(Content(p,r[0]!,r[1]!))!;var source=s.Query("SELECT object_key FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND id=$3::uuid",p.ToString(),i.ToString(),meta.Artifact.ToString());if(source.Count==1)names[source[0][0]!]=meta.Name;
+        }
+        var activeDocs=d.Artifacts.Where(a=>a.Kind!="AiOutput").ToArray();
         var saved=s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),Author)
             .Select(r=>JsonSerializer.Deserialize<PreparationState>(Content(p,r[0]!,r[1]!))!).OrderByDescending(x=>x.RecordedAt).FirstOrDefault();
         if(saved is null || saved.InputDigest!=fingerprint) {
-            var names=new Dictionary<string,string>();
-            foreach(var r in s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject='ATTACHMENT-METADATA/1.0'",p.ToString(),i.ToString())) {
-                var meta=JsonSerializer.Deserialize<AttachmentName>(Content(p,r[0]!,r[1]!))!;var source=s.Query("SELECT object_key FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND id=$3::uuid",p.ToString(),i.ToString(),meta.Artifact.ToString());if(source.Count==1)names[source[0][0]!]=meta.Name;
-            }
-            var documents=d.Artifacts.Where(a=>a.Kind!="AiOutput").Select(a=>new PreparationDocument(a.ArtifactId,names.GetValueOrDefault(a.Location.ObjectKey,$"原檔名未留存（{a.Kind}-v{a.Version}{Path.GetExtension(a.Location.ObjectKey)}）"),a.Version,a.Digest,"Uploaded","",[],"尚未讀取","",null,null)).ToArray();
+            var documents=activeDocs.Select(a=>{
+                var isSys=IsSystemRequirementArtifact(a,names);
+                var displayName=isSys
+                    ? "系統需求文字版本"
+                    : names.GetValueOrDefault(a.Location.ObjectKey,$"原檔名未留存（{a.Kind}-v{a.Version}{Path.GetExtension(a.Location.ObjectKey)}）");
+                return new PreparationDocument(a.ArtifactId,displayName,a.Version,a.Digest,"Uploaded","",[],"尚未讀取","",null,null){IsSystemGenerated=isSys};
+            }).ToArray();
             saved=new("gate1-preparation/1.0",fingerprint,DateTimeOffset.UtcNow,false,documents,saved?.Answers??[],[],"",[],"",false,null,false,1,"");
         } else {
-            // Reconcile active ArtifactId/Version when confirmation sealed an EngineerConfirmed copy of the same content digest.
-            var activeDocs=d.Artifacts.Where(a=>a.Kind!="AiOutput").ToArray();
+            // Reconcile active ArtifactId/Version and system-generated classification even for pre-existing DEV records.
             var reconciled=saved.Documents.Select(doc=>{
-                if(activeDocs.Any(a=>a.ArtifactId==doc.Id)) return doc;
-                var live=activeDocs.FirstOrDefault(a=>a.Digest==doc.Digest);
-                return live is not null ? doc with{Id=live.ArtifactId,Version=live.Version} : doc;
+                var live=activeDocs.FirstOrDefault(a=>a.ArtifactId==doc.Id) ?? activeDocs.FirstOrDefault(a=>a.Digest==doc.Digest);
+                var isSys=live is not null
+                    ? IsSystemRequirementArtifact(live,names)
+                    : (doc.IsSystemGenerated || doc.FileName.StartsWith("原檔名未留存（Requirement-v",StringComparison.Ordinal));
+                var displayName=isSys
+                    ? "系統需求文字版本"
+                    : (live is not null && names.TryGetValue(live.Location.ObjectKey,out var orig) ? orig : doc.FileName);
+                return doc with{
+                    Id=live?.ArtifactId ?? doc.Id,
+                    Version=live?.Version ?? doc.Version,
+                    FileName=displayName,
+                    IsSystemGenerated=isSys
+                };
             }).ToArray();
             saved=saved with{Documents=reconciled};
         }
@@ -75,7 +91,7 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
             case "answers":
                 var answers=new Dictionary<string,string>(state.Answers);
                 foreach(var item in edit.Answers??[]) {
-                    if(!Keys.Contains(item.Key) || item.Value.Length>6000)throw new ArgumentException("補充回答格式不符。");
+                    if(!IsValidAnswerKey(item.Key) || item.Value.Length>6000)throw new ArgumentException("補充回答格式不符。");
                     if(!string.IsNullOrWhiteSpace(item.Value))answers[item.Key]=item.Value.Trim();else answers.Remove(item.Key);
                 }
                 var reviewed=state.Documents.Select(doc=>edit.DocumentNotes?.TryGetValue(doc.Id.ToString(),out var note)==true && !string.IsNullOrWhiteSpace(note)
@@ -181,11 +197,15 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
         DesignDrafts.AddArtifact(s,new(new(p),id,i,1,ArtifactKind.AiOutput,ArtifactOrigin.Imported,Author,Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)),new("phase1-dev",key)));
         s.Query("SELECT governance.record_dev_event($1::uuid,'DesignPreparationSaved',$2::uuid,$3)",p.ToString(),i.ToString(),Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)));
     }
+    private static bool IsSystemRequirementArtifact(DesignArtifactSummary a,Dictionary<string,string> names)=>
+        a.Kind=="Requirement" && a.Location.ObjectKey.EndsWith(".txt",StringComparison.OrdinalIgnoreCase) && !names.ContainsKey(a.Location.ObjectKey);
+    private static bool IsValidAnswerKey(string key)=>
+        Keys.Contains(key) || Regex.IsMatch(key,"^ai:[a-zA-Z0-9_-]{1,40}$");
     private static bool IsRasterName(string name)=>Path.GetExtension(name).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg";
     private static string ProposalDigest(IntakeDetails d,Guid[] ids)=>Contract.Hash(string.Join('|',d.Proposals.Where(p=>ids.Contains(p.ProposalId)).OrderBy(p=>p.ProposalId).Select(p=>JsonSerializer.Serialize(p))));
     private static string Answer(PreparationState s,string key,string fallback)=>s.Answers.TryGetValue(key,out var value)&&!string.IsNullOrWhiteSpace(value)?IsUncertain(value)?value+"（待確認，僅供初稿假設）":value:Questions(fallback,[],[]).Any(q=>q.Id==key)?QuestionLabel(key)+"尚未提供，待確認；此處只是假設邊界":"依目前文字線索（仍需核對）："+fallback[..Math.Min(180,fallback.Length)];
     private static bool IsUncertain(string value)=>Regex.IsMatch(value,"不知道|不曉得|不晓得|不清楚|不確定|不确定|尚未決定|尚未决定|未定|待定|待確認|待确认|請提供建議|请提供建议|請建議|请建議|(?i)\\b(unknown|undecided|not sure|don't know)\\b");
-    private static string QuestionLabel(string id)=>id switch{"users"=>"使用對象與情境","data"=>"資料來源與更新方式","features"=>"第一版功能與結果","security"=>"權限與資料安全","integration"=>"既有系統與外部整合",_=>"成功與失敗案例"};
+    private static string QuestionLabel(string id)=>id switch{"users"=>"使用對象與情境","data"=>"資料來源與更新方式","features"=>"第一版功能與結果","security"=>"權限與資料安全","integration"=>"既有系統與外部整合","acceptance"=>"成功與失敗案例",_ when id.StartsWith("ai:",StringComparison.Ordinal)=>"AI 動態確認項目（"+id[3..]+"）",_=>id};
     private static string Context(string text,PreparationDocument[] docs,Dictionary<string,string> answers)=>text+"\n"+string.Join('\n',docs.Select(x=>x.Text+"\n"+x.HumanSummary))+"\n"+string.Join('\n',answers.Select(x=>x.Key+": "+x.Value));
     private static readonly string[] Keys=["users","data","features","security","integration","acceptance"];
     private static PreparationQuestion[] Questions(string text,PreparationDocument[] docs,Dictionary<string,string> answers) {

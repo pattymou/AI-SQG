@@ -213,10 +213,18 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             sb.AppendLine(bp.UserScenarios.Trim());
             sb.AppendLine();
         }
+        var aiQuestionTextMap=aiCandidates
+            .Where(x=>x.Report.DesignBlueprint?.ClarifyingQuestions is {Length:>0})
+            .SelectMany(x=>x.Report.DesignBlueprint!.ClarifyingQuestions)
+            .GroupBy(q=>"ai:"+q.Id,StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g=>g.Key,g=>g.First().Question,StringComparer.OrdinalIgnoreCase);
+
         if(preparation is not null && preparation.Answers.Count>0) {
             sb.AppendLine("### 工程師補充說明（人工輸入）");
-            foreach(var ans in preparation.Answers.OrderBy(k=>k.Key,StringComparer.Ordinal))
-                sb.AppendLine($"- **{AnswerLabel(ans.Key)}**：{ans.Value}");
+            foreach(var ans in preparation.Answers.OrderBy(k=>k.Key,StringComparer.Ordinal)) {
+                var label=aiQuestionTextMap.TryGetValue(ans.Key,out var qText) ? qText : AnswerLabel(ans.Key);
+                sb.AppendLine($"- **{label}**：{ans.Value}");
+            }
             sb.AppendLine();
         }
         if(!string.IsNullOrWhiteSpace(bp?.RequirementSummary)) {
@@ -395,9 +403,21 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
         sb.AppendLine();
         sb.AppendLine("### 來源文件與附件版本清冊");
         if(preparation?.Documents.Length>0) {
-            foreach(var doc in preparation.Documents) {
-                var note=doc.Unrecognized.Length>0?string.Join("；",doc.Unrecognized):"無未辨識警告";
-                sb.AppendLine($"- `{doc.FileName}`（v{doc.Version}）｜狀態：`{doc.Status}`｜工具：{doc.Tool} {doc.ToolVersion}｜SHA-256：`{doc.Digest}`｜說明：{note}");
+            var userDocs=preparation.Documents.Where(d=>!d.IsSystemGenerated).ToArray();
+            var sysDocs=preparation.Documents.Where(d=>d.IsSystemGenerated).ToArray();
+            if(userDocs.Length>0) {
+                sb.AppendLine("#### 使用者上傳附件");
+                foreach(var doc in userDocs) {
+                    var note=doc.Unrecognized.Length>0?string.Join("；",doc.Unrecognized):"無未辨識警告";
+                    sb.AppendLine($"- `{doc.FileName}`（v{doc.Version}）｜狀態：`{doc.Status}`｜工具：{doc.Tool} {doc.ToolVersion}｜SHA-256：`{doc.Digest}`｜說明：{note}");
+                }
+            } else {
+                sb.AppendLine("- 使用者上傳附件：無");
+            }
+            if(sysDocs.Length>0) {
+                sb.AppendLine("#### 系統保存的需求文字版本（內部版本追溯）");
+                foreach(var doc in sysDocs)
+                    sb.AppendLine($"- `{doc.FileName}`（v{doc.Version}）｜SHA-256：`{doc.Digest}`");
             }
         } else {
             foreach(var a in versionArtifacts.Where(x=>x.Kind!=ArtifactKind.AiOutput))
@@ -424,6 +444,7 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
         "security"=>"權限與安全需求",
         "integration"=>"外部系統與介面整合",
         "acceptance"=>"成功範例與異常處理",
+        _ when id.StartsWith("ai:",StringComparison.Ordinal)=>"AI 動態確認項目（"+id[3..]+"）",
         _=>id
     };
 

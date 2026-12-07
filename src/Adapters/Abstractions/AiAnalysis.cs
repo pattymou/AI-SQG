@@ -74,6 +74,13 @@ public sealed record AiSuggestedModule(
     string ReuseAssessment,
     string Classification);
 
+public sealed record AiClarifyingQuestion(
+    string Id,
+    string Question,
+    string WhyNeeded,
+    string SourceReference,
+    string? SuggestedPlaceholder = null);
+
 public sealed record AiDesignBlueprint(
     string RequirementSummary,
     string UserScenarios,
@@ -85,7 +92,10 @@ public sealed record AiDesignBlueprint(
     string SecurityPermissionsAndErrors,
     string[] DevelopmentTasks,
     string[] AcceptanceTests,
-    string[] OpenQuestionsAndRisks);
+    string[] OpenQuestionsAndRisks)
+{
+    public AiClarifyingQuestion[] ClarifyingQuestions {get;init;}=[];
+}
 
 // Model output is a proposal, never an ApprovalReceipt. Citations must resolve to exact inputs.
 public sealed record AiCitation(Guid InputId,string ContentDigest,string Locator);

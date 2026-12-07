@@ -91,13 +91,13 @@
                                     <input type="file" name="files" multiple required accept=".txt,.md,.mmd,.pdf,.docx,.png,.jpg,.jpeg,.svg" />
                                 </label>
                             </div>
-                            @if (State.Documents.Length > 0)
+                            @if (UserDocuments.Length > 0)
                             {
                                 <label class="field">
                                     <span class="field-label">版本處理 <span class="field-hint">若要更新舊檔版本請選取對應檔案</span></span>
                                     <select name="previous">
                                         <option value="">新增為獨立文件</option>
-                                        @foreach (var d in State.Documents)
+                                        @foreach (var d in UserDocuments)
                                         {
                                             <option value="@d.Id">更新既有文件：@d.FileName（v@(d.Version)）</option>
                                         }
@@ -113,10 +113,10 @@
                     </div>
                 }
 
-                @if (State.Documents.Length > 0)
+                @if (UserDocuments.Length > 0)
                 {
                     <div class="file-list" aria-label="已上傳文件清單">
-                        @foreach (var d in State.Documents)
+                        @foreach (var d in UserDocuments)
                         {
                             <div class="file-item">
                                 <div class="file-item-meta">
@@ -127,6 +127,29 @@
                             </div>
                         }
                     </div>
+                }
+                else
+                {
+                    <p class="muted mt-12 mb-0">尚未上傳人工附件（流程圖或規格檔為選填；可直接前往下一步）。</p>
+                }
+
+                @if (SystemRequirementDocuments.Length > 0)
+                {
+                    <details class="drawer mt-14">
+                        <summary>系統保存的需求版本（共 @SystemRequirementDocuments.Length 份 · 供版本追溯，非使用者上傳附件）</summary>
+                        <div class="file-list">
+                            @foreach (var d in SystemRequirementDocuments)
+                            {
+                                <div class="file-item">
+                                    <div class="file-item-meta">
+                                        <strong>@d.FileName <span class="badge">v@(d.Version)</span></strong>
+                                        <span class="muted">系統自動保存的需求文字快照 · SHA-256：<code>@d.Digest[..12]</code></span>
+                                    </div>
+                                    <a class="btn secondary" href="/api/projects/@View.Project/intakes/@View.Intake/artifacts/@d.Id">下載文字快照</a>
+                                </div>
+                            }
+                        </div>
+                    </details>
                 }
             </section>
 
@@ -141,16 +164,35 @@
         }
         else if (State.Step == 2)
         {
+            var aiBp = AiReport?.Report.DesignBlueprint;
+            var aiQuestions = aiBp?.ClarifyingQuestions ?? [];
+            var pendingAiQuestions = aiQuestions.Where(q => !State.Answers.ContainsKey("ai:" + q.Id)).ToArray();
+
             <section class="ai-hero-card">
                 <div class="ai-hero-top">
                     <div>
-                        <span class="step-kicker">步驟 2 / 4 · 補充資訊與 DGX AI 分析</span>
-                        <h2>補充關鍵背景，交由 DGX AI 分析流程圖與架構</h2>
+                        <span class="step-kicker">步驟 2 / 4 · DGX AI 分析與專屬提問</span>
+                        <h2>@(AiReport is null ? "先由 DGX AI 分析需求與流程圖，產生本案專屬待確認問題" : "檢視 AI 流程圖發現並回覆本案專屬待確認問題")</h2>
                         @if (Ai.Availability.IsRealModel)
                         {
-                            <p class="m-0">
-                                <strong>DGX 本機 Vision／架構模型已就緒</strong>（模型：<code>@Ai.Availability.VisionModel</code>，純內網推論）。點擊下方「下一步」會自動執行 DGX AI 分析並將架構與具體模組建議帶入步驟 3，<strong>不需手動複製貼上</strong>。
-                            </p>
+                            if (AiReport is null)
+                            {
+                                <p class="m-0">
+                                    <strong>DGX 本機 Vision／架構模型已就緒</strong>（模型：<code>@Ai.Availability.VisionModel</code>，純內網推論）。點擊下方按鈕執行一次 DGX AI 分析，系統會先辨識流程圖節點與分支、產生初版設計建議，並列出本案專屬的 2～5 個待確認問題。
+                                </p>
+                            }
+                            else if (AiReport.IsCurrent)
+                            {
+                                <p class="m-0">
+                                    已完成 DGX AI 分析（<code>@AiReport.Report.ModelVersion</code>）。若下方有需補充的專屬問題可直接回覆後更新設計；若已足夠清楚，可直接前往步驟 3 編修與確認（不需重複推論）。
+                                </p>
+                            }
+                            else
+                            {
+                                <p class="m-0">
+                                    需求、附件或補充回答已變更，先前的 AI 分析已標示過期。請重新執行 DGX AI 分析以產生對應最新輸入的專屬問題與設計建議。
+                                </p>
+                            }
                         }
                         else
                         {
@@ -159,25 +201,17 @@
                     </div>
                 </div>
 
-                @if (Mutable)
+                @if (Mutable && Ai.Availability.IsRealModel && (AiReport is null || !AiReport.IsCurrent))
                 {
                     <div class="ai-actions-row">
-                        @if (Ai.Availability.IsRealModel)
-                        {
-                            <form method="post" action="/work-actions/ai-design" class="m-0">
-                                <AntiforgeryToken />
-                                <ContextFields Case="View" />
-                                <button type="submit" class="ai-btn">
-                                    @(AiReport is null ? $"立即執行 DGX AI 流程圖與設計分析（{Ai.Availability.VisionModel}）" : $"重新執行 DGX AI 分析並更新設計草稿（{Ai.Availability.VisionModel}）")
-                                </button>
-                            </form>
-                        }
-                        <form method="post" action="/work-actions/prepare" class="m-0">
+                        <form method="post" action="/work-actions/ai-design" class="m-0" data-ai-loading="true">
                             <AntiforgeryToken />
                             <ContextFields Case="View" />
-                            <input type="hidden" name="stepAction" value="read" />
-                            <button type="submit" class="secondary">
-                                @(State.ReadCompleted ? "重新解析本機文件" : "解析本機文件")
+                            <input type="hidden" name="stayStep2" value="true" />
+                            <button type="submit" class="ai-btn">
+                                @(AiReport is null
+                                    ? $"執行 DGX AI 分析流程圖與需求（{Ai.Availability.VisionModel}）"
+                                    : $"以最新輸入重新執行 DGX AI 分析（{Ai.Availability.VisionModel}）")
                             </button>
                         </form>
                     </div>
@@ -189,14 +223,15 @@
                 <section class="card">
                     <div class="banner danger">
                         <strong>DGX AI 分析未成功 — 系統未偷改用固定範本</strong>
-                        <p>請先確認上方的失敗原因，待 DGX 服務恢復後點擊「重試 DGX AI 分析」。若您明確決定本次不使用 AI，才可選擇下方「僅使用本機草稿繼續（不含 AI）」。</p>
+                        <p>您的表單資料與補充回答已保留，請確認上方錯誤原因後點擊「重試 DGX AI 分析」。若您明確決定本次不使用 AI，才可選擇下方「僅使用本機草稿繼續（不含 AI）」。</p>
                     </div>
                     <div class="flex-row mt-12">
                         @if (Ai.Availability.IsRealModel)
                         {
-                            <form method="post" action="/work-actions/ai-design" class="m-0">
+                            <form method="post" action="/work-actions/ai-design" class="m-0" data-ai-loading="true">
                                 <AntiforgeryToken />
                                 <ContextFields Case="View" />
+                                <input type="hidden" name="stayStep2" value="true" />
                                 <button type="submit" class="ai-btn">重試 DGX AI 分析（@Ai.Availability.VisionModel）</button>
                             </form>
                         }
@@ -205,7 +240,7 @@
                             <ContextFields Case="View" />
                             <input type="hidden" name="stepAction" value="draft" />
                             <input type="hidden" name="localOnly" value="true" />
-                            <button type="submit" class="secondary">僅使用本機草稿繼續（不含 AI 分析） →</button>
+                            <button type="submit" class="secondary" data-ai-skip="true">僅使用本機草稿繼續（不含 AI 分析） →</button>
                         </form>
                     </div>
                 </section>
@@ -217,14 +252,14 @@
                     <div class="card-head">
                         <div>
                             <span class="step-kicker">DGX AI 分析狀態（真實模型產出）</span>
-                            <h2>DGX AI 需求與流程圖分析結果</h2>
+                            <h2>DGX AI 流程圖與需求分析摘要</h2>
                             <small>
                                 模型：<strong>@AiReport.Report.ModelVersion</strong> · 分析時間：@AiReport.Report.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
-                                · 來源：原始需求@(State.Documents.Length > 0 ? " ＋ " + string.Join("、", State.Documents.Select(d => $"{d.FileName} (v{d.Version})")) : "（無附件）")
+                                · 來源：需求文字@(UserDocuments.Length > 0 ? " ＋ " + string.Join("、", UserDocuments.Select(d => $"{d.FileName} (v{d.Version})")) : "（無上傳附件）")
                             </small>
                         </div>
                         <span class="badge @(AiReport.IsCurrent ? "success" : "amber")">
-                            @(AiReport.IsCurrent ? "已對應最新輸入" : "輸入已變更，分析已過期，請重新分析")
+                            @(AiReport.IsCurrent ? "已對應最新輸入" : "輸入已變更，分析已過期")
                         </span>
                     </div>
 
@@ -232,42 +267,60 @@
                     {
                         <div class="banner amber mb-14">
                             <strong>舊版 AI 分析已過期</strong>
-                            <p>需求文字、附件或補充回答已變更；過期的 AI 結果不會作為最新設計依據，點擊下方「下一步」或上方「重新執行 DGX AI 分析」將自動以最新內容重新分析。</p>
+                            <p>需求文字、附件或補充回答已異動；過期結果不會作為最新設計依據，請重新執行 DGX AI 分析。</p>
                         </div>
                     }
 
-                    @foreach (var obs in AiReport.Report.Observations)
+                    @if (aiBp?.Flowchart is { HasVisualInput: true } s2fc)
                     {
-                        <article class="finding-card @WorkbenchLabels.SeverityTone(obs.Severity)">
-                            <div class="finding-head">
-                                <h4>@obs.Topic</h4>
-                                <div class="finding-badges">
-                                    <span class="badge @WorkbenchLabels.SeverityTone(obs.Severity)">@WorkbenchLabels.Severity(obs.Severity)</span>
-                                    <span class="badge ai">@WorkbenchLabels.Certainty(obs.Certainty)</span>
-                                </div>
-                            </div>
-                            <div class="finding-grid">
-                                <p class="preserve m-0">@obs.Conclusion</p>
-                                @if (obs.Citations.Length > 0)
-                                {
-                                    <span class="finding-loc">依據：@string.Join("；", obs.Citations.Select(c => c.Locator))</span>
-                                }
-                                <div class="finding-fix">
-                                    <strong>建議做法：</strong>@obs.Improvement
-                                </div>
-                            </div>
-                        </article>
+                        <div class="banner info mb-14">
+                            <strong>DGX Vision 流程圖辨識結果（AI 推論 Inferred · 共 @s2fc.Nodes.Length 個節點、@s2fc.DecisionBranches.Length 組分支）</strong>
+                            @if (s2fc.Nodes.Length > 0)
+                            {
+                                <p class="mt-6 mb-4"><strong>辨識節點：</strong>@string.Join(" → ", s2fc.Nodes.Take(10))@(s2fc.Nodes.Length > 10 ? $" …（共 {s2fc.Nodes.Length} 個）" : "")</p>
+                            }
+                            @if (s2fc.DecisionBranches.Length > 0)
+                            {
+                                <p class="m-0"><strong>判斷分支：</strong>@string.Join("；", s2fc.DecisionBranches)</p>
+                            }
+                        </div>
                     }
-                    <p class="muted m-0">以上為 DGX 本機 AI 輔助分析；流程圖判讀屬 AI 視覺推論（Inferred），請由工程師核對，不代表正式核准。</p>
+
+                    <details class="drawer">
+                        <summary>檢視 DGX AI 重點觀察（共 @AiReport.Report.Observations.Length 項）</summary>
+                        @foreach (var obs in AiReport.Report.Observations)
+                        {
+                            <article class="finding-card @WorkbenchLabels.SeverityTone(obs.Severity)">
+                                <div class="finding-head">
+                                    <h4>@obs.Topic</h4>
+                                    <div class="finding-badges">
+                                        <span class="badge @WorkbenchLabels.SeverityTone(obs.Severity)">@WorkbenchLabels.Severity(obs.Severity)</span>
+                                        <span class="badge ai">@WorkbenchLabels.Certainty(obs.Certainty)</span>
+                                    </div>
+                                </div>
+                                <div class="finding-grid">
+                                    <p class="preserve m-0">@obs.Conclusion</p>
+                                    @if (obs.Citations.Length > 0)
+                                    {
+                                        <span class="finding-loc">依據：@string.Join("；", obs.Citations.Select(c => c.Locator))</span>
+                                    }
+                                    <div class="finding-fix">
+                                        <strong>建議做法：</strong>@obs.Improvement
+                                    </div>
+                                </div>
+                            </article>
+                        }
+                    </details>
+                    <p class="muted mt-10 mb-0">以上為 DGX 本機 AI 輔助分析；流程圖判讀屬 AI 視覺推論（Inferred），請由工程師核對，不代表正式核准。</p>
                 </section>
             }
 
-            @if (State.Documents.Length > 0)
+            @if (UserDocuments.Length > 0)
             {
                 <details class="drawer">
-                    <summary>已上傳文件讀取與視覺判讀狀態（共 @State.Documents.Length 份 · @(State.ReadCompleted ? "已完成本機文字解析" : "尚未執行本機解析")）</summary>
+                    <summary>已上傳附件讀取與視覺判讀狀態（共 @UserDocuments.Length 份 · @(State.ReadCompleted ? "已完成本機解析" : "尚未執行本機解析")）</summary>
                     <div class="file-list">
-                        @foreach (var d in State.Documents)
+                        @foreach (var d in UserDocuments)
                         {
                             <div class="file-item block-item">
                                 <div class="flex-between mb-4">
@@ -299,26 +352,73 @@
             @if (Mutable)
             {
                 <section class="card">
-                    <div class="card-head">
-                        <div>
-                            <h2>補充關鍵設計資訊（選填，送交 AI 參考）</h2>
-                            <p class="m-0">尚未確定的項目可填「待確認」，系統會自動記錄於設計文件的待確認清單，不會重複追問。</p>
-                        </div>
-                    </div>
                     <form id="step2-answers-form" method="post" action="/work-actions/prepare">
                         <AntiforgeryToken />
                         <ContextFields Case="View" />
                         <input type="hidden" name="stepAction" value="answers" />
 
-                        @if (State.Questions.Length == 0)
+                        @if (AiReport is not null)
                         {
-                            <div class="banner success">
-                                <strong>目前沒有待補充的引導問題</strong>
-                                <p>可直接點擊下方按鈕，執行 DGX AI 分析並檢視具體架構與模組建議。</p>
+                            <div class="card-head">
+                                <div>
+                                    <span class="step-kicker">AI 動態提問（依本案需求與流程圖產生）</span>
+                                    <h2>本案專屬待確認問題</h2>
+                                    <p class="m-0">每題均對應實際需求或流程圖節點；可直接回答或填「待確認」。修改回答後，系統會標示先前分析過期，並於您點選更新時以最新資訊重新產出設計。</p>
+                                </div>
                             </div>
+
+                            @if (pendingAiQuestions.Length > 0)
+                            {
+                                @foreach (var q in pendingAiQuestions)
+                                {
+                                    <div class="ai-question-card">
+                                        <label class="field mb-0">
+                                            <span class="field-label">@q.Question</span>
+                                            <div class="ai-question-meta">
+                                                <span><strong>為什麼需要確認：</strong>@q.WhyNeeded</span>
+                                                <span><strong>對應來源／節點：</strong><code>@q.SourceReference</code></span>
+                                            </div>
+                                            <textarea name="answer.ai:@q.Id" rows="2" placeholder="@(q.SuggestedPlaceholder ?? "請填寫您的設計決定；若尚未決定，填「待確認」即可")"></textarea>
+                                        </label>
+                                    </div>
+                                }
+                            }
+                            else
+                            {
+                                <div class="banner success">
+                                    <strong>目前沒有尚未回覆的 AI 專屬待確認問題</strong>
+                                    <p>您可直接前往步驟 3 檢視並編修 DGX AI 產出的架構與模組建議，或展開下方區塊修改既有回答。</p>
+                                </div>
+                            }
+                        }
+                        else if (Ai.Availability.IsRealModel)
+                        {
+                            <div class="card-head">
+                                <div>
+                                    <span class="step-kicker">步驟引導</span>
+                                    <h2>分析前補充背景（選填）</h2>
+                                    <p class="m-0">不需先填寫固定問卷。建議直接點擊上方「執行 DGX AI 分析流程圖與需求」，由 AI 讀取流程圖後產生本案專屬問題；若您已有明確限制或背景想先提供給 AI，可展開下方填寫。</p>
+                                </div>
+                            </div>
+                            <details class="drawer">
+                                <summary>展開基礎補充欄位（選填 · 僅作為基礎檢核參考）</summary>
+                                @foreach (var q in State.Questions.Take(3))
+                                {
+                                    <label class="field">
+                                        <span class="field-label">@q.Prompt</span>
+                                        <textarea name="answer.@q.Id" rows="2" placeholder="選填；若還沒決定可留空或填「待確認」">@q.Answer</textarea>
+                                    </label>
+                                }
+                            </details>
                         }
                         else
                         {
+                            <div class="card-head">
+                                <div>
+                                    <h2>基礎檢核補充問題（本機離線模式）</h2>
+                                    <p class="m-0">目前未啟用 DGX AI，以下為本機基礎檢核提問；尚未確定的項目可填「待確認」。</p>
+                                </div>
+                            </div>
                             @foreach (var q in State.Questions.Take(3))
                             {
                                 <label class="field">
@@ -330,22 +430,22 @@
 
                         @if (State.Answers.Count > 0)
                         {
-                            <details class="drawer">
-                                <summary>檢視或修改先前已儲存的回答（@State.Answers.Count 項）</summary>
-                                @foreach (var a in State.Answers.Where(a => !State.Questions.Any(q => q.Id == a.Key)))
+                            <details class="drawer mt-14">
+                                <summary>檢視或修改已儲存的回答紀錄（共 @State.Answers.Count 項 · 已回答項目不會重複提問）</summary>
+                                @foreach (var a in State.Answers.OrderBy(x => x.Key, StringComparer.Ordinal))
                                 {
                                     <label class="field">
-                                        <span class="field-label">@QuestionLabel(a.Key)</span>
+                                        <span class="field-label">@ResolveAnswerLabel(a.Key)</span>
                                         <textarea name="answer.@a.Key" rows="2">@a.Value</textarea>
                                     </label>
                                 }
                             </details>
                         }
 
-                        @foreach (var d in State.Documents.Where(x => x.Status is "NeedsHuman" or "ReadFailed"))
+                        @foreach (var d in UserDocuments.Where(x => x.Status is "NeedsHuman" or "ReadFailed"))
                         {
-                            <details class="drawer">
-                                <summary>補充說明圖片／文件內容：@d.FileName（選填）</summary>
+                            <details class="drawer mt-10">
+                                <summary>補充說明附件內容：@d.FileName（選填）</summary>
                                 <label class="field">
                                     <span class="field-label">人工補充說明</span>
                                     <textarea name="document.@d.Id" rows="3" placeholder="若流程圖有額外重點或 AI 沒讀出的細節，可寫在這裡">@d.HumanSummary</textarea>
@@ -365,16 +465,36 @@
                     @Back(1)
                     @if (Mutable)
                     {
-                        <button type="submit" form="step2-answers-form" class="secondary">儲存補充草稿</button>
+                        <button type="submit" form="step2-answers-form" class="secondary" data-ai-skip="true">僅儲存回答草稿</button>
                     }
                 </div>
                 <div class="step-footer-right">
                     @if (Mutable)
                     {
-                        <button type="submit" form="step2-answers-form" name="viewDraft" value="true">
-                            @(Ai.Availability.IsRealModel
-                                ? (AiReport?.IsCurrent == true ? "下一步：檢視並編修 AI 設計與模組建議 →" : $"下一步：執行 DGX AI 分析並產生設計建議（{Ai.Availability.VisionModel}） →")
-                                : "下一步：產生本機設計草稿（不含 AI） →")
+                        var willRunAiOnNext = Ai.Availability.IsRealModel && (AiReport is null || !AiReport.IsCurrent || pendingAiQuestions.Length > 0);
+                        <button type="submit" form="step2-answers-form" name="viewDraft" value="true"
+                                data-ai-submit="@(willRunAiOnNext ? "true" : "false")"
+                                data-ai-skip="@(willRunAiOnNext ? "false" : "true")">
+                            @if (!Ai.Availability.IsRealModel)
+                            {
+                                <text>下一步：產生本機設計草稿（不含 AI） →</text>
+                            }
+                            else if (AiReport is null)
+                            {
+                                <text>下一步：執行 DGX AI 分析並產生設計建議 →</text>
+                            }
+                            else if (!AiReport.IsCurrent)
+                            {
+                                <text>儲存並以最新內容重跑 DGX AI 更新設計 →</text>
+                            }
+                            else if (pendingAiQuestions.Length > 0)
+                            {
+                                <text>儲存回答並前往步驟 3（有新回答將自動更新設計） →</text>
+                            }
+                            else
+                            {
+                                <text>下一步：檢視與編修 AI 設計建議 →</text>
+                            }
                         </button>
                     }
                 </div>
@@ -391,7 +511,7 @@
                     </div>
                     @if (Mutable && Ai.Availability.IsRealModel)
                     {
-                        <form method="post" action="/work-actions/ai-design" class="mt-10">
+                        <form method="post" action="/work-actions/ai-design" class="mt-10" data-ai-loading="true">
                             <AntiforgeryToken />
                             <ContextFields Case="View" />
                             <button type="submit" class="ai-btn">立即以最新內容重新執行 DGX AI 分析（@Ai.Availability.VisionModel）</button>
@@ -414,7 +534,7 @@
                         </div>
                         @if (Mutable && Ai.Availability.IsRealModel)
                         {
-                            <form method="post" action="/work-actions/ai-design" class="m-0">
+                            <form method="post" action="/work-actions/ai-design" class="m-0" data-ai-loading="true">
                                 <AntiforgeryToken />
                                 <ContextFields Case="View" />
                                 <button type="submit" class="secondary">重新執行 DGX AI 分析</button>
@@ -518,7 +638,7 @@
                     <p>目前下方為本機規則初稿，不含 DGX AI 流程圖與架構分析。@(Ai.Availability.IsRealModel ? $"建議點擊左側「← 上一步」或下方按鈕執行 DGX AI（{Ai.Availability.VisionModel}）。" : "目前環境尚未啟用 DGX AI。")</p>
                     @if (Mutable && Ai.Availability.IsRealModel)
                     {
-                        <form method="post" action="/work-actions/ai-design" class="mt-10">
+                        <form method="post" action="/work-actions/ai-design" class="mt-10" data-ai-loading="true">
                             <AntiforgeryToken />
                             <ContextFields Case="View" />
                             <button type="submit" class="ai-btn">執行 DGX AI 分析並產生具體建議（@Ai.Availability.VisionModel）</button>
@@ -835,13 +955,28 @@
     private PreparationState? State;
     private AiAnalysisSnapshot? AiReport;
     private DesignFileProvenance? FileProvenance;
-    private static readonly string[] Names = ["需求與附件", "補充與 AI 分析", "AI 設計與模組編修", "確認並下載文件"];
+    private PreparationDocument[] UserDocuments = [];
+    private PreparationDocument[] SystemRequirementDocuments = [];
+    private static readonly string[] Names = ["需求與附件", "AI 分析與動態提問", "AI 設計與模組編修", "確認並下載文件"];
 
     protected override void OnParametersSet()
     {
         State = Gate.Preparation(View.Project, View.Intake);
         AiReport = Gate.ReadAiDesignAnalysis(View.Project, View.Intake);
         FileProvenance = CaseIndex.ReadDesignFileProvenance(View.Project, View.Intake);
+        UserDocuments = State.Documents.Where(d => !d.IsSystemGenerated).ToArray();
+        SystemRequirementDocuments = State.Documents.Where(d => d.IsSystemGenerated).ToArray();
+    }
+
+    private string ResolveAnswerLabel(string key)
+    {
+        if (key.StartsWith("ai:", StringComparison.Ordinal))
+        {
+            var id = key[3..];
+            var matched = AiReport?.Report.DesignBlueprint?.ClarifyingQuestions.FirstOrDefault(q => q.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+            return matched is not null ? matched.Question : $"AI 動態確認項目（{id}）";
+        }
+        return QuestionLabel(key);
     }
 
     private bool CanVisit(int n) => Mutable && (n <= 2 || State?.DesignText.Length > 0 && (n != 4 || State.ReadCompleted));

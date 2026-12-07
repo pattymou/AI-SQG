@@ -1,0 +1,145 @@
+(function () {
+    'use strict';
+
+    var submitting = false;
+    var timerId = null;
+
+    function formatElapsed(sec) {
+        var m = Math.floor(sec / 60);
+        var s = sec % 60;
+        return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
+    }
+
+    function ensureOverlay() {
+        var existing = document.getElementById('ai-wait-overlay');
+        if (existing) return existing;
+
+        var overlay = document.createElement('div');
+        overlay.id = 'ai-wait-overlay';
+        overlay.className = 'ai-wait-overlay';
+        overlay.setAttribute('role', 'status');
+        overlay.setAttribute('aria-live', 'polite');
+        overlay.setAttribute('aria-modal', 'true');
+        overlay.hidden = true;
+
+        var card = document.createElement('div');
+        card.className = 'ai-wait-card';
+
+        var spinner = document.createElement('div');
+        spinner.className = 'ai-spinner';
+        spinner.setAttribute('aria-hidden', 'true');
+
+        var title = document.createElement('h3');
+        title.id = 'ai-wait-title';
+        title.textContent = 'DGX AI 正在分析流程圖與需求';
+
+        var desc = document.createElement('p');
+        desc.id = 'ai-wait-desc';
+        desc.className = 'ai-wait-desc';
+        desc.textContent = '正在處理，完成後將顯示分析結果';
+
+        var meta = document.createElement('p');
+        meta.id = 'ai-wait-meta';
+        meta.className = 'ai-wait-meta';
+        meta.textContent = '已等待 00:00 · 系統已保護表單內容，請勿重複點擊或關閉分頁';
+
+        card.appendChild(spinner);
+        card.appendChild(title);
+        card.appendChild(desc);
+        card.appendChild(meta);
+        overlay.appendChild(card);
+        document.body.appendChild(overlay);
+        return overlay;
+    }
+
+    function showOverlay(customTitle, customDesc) {
+        var overlay = ensureOverlay();
+        var titleEl = document.getElementById('ai-wait-title');
+        var descEl = document.getElementById('ai-wait-desc');
+        var metaEl = document.getElementById('ai-wait-meta');
+        if (titleEl) titleEl.textContent = customTitle || 'DGX AI 正在分析流程圖與需求';
+        if (descEl) descEl.textContent = customDesc || '正在處理，完成後將顯示分析結果';
+
+        var startedAt = Date.now();
+        if (timerId !== null) {
+            window.clearInterval(timerId);
+            timerId = null;
+        }
+        function tick() {
+            var elapsed = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+            if (metaEl) {
+                metaEl.textContent = '已等待 ' + formatElapsed(elapsed) + ' · 系統已保護表單內容，請勿重複點擊或關閉分頁';
+            }
+        }
+        tick();
+        timerId = window.setInterval(tick, 1000);
+
+        overlay.hidden = false;
+        document.body.setAttribute('aria-busy', 'true');
+    }
+
+    function resetState() {
+        submitting = false;
+        if (timerId !== null) {
+            window.clearInterval(timerId);
+            timerId = null;
+        }
+        var overlay = document.getElementById('ai-wait-overlay');
+        if (overlay) overlay.hidden = true;
+        document.body.removeAttribute('aria-busy');
+
+        var disabledBtns = document.querySelectorAll('button[data-ai-locked="true"]');
+        for (var i = 0; i < disabledBtns.length; i++) {
+            disabledBtns[i].disabled = false;
+            disabledBtns[i].removeAttribute('data-ai-locked');
+        }
+    }
+
+    function shouldTriggerWait(form, submitter) {
+        if (submitter && submitter.getAttribute('data-ai-skip') === 'true') {
+            return false;
+        }
+        if (submitter && submitter.getAttribute('data-ai-submit') === 'true') {
+            return true;
+        }
+        return form && form.getAttribute('data-ai-loading') === 'true';
+    }
+
+    document.addEventListener('submit', function (event) {
+        var form = event.target;
+        if (!form || form.tagName !== 'FORM') return;
+        var submitter = event.submitter || null;
+        if (!shouldTriggerWait(form, submitter)) return;
+
+        if (submitting) {
+            event.preventDefault();
+            return;
+        }
+        submitting = true;
+
+        var customTitle = (submitter && submitter.getAttribute('data-ai-title'))
+            || form.getAttribute('data-ai-title')
+            || 'DGX AI 正在分析流程圖與需求';
+        var customDesc = (submitter && submitter.getAttribute('data-ai-desc'))
+            || form.getAttribute('data-ai-desc')
+            || '正在處理，完成後將顯示分析結果';
+
+        showOverlay(customTitle, customDesc);
+
+        // Lock all AI submit buttons asynchronously so the browser still includes the submitter's name/value in POST body.
+        window.setTimeout(function () {
+            var buttons = document.querySelectorAll('button[type="submit"], button:not([type])');
+            for (var i = 0; i < buttons.length; i++) {
+                var btn = buttons[i];
+                if (!btn.disabled) {
+                    btn.disabled = true;
+                    btn.setAttribute('data-ai-locked', 'true');
+                }
+            }
+        }, 0);
+    }, true);
+
+    window.addEventListener('pageshow', function () {
+        resetState();
+    });
+})();

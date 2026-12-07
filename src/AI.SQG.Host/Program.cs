@@ -353,7 +353,10 @@ app.MapPost("/work-actions/{operation}",async(string operation,HttpContext c,Dev
         case "analyze":await gate.Analyze(p,i,expected,c.RequestAborted);break;
         case "ai-design":
             c.Items["AiActionFailed"]=true;
-            await gate.RunAiDesignAnalysisAsync(p,i,c.RequestAborted,applyToDraft:!Yes("keepDraft"));
+            var inlineAnswers=f.Keys.Where(k=>k.StartsWith("answer.",StringComparison.Ordinal)).ToDictionary(k=>k[7..],V);
+            var inlineNotes=f.Keys.Where(k=>k.StartsWith("document.",StringComparison.Ordinal)).ToDictionary(k=>k[9..],V);
+            PreparationEdit? pendingEdit=inlineAnswers.Count>0 || inlineNotes.Count>0 ? new PreparationEdit("answers",inlineAnswers,inlineNotes) : null;
+            await gate.RunAiDesignAnalysisAsync(p,i,c.RequestAborted,applyToDraft:!Yes("keepDraft"),stayOnStep2:Yes("stayStep2"),pendingAnswers:pendingEdit);
             c.Items.Remove("AiActionFailed");break;
         case "ai-code-review":await work.RunAiCodeReviewAsync(p,i,Guid.Parse(V("run")),c.RequestAborted);redirect=$"/work/{p}/{i}/report";break;
         case "module":gate.Propose(p,i,expected,V("responsibility"),V("contract"),V("reason"),V("reuse"),V("noSplit"),V("classification"));break;

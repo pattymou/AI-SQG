@@ -243,7 +243,7 @@ else
                         </div>
                         @if (Ai.Availability.IsRealModel && report.SourceKind == "ControlledZip" && (RoleStore.IsCaseAuthor(Actor, CaseOwner) || RoleStore.CanQualityReview(Actor, CaseOwner)))
                         {
-                            <form method="post" action="/work-actions/ai-code-review" class="m-0">
+                            <form method="post" action="/work-actions/ai-code-review" data-ai-loading="true" data-ai-title="DGX AI 正在分析程式碼與設計基準" class="m-0">
                                 <AntiforgeryToken />
                                 <WorkContext View="View" />
                                 <input type="hidden" name="run" value="@report.Run" />

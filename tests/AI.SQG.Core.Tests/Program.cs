@@ -741,6 +741,77 @@ checks.Add(("DGX AI adapter fails visibly on malformed non-JSON model output wit
     Assert(res.Status == AdapterStatus.Failed && res.Artifacts.IsEmpty && res.OutputDigest is null);
 }));
 
+
+checks.Add(("DGX AI adapter detects done_reason=length truncation and retries once (bounded) to succeed cleanly", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("分析室內覆蓋測試流程圖並產生動態待確認問題。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var calls = 0;
+    var okJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] {
+            new { topic = "需求與流程整理", conclusion = "已精簡輸出完整結構。", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求文字" } }, improvement = "確認外部儀器介面。" }
+        },
+        designBlueprint = new {
+            requirementSummary = "執行室內訊號覆蓋測試與報表匯整。",
+            userScenarios = "測試工程師啟動測試並輸出覆蓋報告。",
+            suggestedModules = new[] {
+                new { name = "測試排程控制模組", responsibility = "協調測試流程與條件分支", interfaceContract = "RunTest(Plan) -> Result", dependencies = "量測資料收集模組", splitRationale = "隔離流程控制與儀器通訊", reuseAssessment = "待查證", classification = "Internal" }
+            },
+            clarifyingQuestions = new[] {
+                new { id = "tx_power", question = "不同樓層是否需切換發射功率門檻？", whyNeeded = "影響測試參數設定與 Pass/Fail 判定邏輯", sourceReference = "流程圖：功率校準節點" },
+                new { id = "report_fmt", question = "測試報告需匯出 PDF 還是 Excel？", whyNeeded = "決定報表匯出模組相依元件", sourceReference = "流程圖：產出報表節點" }
+            }
+        }
+    });
+    var handler = new FakeTokenHttpHandler(_ => {
+        calls++;
+        var payload = calls == 1
+            ? System.Text.Json.JsonSerializer.Serialize(new { model = "qwen3.8:27b", done = true, done_reason = "length", message = new { role = "assistant", content = "{\"observations\":[{\"topic\":\"cut off" } })
+            : System.Text.Json.JsonSerializer.Serialize(new { model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = okJson } });
+        return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) {
+            Content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json")
+        });
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, handler);
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(calls == 2 && res.Status == AdapterStatus.Completed && res.Artifacts.Length == 1);
+    var report = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    Assert(report.DesignBlueprint is not null && report.DesignBlueprint.ClarifyingQuestions.Length == 2);
+    Assert(report.DesignBlueprint!.ClarifyingQuestions[0].Id == "tx_power" && report.DesignBlueprint!.ClarifyingQuestions[0].WhyNeeded.Contains("Pass/Fail"));
+}));
+
+checks.Add(("DGX AI adapter stops after bounded retry and reports Chinese format-incomplete error when still truncated", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("測試持續截斷不無限重試");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var calls = 0;
+    var handler = new FakeTokenHttpHandler(_ => {
+        calls++;
+        var payload = System.Text.Json.JsonSerializer.Serialize(new { model = "qwen3.8:27b", done = true, done_reason = "length", message = new { role = "assistant", content = "{\"truncated\": true" } });
+        return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) {
+            Content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json")
+        });
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, handler);
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(calls == 2 && res.Status == AdapterStatus.Failed && res.Artifacts.IsEmpty && res.OutputDigest is null);
+    Assert((res.Message ?? "").Contains("格式不完整") && (res.Message ?? "").Contains("截斷"));
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {

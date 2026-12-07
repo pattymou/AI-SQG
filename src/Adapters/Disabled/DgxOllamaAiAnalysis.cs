@@ -163,50 +163,94 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         try
         {
             var (systemPrompt, userPrompt, images, sentRasterImages, unparsedVisualFiles) = BuildPromptPayload(request);
-            var payload = new Dictionary<string, object?>
+            const int maxAttempts = 2;
+            string usedModel = selectedModel;
+            List<AiObservation>? observations = null;
+            AiDesignBlueprint? blueprint = null;
+            string? lastFormatIssue = null;
+
+            for (var attempt = 1; attempt <= maxAttempts; attempt++)
             {
-                ["model"] = selectedModel,
-                ["stream"] = false,
-                ["think"] = false,
-                ["format"] = "json",
-                ["options"] = new Dictionary<string, object>
+                var attemptSystemPrompt = attempt == 1
+                    ? systemPrompt
+                    : systemPrompt + "\n\n【受控精簡重試模式】前次回應因長度遭截斷或 JSON 未閉合。本次請嚴格精簡：observations 最多 2 項（每項 1 句）、每個陣列元素精煉至 1 句以內、suggestedModules 2～4 項、clarifyingQuestions 2～4 項，務必輸出完整且合法閉合的單一 JSON 物件，不可超長截斷。";
+
+                var payload = new Dictionary<string, object?>
                 {
-                    ["temperature"] = 0,
-                    ["num_predict"] = request.Task == AiAnalysisTask.Design ? 3072 : 2048
-                },
-                ["messages"] = new object[]
+                    ["model"] = selectedModel,
+                    ["stream"] = false,
+                    ["think"] = false,
+                    ["format"] = "json",
+                    ["options"] = new Dictionary<string, object>
+                    {
+                        ["temperature"] = 0,
+                        ["num_predict"] = request.Task == AiAnalysisTask.Design ? 4096 : 2048
+                    },
+                    ["messages"] = new object[]
+                    {
+                        new Dictionary<string, object?> { ["role"] = "system", ["content"] = attemptSystemPrompt },
+                        images.Count > 0
+                            ? new Dictionary<string, object?> { ["role"] = "user", ["content"] = userPrompt, ["images"] = images }
+                            : new Dictionary<string, object?> { ["role"] = "user", ["content"] = userPrompt }
+                    }
+                };
+
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{config.Endpoint}/api/chat")
                 {
-                    new Dictionary<string, object?> { ["role"] = "system", ["content"] = systemPrompt },
-                    images.Count > 0
-                        ? new Dictionary<string, object?> { ["role"] = "user", ["content"] = userPrompt, ["images"] = images }
-                        : new Dictionary<string, object?> { ["role"] = "user", ["content"] = userPrompt }
+                    Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+                };
+                if (!string.IsNullOrEmpty(bearerToken))
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+
+                using var resp = await http.SendAsync(req, cancellationToken);
+                var body = await resp.Content.ReadAsStringAsync(cancellationToken);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
+                        config.Provider, selectedModel, request.InputDigest, null,
+                        $"DGX AI 分析失敗：模型服務回應 HTTP {(int)resp.StatusCode}（未寫入假結論，請確認 DGX 服務狀態後重試）。");
                 }
-            };
 
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{config.Endpoint}/api/chat")
-            {
-                Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
-            };
-            if (!string.IsNullOrEmpty(bearerToken))
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+                using var doc = JsonDocument.Parse(body);
+                usedModel = doc.RootElement.TryGetProperty("model", out var mp) && mp.ValueKind == JsonValueKind.String
+                    ? mp.GetString() ?? selectedModel : selectedModel;
+                var doneReason = doc.RootElement.TryGetProperty("done_reason", out var drp) && drp.ValueKind == JsonValueKind.String
+                    ? drp.GetString() ?? "" : "";
+                var content = doc.RootElement.TryGetProperty("message", out var msg) &&
+                              msg.TryGetProperty("content", out var cp) && cp.ValueKind == JsonValueKind.String
+                    ? cp.GetString() ?? "" : "";
 
-            using var resp = await http.SendAsync(req, cancellationToken);
-            var body = await resp.Content.ReadAsStringAsync(cancellationToken);
-            if (!resp.IsSuccessStatusCode)
-            {
-                return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
-                    config.Provider, selectedModel, request.InputDigest, null,
-                    $"DGX 模型服務回應 HTTP {(int)resp.StatusCode}；未寫入假結論。");
+                if (string.Equals(doneReason, "length", StringComparison.OrdinalIgnoreCase))
+                {
+                    lastFormatIssue = "模型輸出達長度上限而截斷（done_reason=length）";
+                    if (attempt < maxAttempts) continue;
+                    return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
+                        config.Provider, usedModel, request.InputDigest, null,
+                        "DGX AI 輸出格式不完整：模型回應達輸出上限遭截斷（已執行受控重試仍未閉合），系統未採用不完整結果，請稍後重試。");
+                }
+
+                try
+                {
+                    (observations, blueprint) = ParseAndValidateResponse(request, content, sentRasterImages, unparsedVisualFiles);
+                    break;
+                }
+                catch (JsonException)
+                {
+                    lastFormatIssue = "模型輸出 JSON 格式不合法或未完整閉合";
+                    if (attempt < maxAttempts) continue;
+                    return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
+                        config.Provider, usedModel, request.InputDigest, null,
+                        "DGX AI 輸出格式不完整：模型回應 JSON 格式不合法或未完整閉合（已執行受控重試仍未通過驗證），系統未採用不完整結果，請稍後重試。");
+                }
             }
 
-            using var doc = JsonDocument.Parse(body);
-            var usedModel = doc.RootElement.TryGetProperty("model", out var mp) && mp.ValueKind == JsonValueKind.String
-                ? mp.GetString() ?? selectedModel : selectedModel;
-            var content = doc.RootElement.TryGetProperty("message", out var msg) &&
-                          msg.TryGetProperty("content", out var cp) && cp.ValueKind == JsonValueKind.String
-                ? cp.GetString() ?? "" : "";
+            if (observations is null)
+            {
+                return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
+                    config.Provider, usedModel, request.InputDigest, null,
+                    $"DGX AI 輸出格式不完整：{lastFormatIssue ?? "未能取得合法結構化結果"}（未寫入假結論，請稍後重試）。");
+            }
 
-            var (observations, blueprint) = ParseAndValidateResponse(request, content, sentRasterImages, unparsedVisualFiles);
             var validated = new AiAnalysisOutput(request, request.InputDigest, config.Provider, usedModel, observations);
             var report = new AiAnalysisReport(
                 validated.SchemaVersion,
@@ -226,9 +270,10 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             var key = store.Put(request.Project.Value, request.CorrelationId, artifactId, ".json", bytes);
             var digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
             var modCount = blueprint?.SuggestedModules.Length ?? 0;
+            var qCount = blueprint?.ClarifyingQuestions.Length ?? 0;
             var summary = request.Task == AiAnalysisTask.CodeReview
                 ? $"DGX 本機模型 {usedModel} 已完成程式碼審查（共 {report.Observations.Length} 項觀察；僅供人工參考，不具核准效力）。"
-                : $"DGX 本機模型 {usedModel} 已完成{(sentRasterImages > 0 ? "多模態設計與流程圖視覺分析" : "需求與架構設計分析")}（共 {report.Observations.Length} 項觀察、{modCount} 項建議模組；僅供工程師編修參考，不具核准效力）。";
+                : $"DGX 本機模型 {usedModel} 已完成{(sentRasterImages > 0 ? "多模態設計與流程圖視覺分析" : "需求與架構設計分析")}（共 {report.Observations.Length} 項觀察、{modCount} 項建議模組、{qCount} 題待確認提問；僅供工程師編修參考，不具核准效力）。";
 
             return new AdapterResult(
                 request.CorrelationId,
@@ -245,13 +290,29 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         {
             throw;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException or JsonException or InvalidOperationException or ArgumentException)
+        catch (HttpRequestException)
         {
-            var reason = ex is TaskCanceledException or OperationCanceledException
-                ? $"DGX 模型服務回應逾時（超過 {(int)http.Timeout.TotalSeconds} 秒）；未產生虛假結果，請確認 DGX 負載後重試。"
-                : $"DGX AI 分析未完成：{ex.GetType().Name}（未產生虛假結果，請確認 DGX 服務狀態後重試）。";
             return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
-                config.Provider, selectedModel, request.InputDigest, null, reason);
+                config.Provider, selectedModel, request.InputDigest, null,
+                "DGX AI 服務無法連線：無法連上本機 DGX 模型服務，請確認內網連線與服務狀態後重試（未寫入假結論）。");
+        }
+        catch (Exception ex) when (ex is TaskCanceledException or OperationCanceledException)
+        {
+            return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
+                config.Provider, selectedModel, request.InputDigest, null,
+                $"DGX AI 分析逾時：模型回應超過時限（超過 {(int)http.Timeout.TotalSeconds} 秒），請確認 DGX 負載後重試（未寫入假結論）。");
+        }
+        catch (JsonException)
+        {
+            return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
+                config.Provider, selectedModel, request.InputDigest, null,
+                "DGX AI 輸出格式不完整：回應內容非合法 JSON，系統未採用不完整結果，請稍後重試。");
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+        {
+            return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
+                config.Provider, selectedModel, request.InputDigest, null,
+                $"DGX AI 分析失敗：{ex.GetType().Name}（未寫入假結論，請確認輸入內容與 DGX 服務狀態後重試）。");
         }
     }
 
@@ -343,42 +404,43 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
               2. 若未附加 PNG/JPG，或附件為 SVG/PDF/DOCX，絕不可憑空捏造流程圖節點，必須於 flowchart.unclearItems 與 openQuestionsAndRisks 誠實說明未視覺判讀。
               3. 模組建議（designBlueprint.suggestedModules）必須依本案實際需求與流程圖量身設計（依實際需要提出 2～6 個具體模組，切勿套用「輸入驗證／主要工作／外部邊界」等籠統三段模板），每個模組須寫明：具體模組名稱、核心職責、明確輸入／輸出與介面契約、模組間相依關係、應拆分與不應過度拆分理由、既有能力重用評估。
               4. 絕不可將推測的現有 CSIT／KM／企業 API 宣稱為已驗證存在或可直接重用；僅能以輸入中 CatalogCoverage 所列項目作為已查證範圍，其餘一律標示「待查證，不可假設存在」。
-              5. 避免重複貼出原始需求全文，應提煉為結構化設計內容；每項說明精煉具體（每點 1～2 句，不贅述），提供具體可執行的開發工作項目與驗收測試案例（含正常與異常情境）。
+              5. 避免重複貼出原始需求全文，亦不可在 observations 與 designBlueprint 之間大段重複；observations 精簡保留 2～4 則核心發現，每項說明精煉具體（每點 1 句），確保整份 JSON 精準閉合不遭截斷。
+              6. 必須於 designBlueprint.clarifyingQuestions 依「實際需求＋流程圖辨識到的節點／分支＋已擷取文件文字＋工程師現有回答＋缺失的資料／權限／驗收條件」動態產生本案專屬的 2～5 個待確認問題；不可僅憑檔名猜測規則，不可重複詢問工程師已回答（或已標註待確認）的題目，沒有必要時不要硬湊題數；每題須清楚寫出 question（問題）、whyNeeded（為何影響設計或實作）、sourceReference（對應流程圖節點或需求來源）。
 
               請以繁體中文輸出**嚴格 JSON**（不要加 Markdown 圍欄或額外文字），格式如下：
               {
                 "observations": [
                   {
-                    "topic": "簡短主題（若有流程圖，第一項須為「流程圖／架構圖視覺判讀」）",
-                    "conclusion": "具體分析結論",
+                    "topic": "簡短主題（2～4 則重點；若有流程圖，第一項須為「流程圖／架構圖視覺判讀」）",
+                    "conclusion": "精煉核心結論（1～2 句，不與下方藍圖全文重複）",
                     "severity": "Informational|Low|Medium|High|Critical",
                     "certainty": "Verified|Inferred|InsufficientInformation",
                     "citations": [
                       { "inputId": "上方清單中的確切 GUID", "locator": "需求段落／文件章節／流程圖節點" }
                     ],
-                    "improvement": "具體可執行的設計或補充建議"
+                    "improvement": "具體可執行的設計或補充建議（1 句）"
                   }
                 ],
                 "designBlueprint": {
-                  "requirementSummary": "精煉需求目標與範圍摘要（不重複貼全文）",
-                  "userScenarios": "具體使用角色與實際操作情境",
+                  "requirementSummary": "精煉需求目標與範圍摘要（2～3 句，不重複貼全文）",
+                  "userScenarios": "具體使用角色與實際操作情境（2～3 句）",
                   "flowchart": {
-                    "nodes": ["節點1名稱與作用", "節點2名稱與作用"],
-                    "executionSequence": ["步驟A → 步驟B → 步驟C"],
+                    "nodes": ["節點1名稱與作用（依實際圖面列舉，精煉命名）"],
+                    "executionSequence": ["主流程步驟A → 步驟B → 步驟C"],
                     "decisionBranches": ["判斷條件：Yes 走 ...；No 走 ..."],
                     "inputsAndOutputs": ["輸入：...；輸出：..."],
-                    "externalInteractions": ["外部系統／資料庫互動（未確認者標註待查證）"],
+                    "externalInteractions": ["外部系統／設備／資料庫互動（未確認者標註待查證）"],
                     "missingOrExceptionPaths": ["圖中缺漏的異常／退回／逾時處理"],
                     "simplificationOpportunities": ["可減少重複輸入或合併的步驟"],
                     "unclearItems": ["圖片字跡模糊、未標示分支條件或未視覺判讀之檔案"]
                   },
-                  "proposedWorkflowAndSimplification": "整合需求與流程圖後的建議業務流程與操作簡化方案",
-                  "systemArchitectureAndDataFlow": "具體系統分層、元件交互、資料儲存與資料流向說明",
+                  "proposedWorkflowAndSimplification": "整合需求與流程圖後的建議業務流程與操作簡化方案（精煉）",
+                  "systemArchitectureAndDataFlow": "具體系統分層、元件交互、資料儲存與資料流向說明（精煉）",
                   "suggestedModules": [
                     {
                       "name": "具體模組名稱",
-                      "responsibility": "核心單一職責說明",
-                      "interfaceContract": "明確輸入欄位／檔案格式、輸出結果、錯誤碼／狀態回傳",
+                      "responsibility": "核心單一職責說明（1 句）",
+                      "interfaceContract": "明確輸入欄位／檔案格式、輸出結果與錯誤回傳（1 句）",
                       "dependencies": "相依之內部模組與外部邊界（標註方向）",
                       "splitRationale": "為何拆出此模組，以及哪些子功能應留在內部不應再細拆",
                       "reuseAssessment": "對照已授權目錄的重用評估（未查證 API 一律標示待確認）",
@@ -389,7 +451,15 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                   "securityPermissionsAndErrors": "權限隔離、輸入驗證、敏感資料防護、錯誤處理與復原機制",
                   "developmentTasks": ["具體開發工作項目 1", "具體開發工作項目 2"],
                   "acceptanceTests": ["正常情境測試：輸入... → 預期輸出...", "異常情境測試：輸入... → 預期錯誤處理..."],
-                  "openQuestionsAndRisks": ["待工程師確認事項與未取得之外部介面／規格風險"]
+                  "openQuestionsAndRisks": ["待工程師確認事項與未取得之外部介面／規格風險"],
+                  "clarifyingQuestions": [
+                    {
+                      "id": "q1",
+                      "question": "針對本案實際流程節點或需求缺口的專屬待確認問題",
+                      "whyNeeded": "說明為何此決定會影響架構、介面或驗收",
+                      "sourceReference": "對應流程圖節點名稱或需求段落"
+                    }
+                  ]
                 }
               }
               """;
@@ -510,6 +580,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             if (!openRisks.Any(r => r.Contains(u, StringComparison.OrdinalIgnoreCase)))
                 openRisks.Add(u);
 
+        var clarifyingQuestions = ParseClarifyingQuestions(bp);
+
         return new AiDesignBlueprint(
             Truncate(GetStr(bp, "requirementSummary", "summary") ?? "", 3000),
             Truncate(GetStr(bp, "userScenarios", "scenarios") ?? "", 2500),
@@ -521,7 +593,43 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             Truncate(GetStr(bp, "securityPermissionsAndErrors", "securityAndErrors", "security") ?? "", 3000),
             GetStrArray(bp, "developmentTasks", "tasks", "workItems"),
             GetStrArray(bp, "acceptanceTests", "testCases", "acceptanceCriteria"),
-            openRisks.ToArray());
+            openRisks.ToArray())
+        {
+            ClarifyingQuestions = clarifyingQuestions
+        };
+    }
+
+    private static AiClarifyingQuestion[] ParseClarifyingQuestions(JsonElement bp)
+    {
+        var list = new List<AiClarifyingQuestion>();
+        if (!bp.TryGetProperty("clarifyingQuestions", out var qEl) || qEl.ValueKind != JsonValueKind.Array)
+            return [];
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenText = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var idx = 0;
+        foreach (var item in qEl.EnumerateArray())
+        {
+            if (list.Count >= 5) break;
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var question = GetStr(item, "question", "prompt", "title")?.Trim();
+            if (string.IsNullOrWhiteSpace(question) || !seenText.Add(question)) continue;
+            idx++;
+            var rawId = (GetStr(item, "id", "key") ?? $"q{idx}").Trim().ToLowerInvariant();
+            var cleanId = new string(rawId.Where(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-').Take(28).ToArray());
+            if (string.IsNullOrWhiteSpace(cleanId) || !seenIds.Add(cleanId))
+                cleanId = $"q{idx}";
+            seenIds.Add(cleanId);
+            var why = GetStr(item, "whyNeeded", "reason", "impact") ?? "確認此項目有助於決定架構邊界與實作規格。";
+            var source = GetStr(item, "sourceReference", "source", "node", "locator") ?? "需求內容與上傳附件";
+            var placeholder = GetStr(item, "suggestedPlaceholder", "placeholder");
+            list.Add(new AiClarifyingQuestion(
+                cleanId,
+                Truncate(question, 400),
+                Truncate(why, 400),
+                Truncate(source, 250),
+                string.IsNullOrWhiteSpace(placeholder) ? null : Truncate(placeholder, 160)));
+        }
+        return list.ToArray();
     }
 
     private static List<AiObservation> ParseObservations(AiAnalysisRequest request, JsonElement root)
