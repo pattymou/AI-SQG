@@ -220,7 +220,7 @@ app.Use(async(c,next)=>{
     try{await next();}catch(Exception e)when(e is UnauthorizedAccessException or StaleVersionException or ArgumentException or InvalidOperationException or AntiforgeryValidationException){
         if(c.Response.HasStarted)throw;
         if(e is AntiforgeryValidationException && c.Request.Path.Equals("/dev/sign-in",StringComparison.OrdinalIgnoreCase) && c.Request.Headers.Accept.ToString().Contains("text/html",StringComparison.OrdinalIgnoreCase)){c.Response.StatusCode=303;c.Response.Headers.Location="/dev?notice="+Uri.EscapeDataString("登入頁已逾時或憑證已更新，已自動重新整理，請再點一次進入。");return;}
-        if(c.Request.Path.StartsWithSegments("/work-actions") && e is not UnauthorizedAccessException){var msg=e is AntiforgeryValidationException?"表單已逾時，請重新操作。":e.Message;if(c.Items["PreserveStartDraft"] is string draftJson)c.Response.Cookies.Append("AI-SQG.DRAFT.START",Convert.ToBase64String(Encoding.UTF8.GetBytes(draftJson)),new CookieOptions{HttpOnly=true,SameSite=SameSiteMode.Lax,Secure=c.Request.IsHttps,MaxAge=TimeSpan.FromMinutes(5),Path="/work/new"});c.Response.Redirect((c.Items["WorkbenchReturn"] as string??"/")+"?notice="+Uri.EscapeDataString(msg));return;}
+        if(c.Request.Path.StartsWithSegments("/work-actions") && e is not UnauthorizedAccessException){var msg=e is AntiforgeryValidationException?"表單已逾時，請重新操作。":e.Message;if(c.Items["PreserveStartDraft"] is string draftJson)c.Response.Cookies.Append("AI-SQG.DRAFT.START",Convert.ToBase64String(Encoding.UTF8.GetBytes(draftJson)),new CookieOptions{HttpOnly=true,SameSite=SameSiteMode.Lax,Secure=c.Request.IsHttps,MaxAge=TimeSpan.FromMinutes(5),Path="/work/new"});var aiFlag=c.Items["AiActionFailed"] is true?"&aiFailed=1":"";c.Response.Redirect((c.Items["WorkbenchReturn"] as string??"/")+"?notice="+Uri.EscapeDataString(msg)+aiFlag);return;}
         c.Response.StatusCode=e switch{UnauthorizedAccessException=>403,StaleVersionException=>409,AntiforgeryValidationException=>400,_=>400};
         await c.Response.WriteAsJsonAsync(new{error=e is AntiforgeryValidationException?"表單驗證失敗，請重新載入。":e.Message});
     }
@@ -269,7 +269,7 @@ api.MapGet("/work/{p:guid}/{i:guid}/ai-design",(Guid p,Guid i,Gate1Workflow gate
 api.MapPost("/work/{p:guid}/{i:guid}/ai-design",async(Guid p,Guid i,Gate1Workflow gate,CancellationToken ct)=>Results.Ok(await gate.RunAiDesignAnalysisAsync(p,i,ct)));
 api.MapGet("/work/{p:guid}/{i:guid}/ai-code-review/{r:guid}",(Guid p,Guid i,Guid r,DevelopmentWorkbench work)=>work.ReadAiCodeReview(p,i,r) is { } rep?Results.Ok(rep):Results.NotFound());
 api.MapPost("/work/{p:guid}/{i:guid}/ai-code-review/{r:guid}",async(Guid p,Guid i,Guid r,DevelopmentWorkbench work,CancellationToken ct)=>Results.Ok(await work.RunAiCodeReviewAsync(p,i,r,ct)));
-api.MapPost("/work/{p:guid}/{i:guid}/preparation",(Guid p,Guid i,PreparationInput x,Gate1Workflow gate)=>gate.PrepareStep(p,i,x.Expected,x.Edit));
+api.MapPost("/work/{p:guid}/{i:guid}/preparation",async(Guid p,Guid i,PreparationInput x,Gate1Workflow gate,CancellationToken ct)=>await gate.PrepareStepAsync(p,i,x.Expected,x.Edit,ct));
 api.MapPost("/work/{p:guid}/{i:guid}/revise",(Guid p,Guid i,ReviseInput x,DevelopmentWorkbench work)=>{work.Revise(p,i,x.Expected,x.Text);return Results.Ok();});
 api.MapPost("/work/{p:guid}/{i:guid}/engineer-confirm",(Guid p,Guid i,EngineerConfirmInput x,Gate1Workflow gate)=>Results.Ok(new{baseline=gate.ConfirmEngineering(p,i,x.Expected,x.Confirmed)}));
 api.MapPost("/work/{p:guid}/{i:guid}/begin-development",(Guid p,Guid i,ExpectedInput x,Gate1Workflow gate)=>{gate.BeginDevelopment(p,i,x.Expected);return Results.Ok();});
@@ -332,14 +332,29 @@ app.MapPost("/work-actions/{operation}",async(string operation,HttpContext c,Dev
         case "engineering-confirm":
             gate.ConfirmEngineering(p,i,expected,Yes("confirmed"));break;
         case "begin-development":gate.BeginDevelopment(p,i,expected);break;
+        case "new-design-version":gate.StartNewDesignRevision(p,i,expected);break;
         case "withdraw-design":gate.WithdrawLegacy(p,i,expected);break;
         case "prepare":
             var answers=f.Keys.Where(k=>k.StartsWith("answer.",StringComparison.Ordinal)).ToDictionary(k=>k[7..],V);
             var notes=f.Keys.Where(k=>k.StartsWith("document.",StringComparison.Ordinal)).ToDictionary(k=>k[9..],V);
-            var ready=gate.PrepareStep(p,i,expected,new PreparationEdit(Yes("viewDraft")?"draft":V("stepAction"),answers,notes,V("designText"),f["selected"].Select(x=>Guid.Parse(x!)).ToArray(),Yes("confirmed"),int.TryParse(V("wizardTarget"),out var target)?target:null,f.Keys.Where(k=>k.StartsWith("reviewed.",StringComparison.Ordinal)&&Yes(k)).Select(k=>k[9..]).ToArray()));break;
-        case "revise":work.Revise(p,i,expected,V("text"),Yes("next")?2:null);break;
+            var stepAct=Yes("viewDraft")?"draft":V("stepAction");
+            var prepEdit=new PreparationEdit(stepAct,answers,notes,V("designText"),f["selected"].Select(x=>Guid.Parse(x!)).ToArray(),Yes("confirmed"),int.TryParse(V("wizardTarget"),out var target)?target:null,f.Keys.Where(k=>k.StartsWith("reviewed.",StringComparison.Ordinal)&&Yes(k)).Select(k=>k[9..]).ToArray()){
+                AllowLocalFallback=Yes("localOnly"),
+                ReplaceProposalId=Guid.TryParse(V("replaceId"),out var repId)?repId:null,
+                ReplacementModule=stepAct=="replace-proposal"?new ProposedModuleInput(V("responsibility"),V("contract"),V("reason"),V("reuse"),V("noSplit"),V("classification")):null
+            };
+            if(stepAct=="draft" && !prepEdit.AllowLocalFallback) c.Items["AiActionFailed"]=true;
+            await gate.PrepareStepAsync(p,i,expected,prepEdit,c.RequestAborted);
+            c.Items.Remove("AiActionFailed");break;
+        case "revise":
+            work.Revise(p,i,expected,V("text"),Yes("next")?2:null);
+            if(Yes("next")) gate.EnsureDocumentsRead(p,i);
+            break;
         case "analyze":await gate.Analyze(p,i,expected,c.RequestAborted);break;
-        case "ai-design":await gate.RunAiDesignAnalysisAsync(p,i,c.RequestAborted);break;
+        case "ai-design":
+            c.Items["AiActionFailed"]=true;
+            await gate.RunAiDesignAnalysisAsync(p,i,c.RequestAborted,applyToDraft:!Yes("keepDraft"));
+            c.Items.Remove("AiActionFailed");break;
         case "ai-code-review":await work.RunAiCodeReviewAsync(p,i,Guid.Parse(V("run")),c.RequestAborted);redirect=$"/work/{p}/{i}/report";break;
         case "module":gate.Propose(p,i,expected,V("responsibility"),V("contract"),V("reason"),V("reuse"),V("noSplit"),V("classification"));break;
         case "submit-design":work.SubmitDesign(p,i,expected);break;

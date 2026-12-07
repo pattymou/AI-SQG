@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using AI.SQG.SharedKernel;
 using AI.SQG.Adapters.Abstractions;
@@ -23,7 +25,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         authorization.Require(actor,WorkspaceAction.AuthorDraft);using var s=sessions.Open(actor.Subject);RequireProject(s,project);Lock(s,project);
         var id=design.Start(s,project,text);
         s.Query("INSERT INTO reviews.review_case(project_id,id,intake_id,gate,state) VALUES($1::uuid,$2::uuid,$3::uuid,'Gate1','Draft')",project.ToString(),Guid.NewGuid().ToString(),id.ToString());
-        design.Attach(s,project,id,"Requirement",".txt",System.Text.Encoding.UTF8.GetBytes(text),null);
+        design.Attach(s,project,id,"Requirement",".txt",Encoding.UTF8.GetBytes(text),null);
         Event(s,project,id,"RequirementCreated",Contract.Hash(text));s.Commit();return id;
     }
     public CaseDetails Read(Guid p,Guid i)
@@ -40,67 +42,145 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         authorization.Require(actor,WorkspaceAction.AuthorDraft);using var s=sessions.Open(actor.Subject);var c=Mutable(s,p,i,expected);
         await design.AnalyzeAsync(s,p,i,ct);Bump(s,p,i,c[1]!,expected);s.Commit();
     }
+
     private const string RealDesignAiAuthor="DGX-AI-DESIGN/1.0";
-    private AiAnalysisRequest BuildDesignAiRequest(IDataSession s,Guid p,Guid i)
+    private const string DesignAiContextAuthor="AI-DESIGN-CONTEXT/1.0";
+
+    private AiAnalysisRequest BuildDesignAiRequest(IDataSession s,Guid p,Guid i,bool persistContext)
     {
         var draft=design.Read(s,p,i);
+        var prep=preparation.Read(s,p,i);
         var inputs=new List<AiInputReference>();
-        var req=draft.Artifacts.LastOrDefault(a=>a.Kind=="Requirement" && a.Location.ObjectKey.EndsWith(".txt",StringComparison.OrdinalIgnoreCase));
+
+        var superseded=draft.Artifacts.Where(x=>x.PreviousArtifactId is not null).Select(x=>x.PreviousArtifactId!.Value).ToHashSet();
+        var activeArtifacts=draft.Artifacts.Where(x=>!superseded.Contains(x.ArtifactId)).ToArray();
+
+        var req=activeArtifacts.LastOrDefault(a=>a.Kind=="Requirement" && a.Location.ObjectKey.EndsWith(".txt",StringComparison.OrdinalIgnoreCase))
+            ?? draft.Artifacts.LastOrDefault(a=>a.Kind=="Requirement" && a.Location.ObjectKey.EndsWith(".txt",StringComparison.OrdinalIgnoreCase));
         if(req is not null)
             inputs.Add(new(new(p),req.ArtifactId,AiInputKind.Requirement,req.Location,req.Digest,"text/plain","ReadSuccess"));
-        var prepRow=s.Query("SELECT id::text,object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject='LOCAL-GUIDED/1.0（非AI）'",p.ToString(),i.ToString())
-            .Select(r=>new{Id=Guid.Parse(r[0]!),Key=r[1]!,Digest=r[2]!,State=JsonSerializer.Deserialize<PreparationState>(files.Read(r[1]!,r[2]!))!})
-            .OrderByDescending(x=>x.State.RecordedAt).FirstOrDefault();
-        if(prepRow is not null)
-            inputs.Add(new(new(p),prepRow.Id,AiInputKind.DocumentText,new("phase1-dev",prepRow.Key),prepRow.Digest,"application/json","ReadSuccess"));
-        foreach(var a in draft.Artifacts.Where(x=>x.Kind!="AiOutput" && x.ArtifactId!=req?.ArtifactId))
+
+        // Include ONLY active (non-superseded) human attachments honestly (raster images -> Image/NeedsHuman; SVG -> Image/svg+xml/NeedsHuman; PDF/DOCX -> DocumentText; text -> DocumentText/ReadSuccess).
+        foreach(var a in activeArtifacts.Where(x=>x.Kind!="AiOutput" && x.ArtifactId!=req?.ArtifactId))
         {
             var ext=Path.GetExtension(a.Location.ObjectKey).ToLowerInvariant();
+            var docInfo=prep.Documents.FirstOrDefault(d=>d.Id==a.ArtifactId);
             if(ext is ".png" or ".jpg" or ".jpeg" or ".svg")
             {
                 var media=ext switch{".png"=>"image/png",".svg"=>"image/svg+xml",_=>"image/jpeg"};
                 inputs.Add(new(new(p),a.ArtifactId,AiInputKind.Image,a.Location,a.Digest,media,"NeedsHuman"));
             }
-            else if(prepRow is null && ext is ".txt" or ".md" or ".mmd")
+            else if(ext is ".pdf" or ".docx")
+            {
+                var media=ext==".pdf"?"application/pdf":"application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+                var status=docInfo?.Status=="ReadSuccess"?"ReadSuccess":"NeedsHuman";
+                inputs.Add(new(new(p),a.ArtifactId,AiInputKind.DocumentText,a.Location,a.Digest,media,status));
+            }
+            else if(ext is ".txt" or ".md" or ".mmd")
             {
                 inputs.Add(new(new(p),a.ArtifactId,AiInputKind.DocumentText,a.Location,a.Digest,"text/plain","ReadSuccess"));
             }
         }
+
+        // Deterministic canonical context snapshot (ONLY depends on Answers + HumanNotes + Extracted PDF/DOCX text + Authorized CatalogCoverage).
+        // Editing Step 3 DesignText or selecting modules does NOT mutate this digest -> accurate staleness detection!
+        var catalogCaps=s.Query("SELECT p.name,c.name,c.version,c.contract_digest FROM catalog.capability c JOIN catalog.project p ON p.id=c.project_id ORDER BY p.name,c.name LIMIT 100")
+            .Select(r=>new{project=r[0],name=r[1],version=r[2],contractDigest=r[3]}).ToArray();
+        var ctxObj=new{
+            schemaVersion="ai-design-context/1.0",
+            answers=prep.Answers.OrderBy(kv=>kv.Key,StringComparer.Ordinal).ToDictionary(kv=>kv.Key,kv=>kv.Value),
+            documents=prep.Documents.OrderBy(d=>d.Id).Select(d=>new{
+                id=d.Id,fileName=d.FileName,version=d.Version,digest=d.Digest,status=d.Status,
+                extractedText=d.Text.Length>20000?d.Text[..20000]:d.Text,
+                humanSummary=d.HumanSummary,unrecognized=d.Unrecognized
+            }).ToArray(),
+            authorizedCatalogCapabilities=catalogCaps,
+            catalogCoverageNote="僅包含目前登入者具權限之 AI-SQG 已登錄目錄前 100 項；未列出之 CSIT/KM/企業 API 均屬未查證，嚴禁宣稱存在或可直接重用。"
+        };
+        var ctxBytes=JsonSerializer.SerializeToUtf8Bytes(ctxObj);
+        var ctxDigest=Convert.ToHexStringLower(SHA256.HashData(ctxBytes));
+
+        var existingCtx=s.Query("SELECT id::text,object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3 AND content_digest=$4 ORDER BY id DESC LIMIT 1",
+            p.ToString(),i.ToString(),DesignAiContextAuthor,ctxDigest).FirstOrDefault();
+
+        if(existingCtx is not null)
+        {
+            inputs.Add(new(new(p),Guid.Parse(existingCtx[0]!),AiInputKind.DocumentText,new("phase1-dev",existingCtx[1]!),existingCtx[2]!,"application/json","ReadSuccess"));
+        }
+        else if(persistContext)
+        {
+            var ctxKey=files.Put(p,i,Guid.NewGuid(),".json",ctxBytes);
+            var ctxId=design.RecordAiAnalysis(s,p,i,DesignAiContextAuthor,ctxDigest,new("phase1-dev",ctxKey));
+            inputs.Add(new(new(p),ctxId,AiInputKind.DocumentText,new("phase1-dev",ctxKey),ctxDigest,"application/json","ReadSuccess"));
+        }
+        else
+        {
+            // Read-only staleness check: synthesize deterministic non-matching ID from ctxDigest so stale AI reports are flagged IsCurrent=false.
+            var synthId=new Guid(SHA256.HashData(ctxBytes).AsSpan(0,16));
+            inputs.Add(new(new(p),synthId,AiInputKind.DocumentText,new("phase1-dev",$"{p:D}/{i:D}/context-{ctxDigest[..12]}.json"),ctxDigest,"application/json","ReadSuccess"));
+        }
+
         if(!inputs.Any(x=>x.Kind==AiInputKind.Requirement))
             throw new InvalidOperationException("找不到受控需求文字附件，無法建立 AI 分析請求。");
         return new AiAnalysisRequest(i,new(p),AiAnalysisTask.Design,inputs);
     }
+
     public AiAnalysisSnapshot? ReadAiDesignAnalysis(Guid p,Guid i)
     {
         using var s=sessions.Open(authorization.Require(actor,WorkspaceAction.Read));Case(s,p,i);
-        var currentDigest=BuildDesignAiRequest(s,p,i).InputDigest;
+        var currentDigest=BuildDesignAiRequest(s,p,i,persistContext:false).InputDigest;
         var rows=s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),RealDesignAiAuthor);
         if(rows.Count==0)return null;
-        var latest=rows.Select(r=>{
+        return rows.Select(r=>{
             var key=r[0]!;var dig=r[1]!;
             var rep=JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(key,dig))!;
             return new AiAnalysisSnapshot(rep,key,dig,rep.InputDigest==currentDigest);
         }).OrderByDescending(x=>x.Report.CapturedAt).First();
-        return latest;
     }
-    public async Task<AiAnalysisSnapshot> RunAiDesignAnalysisAsync(Guid p,Guid i,CancellationToken ct)
+
+    public void EnsureDocumentsRead(Guid p,Guid i)
+    {
+        authorization.Require(actor,WorkspaceAction.AuthorDraft);
+        using var s=sessions.Open(actor.Subject);
+        Lock(s,p);
+        var c=Case(s,p,i);
+        if(c[1] is not("Draft" or "ChangesRequested")) return;
+        var state=preparation.Read(s,p,i);
+        if(!state.ReadCompleted)
+        {
+            preparation.Edit(s,p,i,new("read"));
+            s.Commit();
+        }
+    }
+
+    public async Task<AiAnalysisSnapshot> RunAiDesignAnalysisAsync(Guid p,Guid i,CancellationToken ct,bool applyToDraft=true)
     {
         authorization.Require(actor,WorkspaceAction.AuthorDraft);
         if(!ai.Availability.Available || !ai.Availability.IsRealModel)
-            throw new InvalidOperationException("DGX 真實 AI 服務尚未啟用。");
+            throw new InvalidOperationException("DGX 真實 AI 服務尚未啟用或無法連線；未套用固定範本，請確認 DGX 設定後重試，或手動選擇「僅使用本機草稿繼續」。");
+
         AiAnalysisRequest request;
         using(var s=sessions.Open(actor.Subject))
         {
+            Lock(s,p);
             var c=Case(s,p,i);
             if(c[1] is not("Draft" or "ChangesRequested"))throw new StaleVersionException("案件目前不可更新設計分析。");
-            request=BuildDesignAiRequest(s,p,i);
+            if(!preparation.Read(s,p,i).ReadCompleted)
+                preparation.Edit(s,p,i,new("read"));
+            request=BuildDesignAiRequest(s,p,i,persistContext:true);
+            s.Commit();
         }
+
         var result=await ai.AnalyzeAsync(request,ct);
         if(result.Status!=AdapterStatus.Completed || result.Artifacts.Length!=1 || result.InputDigest!=request.InputDigest)
-            throw new InvalidOperationException(result.Message);
+            throw new InvalidOperationException(string.IsNullOrWhiteSpace(result.Message)
+                ? "DGX AI 分析未完成；未改用固定範本，請重試。"
+                : result.Message);
+
         var artifact=result.Artifacts[0];
         var report=JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(artifact.Location.ObjectKey,artifact.Digest))
             ?? throw new InvalidOperationException("AI 分析結果無法驗證。");
+
         authorization.Require(actor,WorkspaceAction.AuthorDraft);
         using(var s=sessions.Open(actor.Subject))
         {
@@ -108,10 +188,81 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             if(c[1] is not("Draft" or "ChangesRequested"))throw new StaleVersionException("分析期間案件狀態已變更。");
             design.RecordAiAnalysis(s,p,i,RealDesignAiAuthor,artifact.Digest,artifact.Location);
             Event(s,p,i,"RealAiDesignAnalysisCompleted",artifact.Digest);
+            if(applyToDraft)
+            {
+                ApplyAiReportToPreparation(s,p,i,report,artifact.Location.ObjectKey);
+                var currentStep=int.Parse(c[3]!);
+                var nextStep=currentStep<3?3:currentStep;
+                s.Query("UPDATE reviews.review_case SET wizard_step=$3::int,row_version=row_version+1 WHERE project_id=$1::uuid AND id=$2::uuid",p.ToString(),c[0],nextStep.ToString());
+                Event(s,p,i,"WizardStepSaved",Contract.Hash(nextStep.ToString()));
+            }
             s.Commit();
         }
         return new AiAnalysisSnapshot(report,artifact.Location.ObjectKey,artifact.Digest,true);
     }
+
+    private void ApplyAiReportToPreparation(IDataSession s,Guid p,Guid i,AiAnalysisReport report,string artifactKey)
+    {
+        var bp=report.DesignBlueprint;
+        var seedModules=bp?.SuggestedModules is {Length:>0}
+            ? bp.SuggestedModules.Select(m=>new ProposedModuleInput(
+                m.Name,
+                m.InterfaceContract,
+                $"{m.Responsibility}｜相依關係：{m.Dependencies}",
+                m.ReuseAssessment,
+                m.SplitRationale,
+                m.Classification)).ToArray()
+            : BuildFallbackModulesFromObservations(report);
+
+        var draftText=BuildEditableDesignDraft(report);
+        preparation.Edit(s,p,i,new PreparationEdit("apply-ai-draft",DesignText:draftText){
+            SeedModules=seedModules,
+            AiProvider=report.Provider,
+            AiModelVersion=report.ModelVersion,
+            AiInputDigest=report.InputDigest,
+            AiArtifactKey=artifactKey,
+            AiAnalysisCurrent=true,
+            HasVisualFlowchart=bp?.Flowchart.HasVisualInput ?? false,
+            FlowchartVisualStatus=bp?.Flowchart.VisualStatus ?? "Analyzed"
+        });
+    }
+
+    private static ProposedModuleInput[] BuildFallbackModulesFromObservations(AiAnalysisReport report)
+    {
+        var items=report.Observations.Take(4).Select(o=>new ProposedModuleInput(
+            o.Topic,
+            o.Improvement,
+            o.Conclusion,
+            "僅依目前授權目錄比對，未驗證既有 CSIT/KM API 可直接重用。",
+            "依 DGX AI 分析主題建立初期邊界，請工程師於步驟 3 編修或增減。",
+            "Internal")).ToArray();
+        return items.Length>0 ? items : [new ProposedModuleInput("核心功能模組","依需求定義輸入輸出","依 DGX AI 分析結果建立","待人工評估","保持單一職責","Internal")];
+    }
+
+    private static string BuildEditableDesignDraft(AiAnalysisReport report)
+    {
+        var sb=new StringBuilder();
+        var bp=report.DesignBlueprint;
+        if(bp is not null)
+        {
+            if(!string.IsNullOrWhiteSpace(bp.SystemArchitectureAndDataFlow))
+                sb.AppendLine(bp.SystemArchitectureAndDataFlow.Trim());
+            if(!string.IsNullOrWhiteSpace(bp.ReuseAndModularityAssessment))
+            {
+                sb.AppendLine();
+                sb.AppendLine("【架構與邊界補充】" + bp.ReuseAndModularityAssessment.Trim());
+            }
+        }
+        else
+        {
+            sb.AppendLine($"DGX AI（{report.ModelVersion}）分析重點：");
+            foreach(var o in report.Observations)
+                sb.AppendLine($"- {o.Topic}（{o.Certainty}）：{o.Conclusion}｜建議：{o.Improvement}");
+        }
+        var text=sb.ToString().Trim();
+        return text.Length>=30 ? text : $"DGX AI（{report.ModelVersion}）已完成分析，請工程師於此補充系統架構、資料流與實作決策後確認。";
+    }
+
     public Guid Attach(Guid p,Guid i,long expected,string kind,string extension,byte[] bytes,Guid? previous,string? originalName=null)
     {
         authorization.Require(actor,WorkspaceAction.AuthorDraft);using var s=sessions.Open(actor.Subject);var c=Mutable(s,p,i,expected);
@@ -125,18 +276,69 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         Event(s,p,i,"ModuleProposed",Contract.Hash(responsibility,contract,reason,reuse,noSplit,classification));s.Commit();
     }
     public PreparationState Preparation(Guid p,Guid i){using var s=sessions.Open(authorization.Require(actor,WorkspaceAction.Read));var c=Case(s,p,i);return preparation.Read(s,p,i) with{Step=int.Parse(c[3]!),Next=WizardNext(int.Parse(c[3]!),c[1]!)};}
+
     public PreparationState PrepareStep(Guid p,Guid i,long expected,PreparationEdit edit){
         authorization.Require(actor,WorkspaceAction.AuthorDraft);using var s=sessions.Open(actor.Subject);var c=Mutable(s,p,i,expected);
         if(edit.Action!="navigate")preparation.Edit(s,p,i,edit);
-        var state=preparation.Read(s,p,i);var step=edit.Step??(edit.Action switch{"read" or "answers"=>2,"draft" or "save"=>3,"confirm"=>4,_=>int.Parse(c[3]!)});
+        var state=preparation.Read(s,p,i);var step=edit.Step??(edit.Action switch{"read" or "answers"=>2,"draft" or "save" or "replace-proposal" or "apply-ai-draft"=>3,"confirm"=>4,_=>int.Parse(c[3]!)});
         if(step is <1 or >4 || step>=3 && state.DesignText.Length==0 || step==4 && !state.ReadCompleted)throw new ArgumentException("Complete the prior input/draft before this step.");
         s.Query("UPDATE reviews.review_case SET wizard_step=$3::int,row_version=row_version+1 WHERE project_id=$1::uuid AND id=$2::uuid",p.ToString(),c[0],step.ToString());Event(s,p,i,"WizardStepSaved",Contract.Hash(step.ToString()));s.Commit();return state with{Step=step,Next=WizardNext(step,c[1]!)};
     }
+
+    public async Task<PreparationState> PrepareStepAsync(Guid p,Guid i,long expected,PreparationEdit edit,CancellationToken ct)
+    {
+        if(edit.Action=="draft" && !edit.AllowLocalFallback && ai.Availability.Available && ai.Availability.IsRealModel)
+        {
+            authorization.Require(actor,WorkspaceAction.AuthorDraft);
+            bool needAi;
+            AiAnalysisSnapshot? existingCurrent=null;
+            using(var s=sessions.Open(actor.Subject))
+            {
+                var c=Mutable(s,p,i,expected);
+                if(!preparation.Read(s,p,i).ReadCompleted)
+                    preparation.Edit(s,p,i,new("read"));
+                if(edit.Answers?.Count>0 || edit.DocumentNotes?.Count>0)
+                    preparation.Edit(s,p,i,edit with{Action="answers"});
+
+                var reqDigest=BuildDesignAiRequest(s,p,i,persistContext:true).InputDigest;
+                var aiRows=s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),RealDesignAiAuthor);
+                var latest=aiRows.Select(r=>{
+                    var key=r[0]!;var dig=r[1]!;
+                    var rep=JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(key,dig))!;
+                    return new AiAnalysisSnapshot(rep,key,dig,rep.InputDigest==reqDigest);
+                }).OrderByDescending(x=>x.Report.CapturedAt).FirstOrDefault();
+
+                if(latest is not null && latest.IsCurrent)
+                {
+                    existingCurrent=latest;
+                    needAi=false;
+                    var curState=preparation.Read(s,p,i);
+                    if(string.IsNullOrWhiteSpace(curState.DesignText) || curState.ProposalIds.Length==0 || !curState.AiAnalysisCurrent)
+                        ApplyAiReportToPreparation(s,p,i,latest.Report,latest.ArtifactKey);
+                    s.Query("UPDATE reviews.review_case SET wizard_step=3,row_version=row_version+1 WHERE project_id=$1::uuid AND id=$2::uuid",p.ToString(),c[0]);
+                    Event(s,p,i,"WizardStepSaved",Contract.Hash("3"));
+                }
+                else
+                {
+                    needAi=true;
+                }
+                s.Commit();
+            }
+
+            if(needAi)
+                await RunAiDesignAnalysisAsync(p,i,ct,applyToDraft:true);
+
+            return Preparation(p,i);
+        }
+
+        return PrepareStep(p,i,expected,edit);
+    }
+
     private static string WizardNext(int step,string state)=>step switch{
-        1=>"\u63cf\u8ff0\u9700\u6c42\u8207\u4e0a\u50b3\u6587\u4ef6\uff0c\u5132\u5b58\u5f8c\u524d\u5f80\u4e0b\u4e00\u6b65",
-        2=>"\u78ba\u8a8d\u5be6\u969b\u8b80\u53d6\u72c0\u614b\u8207\u88dc\u5145\u56de\u7b54\uff0c\u518d\u67e5\u770b\u8a2d\u8a08\u5efa\u8b70",
-        3=>"\u5132\u5b58\u8a2d\u8a08\u8207\u6a21\u7d44\u5206\u5de5\uff0c\u524d\u5f80\u7b2c4\u6b65\u78ba\u8a8d",
-        _=>state=="EngineerConfirmed"?"\u4e0b\u8f09\u5df2\u78ba\u8a8d\u7684DEV\u958b\u767c\u898f\u683c\uff0c\u958b\u59cb\u958b\u767c":"\u78ba\u8a8d\u6b64\u7248\u8a2d\u8a08\u8207\u672a\u9a57\u8b49\u4e8b\u9805\uff1b\u958b\u767c\u524d\u7121\u9808\u7b49\u5f85\u7368\u7acb\u4eba\u5de5\u5be9\u6838"
+        1=>"\u63cf\u8ff0\u9700\u6c42\u8207\u4e0a\u50b3\u6d41\u7a0b\u5716\u6216\u6587\u4ef6\uff0c\u5132\u5b58\u5f8c\u524d\u5f80\u4e0b\u4e00\u6b65",
+        2=>"\u88dc\u5145\u95dc\u9375\u8cc7\u8a0a\u4e26\u57f7\u884c DGX AI \u6d41\u7a0b\u5716\u8207\u67b6\u69cb\u5206\u6790",
+        3=>"\u6aa2\u8996\u4e26\u7de8\u4fee AI \u8a2d\u8a08\u8207\u6a21\u7d44\u5efa\u8b70\uff0c\u524d\u5f80\u7b2c 4 \u6b65\u78ba\u8a8d",
+        _=>state=="EngineerConfirmed"?"\u4e0b\u8f09\u5df2\u78ba\u8a8d\u7684\u958b\u767c\u8a2d\u8a08\u6587\u4ef6\uff0c\u958b\u59cb\u958b\u767c":"\u78ba\u8a8d\u6b64\u7248\u8a2d\u8a08\u8207\u5f85\u78ba\u8a8d\u4e8b\u9805\uff1b\u958b\u767c\u524d\u7121\u9808\u7b49\u5f85\u7368\u7acb\u4eba\u5de5\u5be9\u6838"
     };
     public Guid ConfirmEngineering(Guid p,Guid i,long expected,bool acknowledged){
         authorization.Require(actor,WorkspaceAction.AuthorDraft);using var s=sessions.Open(actor.Subject);var c=Mutable(s,p,i,expected);
@@ -150,6 +352,12 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         authorization.Require(actor,WorkspaceAction.AuthorDraft);using var s=sessions.Open(actor.Subject);Lock(s,p);var c=Case(s,p,i);
         if(c[1]!="EngineerConfirmed" || long.Parse(c[2]!)!=expected)throw new StaleVersionException();
         s.Query("UPDATE reviews.review_case SET state='Developing',wizard_step=4,row_version=row_version+1 WHERE project_id=$1::uuid AND id=$2::uuid",p.ToString(),c[0]);Event(s,p,i,"DevelopmentStarted",Contract.Hash(p.ToString(),i.ToString()));s.Commit();
+    }
+    public void StartNewDesignRevision(Guid p,Guid i,long expected){
+        authorization.Require(actor,WorkspaceAction.AuthorDraft);using var s=sessions.Open(actor.Subject);Lock(s,p);var c=Case(s,p,i);
+        if(c[1]!="EngineerConfirmed" || long.Parse(c[2]!)!=expected)throw new StaleVersionException();
+        s.Query("UPDATE reviews.review_case SET state='ChangesRequested',wizard_step=1,row_version=row_version+1 WHERE project_id=$1::uuid AND id=$2::uuid",p.ToString(),c[0]);
+        Event(s,p,i,"DesignNewRevisionStarted",Contract.Hash(p.ToString(),i.ToString(),expected.ToString()));s.Commit();
     }
     public void WithdrawLegacy(Guid p,Guid i,long expected){
         authorization.Require(actor,WorkspaceAction.AuthorDraft);using var s=sessions.Open(actor.Subject);Lock(s,p);var c=Case(s,p,i);

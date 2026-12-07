@@ -591,6 +591,156 @@ Check("WorkspaceOperationContext tracks operation scope without collapsing Read 
     Assert(WorkspaceOperationContext.Current == WorkspaceAction.ReviewGate1);
 });
 
+
+checks.Add(("DGX AI adapter parses structured DesignBlueprint (flowchart, concrete modules, tests) and marks visual observations Inferred", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("開發報修派單與 SLA 稽核工具：接收設備故障通報，依流程圖判斷是否為急件，急件通知值班工程師並寫入派單資料庫，否則排入一般工單佇列。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var pngBytes = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D };
+    var pngId = Guid.NewGuid();
+    var pngKey = store.Put(pid.Value, iid, pngId, ".png", pngBytes);
+    var pngDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(pngBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        new(pid, pngId, AiInputKind.Image, new("phase1-dev", pngKey), pngDig, "image/png", "NeedsHuman")
+    ]);
+
+    var blueprintJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] {
+            new {
+                topic = "流程圖／架構圖視覺判讀",
+                conclusion = "流程圖包含「是否為急件？」菱形判斷，分為立即派單與一般佇列兩條路徑。",
+                severity = "Informational",
+                certainty = "Verified",
+                citations = new[] { new { inputId = pngId.ToString("D"), locator = "菱形判斷：是否為急件" } },
+                improvement = "請補上通知逾時的降級與重試流程。"
+            }
+        },
+        designBlueprint = new {
+            requirementSummary = "接收設備故障通報並依急件條件分流派單與記錄 SLA。",
+            userScenarios = "產線人員通報停機急件，系統即時派單並觸發值班通知。",
+            flowchart = new {
+                nodes = new[] { "開始：接收報修通報", "驗證設備編號與故障欄位", "判斷：是否為急件？", "建立急件工單並通知值班", "寫入一般工單佇列" },
+                executionSequence = new[] { "接收報修通報 → 驗證欄位 → 判斷是否為急件 → 分流派單 → 回傳工單編號" },
+                decisionBranches = new[] { "是否為急件？ 是 → 立即通知值班並建急件單；否 → 排入一般佇列" },
+                inputsAndOutputs = new[] { "輸入：設備編號、故障描述、嚴重等級；輸出：工單編號、SLA 期限、派單狀態" },
+                externalInteractions = new[] { "通知服務（待查證現有公司通知 API）", "派單資料庫" },
+                missingOrExceptionPaths = new[] { "流程圖未繪出通知服務失敗或逾時的重試與降級路徑" },
+                simplificationOpportunities = new[] { "掃描設備條碼自動帶入廠區與機台規格，減少人工手輸欄位" },
+                unclearItems = new[] { "一般工單佇列的自動分派週期未標註於圖面（待工程師確認）" }
+            },
+            proposedWorkflowAndSimplification = "合併報修表單與急件判定為單一送出步驟，背景非同步派送通知。",
+            systemArchitectureAndDataFlow = "報修介面層 → 報修受理與急件分流核心 → 工單資料庫與非同步通知邊界。",
+            suggestedModules = new[] {
+                new {
+                    name = "報修受理與欄位驗證模組",
+                    responsibility = "接收報修輸入、驗證設備代碼與必填欄位並建立標準化通報事件。",
+                    interfaceContract = "POST /api/tickets -> TicketCreatedResult (ticketId, priority, slaDueAt)",
+                    dependencies = "依賴急件分流與 SLA 計算核心模組",
+                    splitRationale = "表單欄位與驗證規則變動頻率高，基礎格式正規化留在同模組不另拆。",
+                    reuseAssessment = "待查證授權目錄是否已有設備主檔查詢；未查證之 CSIT/KM API 不視為可直接重用。",
+                    classification = "Internal"
+                },
+                new {
+                    name = "急件分流與 SLA 計算核心模組",
+                    responsibility = "依據嚴重等級與流程分支決定急件即時派單或一般佇列排程，並計算 SLA 期限。",
+                    interfaceContract = "ITicketRouter.Route(ValidatedTicket) -> RoutingDecision",
+                    dependencies = "僅依賴工單儲存抽象介面與通知派送介面",
+                    splitRationale = "SLA 規則與急件分級共享同一規則表，暫不拆為雙服務。",
+                    reuseAssessment = "先作為專案內部模組，待多廠區共用需求確定再申請推廣。",
+                    classification = "Internal"
+                }
+            },
+            reuseAndModularityAssessment = "目前授權目錄未見現成報修派單模組；先拆分「受理驗證」與「分流核心」，通知介面接抽象層以便後續替換。",
+            securityPermissionsAndErrors = "僅授權員工可建立與檢視所屬工單；通知服務逾時應寫入重試佇列並記錄稽核事件。",
+            developmentTasks = new[] { "實作報修表單與 API 驗證邏輯", "實作急件分流與 SLA 計算核心", "建立資料庫 schema 與整合測試" },
+            acceptanceTests = new[] { "Given 急件報修輸入，When 送出表單，Then 產出急件工單並觸發通知紀錄", "Given 欄位缺漏，When 送出表單，Then 回傳 HTTP 400 且不寫入資料庫" },
+            openQuestionsAndRisks = new[] { "需確認既有通知通道的真實 API 規格與認證方式", "需確認值班表資料來源" }
+        }
+    });
+    var ollamaResp = System.Text.Json.JsonSerializer.Serialize(new { message = new { role = "assistant", content = blueprintJson } });
+    
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, ollamaResp));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed && res.Artifacts.Length == 1); var report = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!; Assert(report.Observations.Length == 1 && report.Observations[0].Certainty == "Inferred"); Assert(report.InputDigests is not null && report.InputDigests.Contains(reqDig) && report.InputDigests.Contains(pngDig)); Assert(report.DesignBlueprint is not null); var bp = report.DesignBlueprint!;
+    Assert(bp.Flowchart.HasVisualInput && bp.Flowchart.VisualStatus == "Analyzed");
+    Assert(bp.Flowchart.Nodes.Length == 5 && bp.Flowchart.DecisionBranches.Length == 1);
+    Assert(bp.SuggestedModules.Length == 2 && bp.SuggestedModules[0].Name.Contains("報修"));
+    Assert(bp.AcceptanceTests.Length == 2 && bp.DevelopmentTasks.Length == 3);
+}));
+
+checks.Add(("DGX AI adapter never falsely claims visual flowchart parsing for SVG or PDF inputs", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("檢視 SVG 流程檔與 PDF 規格書並整理模組建議。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var svgBytes = System.Text.Encoding.UTF8.GetBytes("<svg xmlns='http://www.w3.org/2000/svg'><rect width='10' height='10'/></svg>");
+    var svgId = Guid.NewGuid();
+    var svgKey = store.Put(pid.Value, iid, svgId, ".svg", svgBytes);
+    var svgDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(svgBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        new(pid, svgId, AiInputKind.Image, new("phase1-dev", svgKey), svgDig, "image/svg+xml", "NeedsHuman")
+    ]);
+    // Even if a misbehaving model tries to output flowchart nodes for SVG, adapter MUST clamp it to NotVisuallyParsed with 0 nodes!
+    var badModelJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] {
+            new {
+                topic = "需求摘要",
+                conclusion = "僅檢視文字需求，未進行 SVG 視覺判讀。",
+                severity = "Informational",
+                certainty = "Verified",
+                citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求第 1 句" } },
+                improvement = "請另上傳 PNG/JPG 流程圖。"
+            }
+        },
+        designBlueprint = new {
+            requirementSummary = "依據文字需求規劃模組。",
+            userScenarios = "工程師以文字描述規格。",
+            flowchart = new {
+                nodes = new[] { "假造節點A", "假造節點B" },
+                decisionBranches = new[] { "假造分支" }
+            },
+            suggestedModules = new[] {
+                new { name = "需求核心處理模組", responsibility = "處理文字規格核心規則", interfaceContract = "IProcessor.Run()", dependencies = "無", splitRationale = "核心邏輯集中", reuseAssessment = "待查證", classification = "Internal" }
+            }
+        }
+    });
+    var ollamaResp = System.Text.Json.JsonSerializer.Serialize(new { message = new { role = "assistant", content = badModelJson } });
+    
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, ollamaResp));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed && res.Artifacts.Length == 1); var report = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!; Assert(report.DesignBlueprint is not null); var fc = report.DesignBlueprint!.Flowchart;
+    Assert(!fc.HasVisualInput && fc.VisualStatus == "NotVisuallyParsed");
+    Assert(fc.Nodes.Length == 0 && fc.DecisionBranches.Length == 0);
+    Assert(fc.UnclearItems.Any(u => u.Contains("svg", StringComparison.OrdinalIgnoreCase) && u.Contains("未進行視覺判讀")));
+}));
+
+checks.Add(("DGX AI adapter fails visibly on malformed non-JSON model output without fabricating template", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("測試異常回應處理");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var ollamaResp = System.Text.Json.JsonSerializer.Serialize(new { message = new { role = "assistant", content = "not valid json at all" } });
+    
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, ollamaResp));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Failed && res.Artifacts.IsEmpty && res.OutputDigest is null);
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {

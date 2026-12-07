@@ -52,12 +52,51 @@ public interface IAiAnalysis
     Task<AdapterResult> AnalyzeAsync(AiAnalysisRequest request,CancellationToken cancellationToken);
 }
 
+// Structured design blueprint produced by local DGX AI (proposal only; never auto-approved).
+public sealed record AiFlowchartAnalysis(
+    bool HasVisualInput,
+    string VisualStatus,
+    string[] Nodes,
+    string[] ExecutionSequence,
+    string[] DecisionBranches,
+    string[] InputsAndOutputs,
+    string[] ExternalInteractions,
+    string[] MissingOrExceptionPaths,
+    string[] SimplificationOpportunities,
+    string[] UnclearItems);
+
+public sealed record AiSuggestedModule(
+    string Name,
+    string Responsibility,
+    string InterfaceContract,
+    string Dependencies,
+    string SplitRationale,
+    string ReuseAssessment,
+    string Classification);
+
+public sealed record AiDesignBlueprint(
+    string RequirementSummary,
+    string UserScenarios,
+    AiFlowchartAnalysis Flowchart,
+    string ProposedWorkflowAndSimplification,
+    string SystemArchitectureAndDataFlow,
+    AiSuggestedModule[] SuggestedModules,
+    string ReuseAndModularityAssessment,
+    string SecurityPermissionsAndErrors,
+    string[] DevelopmentTasks,
+    string[] AcceptanceTests,
+    string[] OpenQuestionsAndRisks);
+
 // Model output is a proposal, never an ApprovalReceipt. Citations must resolve to exact inputs.
 public sealed record AiCitation(Guid InputId,string ContentDigest,string Locator);
 public sealed record AiObservation(string Topic,string Conclusion,string Severity,string Certainty,
     ImmutableArray<AiCitation> Citations,string Improvement);
 public sealed record AiAnalysisReport(string SchemaVersion,string InputDigest,string Provider,string ModelVersion,
-    AiAnalysisTask Task,DateTimeOffset CapturedAt,AiObservation[] Observations);
+    AiAnalysisTask Task,DateTimeOffset CapturedAt,AiObservation[] Observations)
+{
+    public AiDesignBlueprint? DesignBlueprint {get;init;}
+    public string[]? InputDigests {get;init;}
+}
 public sealed class AiAnalysisOutput
 {
     public string SchemaVersion=>"ai-analysis-output/1.0";

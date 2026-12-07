@@ -59,7 +59,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             bearerToken = LoadDpapiSecret(repositoryRoot, this.config.CredentialDpapiFile);
         }
         http = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
-        http.Timeout = TimeSpan.FromSeconds(this.config.TimeoutSeconds);
+        http.Timeout = TimeSpan.FromSeconds(Math.Min(600, Math.Max(this.config.TimeoutSeconds, 300)));
     }
 
     public AiAvailability Availability => new(true, true, [])
@@ -162,7 +162,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
 
         try
         {
-            var (systemPrompt, userPrompt, images) = BuildPromptPayload(request);
+            var (systemPrompt, userPrompt, images, sentRasterImages, unparsedVisualFiles) = BuildPromptPayload(request);
             var payload = new Dictionary<string, object?>
             {
                 ["model"] = selectedModel,
@@ -172,7 +172,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 ["options"] = new Dictionary<string, object>
                 {
                     ["temperature"] = 0,
-                    ["num_predict"] = 2048
+                    ["num_predict"] = request.Task == AiAnalysisTask.Design ? 3072 : 2048
                 },
                 ["messages"] = new object[]
                 {
@@ -206,7 +206,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                           msg.TryGetProperty("content", out var cp) && cp.ValueKind == JsonValueKind.String
                 ? cp.GetString() ?? "" : "";
 
-            var observations = ParseAndValidateObservations(request, content);
+            var (observations, blueprint) = ParseAndValidateResponse(request, content, sentRasterImages, unparsedVisualFiles);
             var validated = new AiAnalysisOutput(request, request.InputDigest, config.Provider, usedModel, observations);
             var report = new AiAnalysisReport(
                 validated.SchemaVersion,
@@ -215,13 +215,20 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 validated.ModelVersion,
                 request.Task,
                 DateTimeOffset.UtcNow,
-                validated.Observations.ToArray());
+                validated.Observations.ToArray())
+            {
+                DesignBlueprint = blueprint,
+                InputDigests = request.Inputs.Select(x => x.ContentDigest).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+            };
 
             var bytes = JsonSerializer.SerializeToUtf8Bytes(report);
             var artifactId = Guid.NewGuid();
             var key = store.Put(request.Project.Value, request.CorrelationId, artifactId, ".json", bytes);
             var digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
-            var summary = $"DGX 本機模型 {usedModel} 已完成{(request.Task == AiAnalysisTask.CodeReview ? "程式碼審查" : hasImage ? "多模態設計與流程圖分析" : "設計分析")}（共 {report.Observations.Length} 項觀察；僅供人工參考，不具核准效力）。";
+            var modCount = blueprint?.SuggestedModules.Length ?? 0;
+            var summary = request.Task == AiAnalysisTask.CodeReview
+                ? $"DGX 本機模型 {usedModel} 已完成程式碼審查（共 {report.Observations.Length} 項觀察；僅供人工參考，不具核准效力）。"
+                : $"DGX 本機模型 {usedModel} 已完成{(sentRasterImages > 0 ? "多模態設計與流程圖視覺分析" : "需求與架構設計分析")}（共 {report.Observations.Length} 項觀察、{modCount} 項建議模組；僅供工程師編修參考，不具核准效力）。";
 
             return new AdapterResult(
                 request.CorrelationId,
@@ -234,22 +241,25 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 summary,
                 [new AdapterArtifact(new ArtifactLocation("phase1-dev", key), "application/json", report.SchemaVersion, digest)]);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException or ArgumentException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException or JsonException or InvalidOperationException or ArgumentException)
         {
+            var reason = ex is TaskCanceledException or OperationCanceledException
+                ? $"DGX 模型服務回應逾時（超過 {(int)http.Timeout.TotalSeconds} 秒）；未產生虛假結果，請確認 DGX 負載後重試。"
+                : $"DGX AI 分析未完成：{ex.GetType().Name}（未產生虛假結果，請確認 DGX 服務狀態後重試）。";
             return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
-                config.Provider, selectedModel, request.InputDigest, null,
-                $"DGX AI 分析未完成：{ex.GetType().Name}（未產生虛假結果，請確認 DGX 服務狀態後重試）。");
+                config.Provider, selectedModel, request.InputDigest, null, reason);
         }
     }
 
-    private (string SystemPrompt, string UserPrompt, List<string> Images) BuildPromptPayload(AiAnalysisRequest request)
+    private (string SystemPrompt, string UserPrompt, List<string> Images, int SentRasterImages, List<string> UnparsedVisualFiles) BuildPromptPayload(AiAnalysisRequest request)
     {
         var sb = new StringBuilder();
         var images = new List<string>();
+        var unparsedVisualFiles = new List<string>();
         var remaining = config.MaxInputBytes;
         var projectPrefix = request.Project.Value.ToString("D") + "/";
 
@@ -266,12 +276,24 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 if (bytes.Length <= config.MaxImageBytes && images.Count < 4)
                 {
                     images.Add(Convert.ToBase64String(bytes));
-                    sb.AppendLine($"[已附加第 {images.Count} 張圖片供視覺辨識，大小 {bytes.Length} bytes。請仔細辨識圖中所有節點、判斷條件、箭頭流向與分支；因圖片屬視覺判讀，certainty 請使用 Inferred。]");
+                    sb.AppendLine($"[已附加第 {images.Count} 張點陣流程圖／架構圖（{input.MediaType}，{bytes.Length} bytes）供 Vision 模型直接判讀。請逐一辨識圖中所有節點與名稱、箭頭執行順序、判斷條件與分支、輸入／輸出、外部系統交互、異常缺漏流程與可簡化步驟；看不清楚之處請明確列入 unclearItems；圖片判讀 certainty 必須為 Inferred。]");
                 }
                 else
                 {
-                    sb.AppendLine("[圖片超過大小或數量上限，未傳送圖片內容，請標記為 InsufficientInformation。]");
+                    unparsedVisualFiles.Add($"{Path.GetFileName(input.Location.ObjectKey)}（超過圖片大小或數量上限，未視覺判讀）");
+                    sb.AppendLine("[圖片超過大小或數量上限，未傳送圖片內容，不可假稱已完成視覺判讀，請列入 unclearItems／openQuestionsAndRisks 並標記 InsufficientInformation。]");
                 }
+            }
+            else if (input.Kind == AiInputKind.Image)
+            {
+                unparsedVisualFiles.Add($"{Path.GetFileName(input.Location.ObjectKey)}（{input.MediaType} 非點陣圖，未進行視覺判讀）");
+                sb.AppendLine($"[此附件為 {input.MediaType}（非 PNG/JPG 點陣圖），未送交 Vision 模型視覺判讀；嚴禁假稱已完成圖像辨識或憑空猜測節點，請於 flowchart.unclearItems 與 openQuestionsAndRisks 明確註明。]");
+            }
+            else if (IsBinaryDocument(input.MediaType))
+            {
+                if (input.ReadStatus != "ReadSuccess")
+                    unparsedVisualFiles.Add($"{Path.GetFileName(input.Location.ObjectKey)}（{input.MediaType} 僅擷取文字層或含內嵌圖形，未經視覺判讀）");
+                sb.AppendLine($"[此為二進位文件（{input.MediaType}，readStatus={input.ReadStatus}）；已擷取之文字內容已包含於上下文快照中，圖像與版面語意未進行視覺判讀，嚴禁假稱已視覺解析 PDF/DOCX 圖形。]");
             }
             else if (input.Kind == AiInputKind.SourceCode && input.MediaType.Contains("zip", StringComparison.OrdinalIgnoreCase))
             {
@@ -313,43 +335,203 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
               規則：不可憑空捏造未出現的程式碼；資訊不足請標註 InsufficientInformation；必須至少提供 2 項具體觀察。
               """
             : """
-              你是企業軟體品質治理平台（AI-SQG）的本機 AI 需求與架構設計顧問。你的輸出僅供工程師編修與人工覆核，絕對不代表正式核准。
-              請根據受控輸入（文字需求、文件擷取內容、補充回答，以及若有附加的流程圖／架構圖圖片），提供具體分析：
-              1. 若有附加圖片（流程圖／架構圖／UI草圖），務必獨立建立一項 topic 為「流程圖／架構圖視覺判讀」的觀察，逐條列出圖中所有節點、判斷條件、Yes/No 或各分支箭頭流向，以及圖中未交代清楚的邊界（此項 certainty 必須為 Inferred）。
-              2. 需求完整性與待確認缺口（指出模糊點與建議補充事項）。
-              3. 建議的模組分工、介面邊界與不應過度拆分理由。
-              4. 外部整合、權限安全與維護風險。
+              你是企業軟體品質治理平台（AI-SQG）的資深系統架構與需求設計顧問（本機 DGX 推論）。你的輸出僅供工程師編修與確認，絕非正式核准。
+              請嚴格根據受控輸入（需求文字、本機解析文件、補充回答、授權既有能力目錄，以及實際附加的 PNG/JPG 流程圖），產出具體、可直接指導開發的設計藍圖與觀察。
+
+              嚴格規範：
+              1. 若有附加 PNG/JPG 流程圖，必須真正從影像判讀並逐條填寫 designBlueprint.flowchart（節點與名稱、箭頭執行順序、判斷條件與分支、輸入與輸出、外部系統交互、異常與缺漏流程、可簡化的操作步驟、辨識不清處），同時在 observations 中建立一項 topic 為「流程圖／架構圖視覺判讀」的項目（certainty 必須為 Inferred，並引用圖片 inputId）。
+              2. 若未附加 PNG/JPG，或附件為 SVG/PDF/DOCX，絕不可憑空捏造流程圖節點，必須於 flowchart.unclearItems 與 openQuestionsAndRisks 誠實說明未視覺判讀。
+              3. 模組建議（designBlueprint.suggestedModules）必須依本案實際需求與流程圖量身設計（依實際需要提出 2～6 個具體模組，切勿套用「輸入驗證／主要工作／外部邊界」等籠統三段模板），每個模組須寫明：具體模組名稱、核心職責、明確輸入／輸出與介面契約、模組間相依關係、應拆分與不應過度拆分理由、既有能力重用評估。
+              4. 絕不可將推測的現有 CSIT／KM／企業 API 宣稱為已驗證存在或可直接重用；僅能以輸入中 CatalogCoverage 所列項目作為已查證範圍，其餘一律標示「待查證，不可假設存在」。
+              5. 避免重複貼出原始需求全文，應提煉為結構化設計內容；每項說明精煉具體（每點 1～2 句，不贅述），提供具體可執行的開發工作項目與驗收測試案例（含正常與異常情境）。
+
               請以繁體中文輸出**嚴格 JSON**（不要加 Markdown 圍欄或額外文字），格式如下：
               {
                 "observations": [
                   {
-                    "topic": "簡短主題",
+                    "topic": "簡短主題（若有流程圖，第一項須為「流程圖／架構圖視覺判讀」）",
                     "conclusion": "具體分析結論",
                     "severity": "Informational|Low|Medium|High|Critical",
                     "certainty": "Verified|Inferred|InsufficientInformation",
                     "citations": [
-                      { "inputId": "必須是上方清單中的確切 GUID", "locator": "需求段落／文件章節／流程圖節點" }
+                      { "inputId": "上方清單中的確切 GUID", "locator": "需求段落／文件章節／流程圖節點" }
                     ],
                     "improvement": "具體可執行的設計或補充建議"
                   }
-                ]
+                ],
+                "designBlueprint": {
+                  "requirementSummary": "精煉需求目標與範圍摘要（不重複貼全文）",
+                  "userScenarios": "具體使用角色與實際操作情境",
+                  "flowchart": {
+                    "nodes": ["節點1名稱與作用", "節點2名稱與作用"],
+                    "executionSequence": ["步驟A → 步驟B → 步驟C"],
+                    "decisionBranches": ["判斷條件：Yes 走 ...；No 走 ..."],
+                    "inputsAndOutputs": ["輸入：...；輸出：..."],
+                    "externalInteractions": ["外部系統／資料庫互動（未確認者標註待查證）"],
+                    "missingOrExceptionPaths": ["圖中缺漏的異常／退回／逾時處理"],
+                    "simplificationOpportunities": ["可減少重複輸入或合併的步驟"],
+                    "unclearItems": ["圖片字跡模糊、未標示分支條件或未視覺判讀之檔案"]
+                  },
+                  "proposedWorkflowAndSimplification": "整合需求與流程圖後的建議業務流程與操作簡化方案",
+                  "systemArchitectureAndDataFlow": "具體系統分層、元件交互、資料儲存與資料流向說明",
+                  "suggestedModules": [
+                    {
+                      "name": "具體模組名稱",
+                      "responsibility": "核心單一職責說明",
+                      "interfaceContract": "明確輸入欄位／檔案格式、輸出結果、錯誤碼／狀態回傳",
+                      "dependencies": "相依之內部模組與外部邊界（標註方向）",
+                      "splitRationale": "為何拆出此模組，以及哪些子功能應留在內部不應再細拆",
+                      "reuseAssessment": "對照已授權目錄的重用評估（未查證 API 一律標示待確認）",
+                      "classification": "Internal|SharedCandidate"
+                    }
+                  ],
+                  "reuseAndModularityAssessment": "整體拆分邊界、不應過度拆分理由與授權目錄查證範圍說明",
+                  "securityPermissionsAndErrors": "權限隔離、輸入驗證、敏感資料防護、錯誤處理與復原機制",
+                  "developmentTasks": ["具體開發工作項目 1", "具體開發工作項目 2"],
+                  "acceptanceTests": ["正常情境測試：輸入... → 預期輸出...", "異常情境測試：輸入... → 預期錯誤處理..."],
+                  "openQuestionsAndRisks": ["待工程師確認事項與未取得之外部介面／規格風險"]
+                }
               }
-              規則：不可將未確認或未讀取的文件宣稱為 Verified；必須至少提供 2 項具體觀察。
               """;
 
-        return (systemPrompt, sb.ToString(), images);
+        return (systemPrompt, sb.ToString(), images, images.Count, unparsedVisualFiles);
     }
 
-    private static List<AiObservation> ParseAndValidateObservations(AiAnalysisRequest request, string rawContent)
+    private static (List<AiObservation> Observations, AiDesignBlueprint? Blueprint) ParseAndValidateResponse(
+        AiAnalysisRequest request,
+        string rawContent,
+        int sentRasterImages,
+        List<string> unparsedVisualFiles)
     {
         var cleaned = StripJsonFence(rawContent);
         using var doc = JsonDocument.Parse(cleaned);
+
+        var observations = ParseObservations(request, doc.RootElement);
+        AiDesignBlueprint? blueprint = null;
+
+        if (request.Task == AiAnalysisTask.Design &&
+            doc.RootElement.ValueKind == JsonValueKind.Object &&
+            doc.RootElement.TryGetProperty("designBlueprint", out var bpEl) &&
+            bpEl.ValueKind == JsonValueKind.Object)
+        {
+            blueprint = ParseDesignBlueprint(bpEl, sentRasterImages, unparsedVisualFiles);
+        }
+
+        // If raster images were sent, guarantee an Inferred visual observation citing an actual raster image exists.
+        if (request.Task == AiAnalysisTask.Design && sentRasterImages > 0 && blueprint is not null)
+        {
+            var rasterInput = request.Inputs.FirstOrDefault(x => x.Kind == AiInputKind.Image && IsRasterImage(x.MediaType));
+            if (rasterInput is not null && !observations.Any(o => o.Citations.Any(c => c.InputId == rasterInput.Id)))
+            {
+                var summary = blueprint.Flowchart.Nodes.Length > 0
+                    ? "AI 視覺推論辨識節點：" + string.Join("、", blueprint.Flowchart.Nodes.Take(12))
+                      + (blueprint.Flowchart.DecisionBranches.Length > 0 ? "；分支：" + string.Join("；", blueprint.Flowchart.DecisionBranches.Take(6)) : "")
+                    : "已送交 Vision 模型判讀流程圖，但未能萃取出明確節點，請工程師核對原圖。";
+                observations.Insert(0, new AiObservation(
+                    "流程圖／架構圖視覺判讀",
+                    Truncate(summary, 4000),
+                    "Informational",
+                    "Inferred",
+                    [new AiCitation(rasterInput.Id, rasterInput.ContentDigest, "流程圖影像整體視覺判讀（AI 推論）")],
+                    "請工程師逐項核對圖中節點、分支條件與異常路徑，並於確認前修正任何辨識誤差。"));
+            }
+        }
+
+        return (observations, blueprint);
+    }
+
+    private static AiDesignBlueprint ParseDesignBlueprint(JsonElement bp, int sentRasterImages, List<string> unparsedVisualFiles)
+    {
+        var hasVisual = sentRasterImages > 0;
+        var visualStatus = hasVisual
+            ? "Analyzed"
+            : unparsedVisualFiles.Count > 0 ? "NotVisuallyParsed" : "NotProvided";
+
+        AiFlowchartAnalysis flowchart;
+        if (hasVisual && bp.TryGetProperty("flowchart", out var fc) && fc.ValueKind == JsonValueKind.Object)
+        {
+            var unclear = GetStrArray(fc, "unclearItems", "unclear", "ambiguous").ToList();
+            foreach (var u in unparsedVisualFiles)
+                if (!unclear.Contains(u)) unclear.Add(u);
+            flowchart = new AiFlowchartAnalysis(
+                true,
+                visualStatus,
+                GetStrArray(fc, "nodes", "flowNodes"),
+                GetStrArray(fc, "executionSequence", "sequence", "edges", "flow"),
+                GetStrArray(fc, "decisionBranches", "branches", "decisions"),
+                GetStrArray(fc, "inputsAndOutputs", "io", "inputsOutputs"),
+                GetStrArray(fc, "externalInteractions", "externalSystems", "integrations"),
+                GetStrArray(fc, "missingOrExceptionPaths", "exceptionPaths", "gaps"),
+                GetStrArray(fc, "simplificationOpportunities", "simplifications"),
+                unclear.ToArray());
+        }
+        else
+        {
+            // Strict honesty guardrail: never fabricate visual flowchart nodes when no raster image was actually analyzed.
+            var unclear = new List<string>(unparsedVisualFiles);
+            if (!hasVisual && unclear.Count == 0)
+                unclear.Add("本案未提供可供 Vision 模型判讀的 PNG/JPG 流程圖。");
+            else if (hasVisual)
+                unclear.Add("Vision 模型未回傳結構化 flowchart 欄位，請工程師核對原圖與上方觀察項目。");
+            flowchart = new AiFlowchartAnalysis(hasVisual, visualStatus, [], [], [], [], [], [], [], unclear.ToArray());
+        }
+
+        var modules = new List<AiSuggestedModule>();
+        if (bp.TryGetProperty("suggestedModules", out var modsEl) && modsEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var m in modsEl.EnumerateArray().Take(8))
+            {
+                if (m.ValueKind != JsonValueKind.Object) continue;
+                var name = GetStr(m, "name", "moduleName", "title");
+                var resp = GetStr(m, "responsibility", "purpose", "description");
+                if (string.IsNullOrWhiteSpace(name) && string.IsNullOrWhiteSpace(resp)) continue;
+                name ??= Truncate(resp!, 60);
+                resp ??= name;
+                var contract = GetStr(m, "interfaceContract", "contract", "io") ?? "輸入／輸出介面待工程師依需求補齊。";
+                var deps = GetStr(m, "dependencies", "dependsOn") ?? "無額外跨模組相依（待工程師確認）。";
+                var split = GetStr(m, "splitRationale", "noSplitRationale", "rationale") ?? "依單一職責獨立邊界，避免過度細拆增加維護成本。";
+                var reuse = GetStr(m, "reuseAssessment", "reusePotential", "reuse") ?? "僅依授權登錄目錄比對，未驗證既有 CSIT/KM API 可直接重用。";
+                var rawClass = (GetStr(m, "classification", "proposedClassification") ?? "Internal").Trim();
+                var classification = rawClass.Equals("SharedCandidate", StringComparison.OrdinalIgnoreCase) ? "SharedCandidate" : "Internal";
+
+                modules.Add(new AiSuggestedModule(
+                    Truncate(name, 120),
+                    Truncate(resp, 1000),
+                    Truncate(contract, 1500),
+                    Truncate(deps, 800),
+                    Truncate(split, 1000),
+                    Truncate(reuse, 1000),
+                    classification));
+            }
+        }
+
+        var openRisks = GetStrArray(bp, "openQuestionsAndRisks", "openQuestions", "risks", "pendingItems").ToList();
+        foreach (var u in unparsedVisualFiles)
+            if (!openRisks.Any(r => r.Contains(u, StringComparison.OrdinalIgnoreCase)))
+                openRisks.Add(u);
+
+        return new AiDesignBlueprint(
+            Truncate(GetStr(bp, "requirementSummary", "summary") ?? "", 3000),
+            Truncate(GetStr(bp, "userScenarios", "scenarios") ?? "", 2500),
+            flowchart,
+            Truncate(GetStr(bp, "proposedWorkflowAndSimplification", "workflowSimplification", "proposedWorkflow") ?? "", 3000),
+            Truncate(GetStr(bp, "systemArchitectureAndDataFlow", "architecture", "dataFlow") ?? "", 4000),
+            modules.ToArray(),
+            Truncate(GetStr(bp, "reuseAndModularityAssessment", "modularityAssessment", "reuseAssessment") ?? "", 2500),
+            Truncate(GetStr(bp, "securityPermissionsAndErrors", "securityAndErrors", "security") ?? "", 3000),
+            GetStrArray(bp, "developmentTasks", "tasks", "workItems"),
+            GetStrArray(bp, "acceptanceTests", "testCases", "acceptanceCriteria"),
+            openRisks.ToArray());
+    }
+
+    private static List<AiObservation> ParseObservations(AiAnalysisRequest request, JsonElement root)
+    {
         JsonElement array;
-        if (doc.RootElement.ValueKind == JsonValueKind.Array)
-            array = doc.RootElement;
-        else if (doc.RootElement.TryGetProperty("observations", out var obs) && obs.ValueKind == JsonValueKind.Array)
+        if (root.ValueKind == JsonValueKind.Array)
+            array = root;
+        else if (root.TryGetProperty("observations", out var obs) && obs.ValueKind == JsonValueKind.Array)
             array = obs;
-        else if (doc.RootElement.TryGetProperty("findings", out var fnd) && fnd.ValueKind == JsonValueKind.Array)
+        else if (root.TryGetProperty("findings", out var fnd) && fnd.ValueKind == JsonValueKind.Array)
             array = fnd;
         else
             throw new JsonException("Model JSON did not contain an observations array.");
@@ -471,6 +653,10 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         mediaType.Equals("image/jpeg", StringComparison.OrdinalIgnoreCase) ||
         mediaType.Equals("image/jpg", StringComparison.OrdinalIgnoreCase);
 
+    private static bool IsBinaryDocument(string mediaType) =>
+        mediaType.Equals("application/pdf", StringComparison.OrdinalIgnoreCase) ||
+        mediaType.Contains("officedocument.wordprocessingml", StringComparison.OrdinalIgnoreCase);
+
     private static string StripJsonFence(string raw)
     {
         var t = raw.Trim();
@@ -502,6 +688,40 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
         }
         return null;
+    }
+
+    private static string[] GetStrArray(JsonElement el, params string[] names)
+    {
+        foreach (var n in names)
+        {
+            if (!el.TryGetProperty(n, out var v)) continue;
+            if (v.ValueKind == JsonValueKind.Array)
+            {
+                var list = new List<string>();
+                foreach (var item in v.EnumerateArray().Take(30))
+                {
+                    if (item.ValueKind == JsonValueKind.String)
+                    {
+                        var s = item.GetString()?.Trim();
+                        if (!string.IsNullOrEmpty(s)) list.Add(Truncate(s, 600));
+                    }
+                    else if (item.ValueKind == JsonValueKind.Object)
+                    {
+                        var s = string.Join("：", item.EnumerateObject()
+                            .Select(p => p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString()?.Trim() : p.Value.GetRawText())
+                            .Where(x => !string.IsNullOrWhiteSpace(x)));
+                        if (!string.IsNullOrEmpty(s)) list.Add(Truncate(s, 600));
+                    }
+                }
+                return list.ToArray();
+            }
+            if (v.ValueKind == JsonValueKind.String)
+            {
+                var s = v.GetString()?.Trim();
+                if (!string.IsNullOrEmpty(s)) return [Truncate(s, 600)];
+            }
+        }
+        return [];
     }
 
     private static string NormalizeSeverity(string? s) => (s ?? "").Trim().ToLowerInvariant() switch

@@ -1,6 +1,7 @@
 @inject Gate1Workflow Gate
 @using AI.SQG.Adapters.Abstractions
 @using AI.SQG.Design.Contracts
+@using AI.SQG.SharedKernel
 @inject ICurrentActor Actor
 @inject IdentityRoleStore RoleStore
 @inject IAiAnalysis Ai
@@ -8,6 +9,7 @@
 
 @if (State is not null)
 {
+    var bp = AiReport?.IsCurrent == true ? AiReport.Report.DesignBlueprint : null;
     <div class="stepper-bar" aria-label="開發前四步進度" data-current-step="@State.Step">
         @for (var n = 1; n <= 4; n++)
         {
@@ -46,8 +48,8 @@
         {
             <section class="card">
                 <span class="step-kicker">步驟 1 / 4</span>
-                <h2>確認功能需求並上傳現有文件</h2>
-                <p>確認下方需求文字是否完整；如果手邊有流程圖、需求書或畫面草圖，直接在此上傳，下一步就能交給 DGX AI 一起判讀。</p>
+                <h2>確認功能需求並上傳流程圖與文件</h2>
+                <p>寫下需求並上傳流程圖或參考文件；進入下一步後系統會自動解析文件文字，並由 DGX Vision 模型（<code>@(Ai.Availability.VisionModel ?? "未啟用")</code>）直接判讀 PNG／JPG 流程圖與產出架構建議。</p>
 
                 <form id="step1-revise-form" method="post" action="/work-actions/revise">
                     <AntiforgeryToken />
@@ -65,7 +67,11 @@
                 {
                     <div class="upload-box">
                         <h3>上傳流程圖或現有文件（選填）</h3>
-                        <p class="muted mb-14">支援流程圖圖片（PNG、JPG、SVG）與文件（PDF、DOCX、TXT、MD、Mermaid），單檔上限 5MB。沒有文件也可以直接進下一步。</p>
+                        <p class="muted mb-14">
+                            <strong>PNG、JPG</strong>：由 DGX Vision 模型實際進行流程圖視覺判讀（AI 推論，需工程師核對）。
+                            <strong>PDF、DOCX、TXT、MD、Mermaid</strong>：本機擷取文字層（不假稱視覺判讀圖形）。
+                            <strong>SVG</strong>：不進行點陣視覺判讀，建議匯出為 PNG／JPG 上傳。單檔上限 5MB。
+                        </p>
                         <form method="post" enctype="multipart/form-data" action="/work-actions/attachment">
                             <AntiforgeryToken />
                             <ContextFields Case="View" />
@@ -73,7 +79,7 @@
                                 <label class="field">
                                     <span class="field-label">文件類型</span>
                                     <select name="kind">
-                                        <option value="FlowDiagram">流程圖（推薦，支援 DGX AI 視覺判讀）</option>
+                                        <option value="FlowDiagram">流程圖（PNG/JPG 支援 DGX Vision 判讀）</option>
                                         <option value="Requirement">需求說明書</option>
                                         <option value="ArchitectureDiagram">系統架構圖</option>
                                         <option value="UiSketch">UI 草圖／畫面截圖</option>
@@ -115,7 +121,7 @@
                             <div class="file-item">
                                 <div class="file-item-meta">
                                     <strong>@d.FileName <span class="badge">v@(d.Version)</span></strong>
-                                    <span class="muted">@Status(d)</span>
+                                    <span class="muted">@Status(d, AiReport)</span>
                                 </div>
                                 <a class="btn secondary" href="/api/projects/@View.Project/intakes/@View.Intake/artifacts/@d.Id">下載檔案</a>
                             </div>
@@ -129,7 +135,7 @@
                     <button type="submit" form="step1-revise-form" class="secondary" disabled="@(!Mutable)">儲存草稿</button>
                 </div>
                 <div class="step-footer-right">
-                    <button type="submit" form="step1-revise-form" name="next" value="true" disabled="@(!Mutable)">下一步：AI 讀取與補充問題 →</button>
+                    <button type="submit" form="step1-revise-form" name="next" value="true" disabled="@(!Mutable)">下一步：補充資訊與 AI 分析 →</button>
                 </div>
             </div>
         }
@@ -138,17 +144,17 @@
             <section class="ai-hero-card">
                 <div class="ai-hero-top">
                     <div>
-                        <span class="step-kicker">步驟 2 / 4 · DGX AI 分析</span>
-                        <h2>讓 AI 讀取需求與流程圖，並補充關鍵資訊</h2>
+                        <span class="step-kicker">步驟 2 / 4 · 補充資訊與 DGX AI 分析</span>
+                        <h2>補充關鍵背景，交由 DGX AI 分析流程圖與架構</h2>
                         @if (Ai.Availability.IsRealModel)
                         {
                             <p class="m-0">
-                                <strong>DGX 本機 AI 分析已連線</strong>（模型：<code>@Ai.Availability.VisionModel</code>，純內網推論、不外送雲端）。AI 建議供工程師設計參考，不代表正式核准。
+                                <strong>DGX 本機 Vision／架構模型已就緒</strong>（模型：<code>@Ai.Availability.VisionModel</code>，純內網推論）。點擊下方「下一步」會自動執行 DGX AI 分析並將架構與具體模組建議帶入步驟 3，<strong>不需手動複製貼上</strong>。
                             </p>
                         }
                         else
                         {
-                            <p class="m-0">目前為本機文字解析模式；未啟用遠端 AI，圖片流程圖將保留待人工確認。</p>
+                            <p class="m-0">目前未啟用 DGX 真實 AI 服務（僅本機整理模式；不會偽裝成已完成 AI 分析，圖片流程圖將保留待人工確認）。</p>
                         }
                     </div>
                 </div>
@@ -162,7 +168,7 @@
                                 <AntiforgeryToken />
                                 <ContextFields Case="View" />
                                 <button type="submit" class="ai-btn">
-                                    @(AiReport is null ? $"啟動 DGX AI 需求與流程圖分析（{Ai.Availability.VisionModel}）" : $"重新執行 DGX AI 分析（{Ai.Availability.VisionModel}）")
+                                    @(AiReport is null ? $"立即執行 DGX AI 流程圖與設計分析（{Ai.Availability.VisionModel}）" : $"重新執行 DGX AI 分析並更新設計草稿（{Ai.Availability.VisionModel}）")
                                 </button>
                             </form>
                         }
@@ -171,29 +177,64 @@
                             <ContextFields Case="View" />
                             <input type="hidden" name="stepAction" value="read" />
                             <button type="submit" class="secondary">
-                                @(State.ReadCompleted ? "重新執行本機文件解析" : "先執行本機文件解析")
+                                @(State.ReadCompleted ? "重新解析本機文件" : "解析本機文件")
                             </button>
                         </form>
                     </div>
                 }
             </section>
 
+            @if (AiFailed && Mutable)
+            {
+                <section class="card">
+                    <div class="banner danger">
+                        <strong>DGX AI 分析未成功 — 系統未偷改用固定範本</strong>
+                        <p>請先確認上方的失敗原因，待 DGX 服務恢復後點擊「重試 DGX AI 分析」。若您明確決定本次不使用 AI，才可選擇下方「僅使用本機草稿繼續（不含 AI）」。</p>
+                    </div>
+                    <div class="flex-row mt-12">
+                        @if (Ai.Availability.IsRealModel)
+                        {
+                            <form method="post" action="/work-actions/ai-design" class="m-0">
+                                <AntiforgeryToken />
+                                <ContextFields Case="View" />
+                                <button type="submit" class="ai-btn">重試 DGX AI 分析（@Ai.Availability.VisionModel）</button>
+                            </form>
+                        }
+                        <form method="post" action="/work-actions/prepare" class="m-0">
+                            <AntiforgeryToken />
+                            <ContextFields Case="View" />
+                            <input type="hidden" name="stepAction" value="draft" />
+                            <input type="hidden" name="localOnly" value="true" />
+                            <button type="submit" class="secondary">僅使用本機草稿繼續（不含 AI 分析） →</button>
+                        </form>
+                    </div>
+                </section>
+            }
+
             @if (AiReport is not null)
             {
                 <section class="card" id="ai-design-report">
                     <div class="card-head">
                         <div>
-                            <span class="step-kicker">③ DGX AI 分析與模組化建議（真實模型產出）</span>
+                            <span class="step-kicker">DGX AI 分析狀態（真實模型產出）</span>
                             <h2>DGX AI 需求與流程圖分析結果</h2>
                             <small>
                                 模型：<strong>@AiReport.Report.ModelVersion</strong> · 分析時間：@AiReport.Report.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
-                                · 來源文件：原始需求文字@(State.Documents.Length > 0 ? " ＋ " + string.Join("、", State.Documents.Select(d => $"{d.FileName} (v{d.Version})")) : "（無附件）")
+                                · 來源：原始需求@(State.Documents.Length > 0 ? " ＋ " + string.Join("、", State.Documents.Select(d => $"{d.FileName} (v{d.Version})")) : "（無附件）")
                             </small>
                         </div>
                         <span class="badge @(AiReport.IsCurrent ? "success" : "amber")">
-                            @(AiReport.IsCurrent ? "已對應最新需求" : "需求已異動，建議重新分析")
+                            @(AiReport.IsCurrent ? "已對應最新輸入" : "輸入已變更，分析已過期，請重新分析")
                         </span>
                     </div>
+
+                    @if (!AiReport.IsCurrent)
+                    {
+                        <div class="banner amber mb-14">
+                            <strong>舊版 AI 分析已過期</strong>
+                            <p>需求文字、附件或補充回答已變更；過期的 AI 結果不會作為最新設計依據，點擊下方「下一步」或上方「重新執行 DGX AI 分析」將自動以最新內容重新分析。</p>
+                        </div>
+                    }
 
                     @foreach (var obs in AiReport.Report.Observations)
                     {
@@ -217,21 +258,21 @@
                             </div>
                         </article>
                     }
-                    <p class="muted m-0">以上為 DGX 本機 AI 輔助判讀；圖片流程圖判讀結果請由工程師核對，不具正式核准效力。</p>
+                    <p class="muted m-0">以上為 DGX 本機 AI 輔助分析；流程圖判讀屬 AI 視覺推論（Inferred），請由工程師核對，不代表正式核准。</p>
                 </section>
             }
 
             @if (State.Documents.Length > 0)
             {
                 <details class="drawer">
-                    <summary>已上傳文件讀取狀態（共 @State.Documents.Length 份 · @(State.ReadCompleted ? "已完成本機解析" : "尚未執行本機解析")）</summary>
+                    <summary>已上傳文件讀取與視覺判讀狀態（共 @State.Documents.Length 份 · @(State.ReadCompleted ? "已完成本機文字解析" : "尚未執行本機解析")）</summary>
                     <div class="file-list">
                         @foreach (var d in State.Documents)
                         {
                             <div class="file-item block-item">
                                 <div class="flex-between mb-4">
                                     <strong>@d.FileName（v@(d.Version)）</strong>
-                                    <span class="badge">@Status(d)</span>
+                                    <span class="badge">@Status(d, AiReport)</span>
                                 </div>
                                 @if (d.Text.Length > 0)
                                 {
@@ -260,8 +301,8 @@
                 <section class="card">
                     <div class="card-head">
                         <div>
-                            <h2>補充幾個關鍵問題（選填，不阻擋下一步）</h2>
-                            <p class="m-0">還沒有確定的項目可直接填「不知道」或「待確認」，系統會記在待確認清單裡，不會無限追問。</p>
+                            <h2>補充關鍵設計資訊（選填，送交 AI 參考）</h2>
+                            <p class="m-0">尚未確定的項目可填「待確認」，系統會自動記錄於設計文件的待確認清單，不會重複追問。</p>
                         </div>
                     </div>
                     <form id="step2-answers-form" method="post" action="/work-actions/prepare">
@@ -273,7 +314,7 @@
                         {
                             <div class="banner success">
                                 <strong>目前沒有待補充的引導問題</strong>
-                                <p>你可以直接點選下方按鈕前往「AI 設計與模組建議」。</p>
+                                <p>可直接點擊下方按鈕，執行 DGX AI 分析並檢視具體架構與模組建議。</p>
                             </div>
                         }
                         else
@@ -324,59 +365,172 @@
                     @Back(1)
                     @if (Mutable)
                     {
-                        <button type="submit" form="step2-answers-form" class="secondary">儲存草稿</button>
+                        <button type="submit" form="step2-answers-form" class="secondary">儲存補充草稿</button>
                     }
                 </div>
                 <div class="step-footer-right">
                     @if (Mutable)
                     {
-                        <button type="submit" form="step2-answers-form" name="viewDraft" value="true">下一步：查看 AI 設計與模組建議 →</button>
+                        <button type="submit" form="step2-answers-form" name="viewDraft" value="true">
+                            @(Ai.Availability.IsRealModel
+                                ? (AiReport?.IsCurrent == true ? "下一步：檢視並編修 AI 設計與模組建議 →" : $"下一步：執行 DGX AI 分析並產生設計建議（{Ai.Availability.VisionModel}） →")
+                                : "下一步：產生本機設計草稿（不含 AI） →")
+                        </button>
                     }
                 </div>
             </div>
         }
         else if (State.Step == 3)
         {
-            @if (AiReport is not null)
+            @if (AiReport is not null && !AiReport.IsCurrent)
+            {
+                <section class="card">
+                    <div class="banner amber">
+                        <strong>先前的 DGX AI 分析已過期（需求、附件或補充資料已變更）</strong>
+                        <p>過期分析不會自動作為最新設計依據。請點擊下方按鈕以最新輸入重新執行 DGX AI 分析並更新草稿與模組建議。</p>
+                    </div>
+                    @if (Mutable && Ai.Availability.IsRealModel)
+                    {
+                        <form method="post" action="/work-actions/ai-design" class="mt-10">
+                            <AntiforgeryToken />
+                            <ContextFields Case="View" />
+                            <button type="submit" class="ai-btn">立即以最新內容重新執行 DGX AI 分析（@Ai.Availability.VisionModel）</button>
+                        </form>
+                    }
+                </section>
+            }
+            else if (AiReport is not null && AiReport.IsCurrent)
             {
                 <section class="ai-hero-card">
                     <div class="card-head">
                         <div>
-                            <span class="step-kicker">③ DGX AI 分析與模組化建議（真實模型產出）</span>
-                            <h2>DGX AI 架構、模組與操作簡化建議</h2>
+                            <span class="step-kicker">DGX AI 流程圖與架構建議（真實模型產出 · 已自動帶入下方可編修區）</span>
+                            <h2>已整合 DGX AI 分析結果（模型：@AiReport.Report.ModelVersion）</h2>
                             <small>
-                                模型：<strong>@AiReport.Report.ModelVersion</strong> · 分析時間：@AiReport.Report.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
-                                · 來源文件：原始需求文字@(State.Documents.Length > 0 ? " ＋ " + string.Join("、", State.Documents.Select(d => $"{d.FileName} (v{d.Version})")) : "（無附件）")
+                                分析時間：@AiReport.Report.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
+                                · 輸入快照：<code>@AiReport.Report.InputDigest[..12]</code>
+                                · 僅供工程師編修與採納，不等於自動核准
                             </small>
                         </div>
-                        <span class="badge ai">@AiReport.Report.ModelVersion</span>
+                        @if (Mutable && Ai.Availability.IsRealModel)
+                        {
+                            <form method="post" action="/work-actions/ai-design" class="m-0">
+                                <AntiforgeryToken />
+                                <ContextFields Case="View" />
+                                <button type="submit" class="secondary">重新執行 DGX AI 分析</button>
+                            </form>
+                        }
                     </div>
-                    @foreach (var obs in AiReport.Report.Observations)
+
+                    @if (bp?.Flowchart is { HasVisualInput: true } fc)
                     {
-                        <div class="finding-card @WorkbenchLabels.SeverityTone(obs.Severity)">
-                            <div class="finding-head">
-                                <h4>@obs.Topic</h4>
-                                <span class="badge @WorkbenchLabels.SeverityTone(obs.Severity)">@WorkbenchLabels.Severity(obs.Severity)</span>
+                        <div class="card mt-12 mb-0">
+                            <div class="card-head">
+                                <div>
+                                    <span class="step-kicker">DGX Vision 流程圖判讀結果</span>
+                                    <h3 class="m-0">流程節點、分支與異常缺口分析</h3>
+                                </div>
+                                <span class="badge ai">AI 視覺推論（Inferred）· 請工程師核對</span>
                             </div>
-                            <p class="preserve">@obs.Conclusion</p>
-                            <div class="finding-fix"><strong>建議做法：</strong>@obs.Improvement</div>
+                            <div class="form-row-2">
+                                @if (fc.Nodes.Length > 0)
+                                {
+                                    <div>
+                                        <strong>流程節點與名稱</strong>
+                                        <ul class="bullet-list">@foreach (var x in fc.Nodes) { <li>@x</li> }</ul>
+                                    </div>
+                                }
+                                @if (fc.ExecutionSequence.Length > 0)
+                                {
+                                    <div>
+                                        <strong>箭頭與執行順序</strong>
+                                        <ul class="bullet-list">@foreach (var x in fc.ExecutionSequence) { <li>@x</li> }</ul>
+                                    </div>
+                                }
+                                @if (fc.DecisionBranches.Length > 0)
+                                {
+                                    <div>
+                                        <strong>判斷條件與分支</strong>
+                                        <ul class="bullet-list">@foreach (var x in fc.DecisionBranches) { <li>@x</li> }</ul>
+                                    </div>
+                                }
+                                @if (fc.InputsAndOutputs.Length > 0)
+                                {
+                                    <div>
+                                        <strong>輸入與輸出</strong>
+                                        <ul class="bullet-list">@foreach (var x in fc.InputsAndOutputs) { <li>@x</li> }</ul>
+                                    </div>
+                                }
+                                @if (fc.ExternalInteractions.Length > 0)
+                                {
+                                    <div>
+                                        <strong>外部系統交互（未驗證 API 均須確認）</strong>
+                                        <ul class="bullet-list">@foreach (var x in fc.ExternalInteractions) { <li>@x</li> }</ul>
+                                    </div>
+                                }
+                                @if (fc.MissingOrExceptionPaths.Length > 0)
+                                {
+                                    <div>
+                                        <strong>異常與缺漏流程</strong>
+                                        <ul class="bullet-list">@foreach (var x in fc.MissingOrExceptionPaths) { <li>@x</li> }</ul>
+                                    </div>
+                                }
+                                @if (fc.SimplificationOpportunities.Length > 0)
+                                {
+                                    <div>
+                                        <strong>可簡化的操作步驟</strong>
+                                        <ul class="bullet-list">@foreach (var x in fc.SimplificationOpportunities) { <li>@x</li> }</ul>
+                                    </div>
+                                }
+                                @if (fc.UnclearItems.Length > 0)
+                                {
+                                    <div>
+                                        <strong>辨識不清楚／待確認項目</strong>
+                                        <ul class="bullet-list">@foreach (var x in fc.UnclearItems) { <li>@x</li> }</ul>
+                                    </div>
+                                }
+                            </div>
                         </div>
+                    }
+                    else
+                    {
+                        <details class="drawer mt-12 mb-0">
+                            <summary>展開 DGX AI 觀察細節（共 @AiReport.Report.Observations.Length 項）</summary>
+                            @foreach (var obs in AiReport.Report.Observations)
+                            {
+                                <div class="finding-card @WorkbenchLabels.SeverityTone(obs.Severity)">
+                                    <div class="finding-head">
+                                        <h4>@obs.Topic</h4>
+                                        <span class="badge ai">@WorkbenchLabels.Certainty(obs.Certainty)</span>
+                                    </div>
+                                    <p class="preserve">@obs.Conclusion</p>
+                                    <div class="finding-fix"><strong>建議做法：</strong>@obs.Improvement</div>
+                                </div>
+                            }
+                        </details>
                     }
                 </section>
             }
-
-            @if (AiReport is null)
+            else
             {
-                <div class="banner info">
-                    <strong>本案尚未執行 DGX AI 分析（下方為系統本機規則整理草稿，非 AI 建議）</strong>
-                    <p>您可直接微調下方草稿，或點左側「← 上一步」執行 DGX AI（<code>@Ai.Availability.VisionModel</code>）取得真實 AI 流程圖與架構建議。</p>
+                <div class="banner amber">
+                    <strong>本機草稿模式（尚未執行 DGX AI 分析）</strong>
+                    <p>目前下方為本機規則初稿，不含 DGX AI 流程圖與架構分析。@(Ai.Availability.IsRealModel ? $"建議點擊左側「← 上一步」或下方按鈕執行 DGX AI（{Ai.Availability.VisionModel}）。" : "目前環境尚未啟用 DGX AI。")</p>
+                    @if (Mutable && Ai.Availability.IsRealModel)
+                    {
+                        <form method="post" action="/work-actions/ai-design" class="mt-10">
+                            <AntiforgeryToken />
+                            <ContextFields Case="View" />
+                            <button type="submit" class="ai-btn">執行 DGX AI 分析並產生具體建議（@Ai.Availability.VisionModel）</button>
+                        </form>
+                    }
                 </div>
             }
 
             @if (State.PendingItems.Length > 0)
             {
                 <div class="banner amber">
-                    <strong>尚待確認事項（@State.PendingItems.Length 項，可保留至開發階段，不阻擋確認設計）</strong>
+                    <strong>尚待確認事項（@State.PendingItems.Length 項，將一併寫入開發設計文件第 9 節）</strong>
                     <ul class="bullet-list">
                         @foreach (var item in State.PendingItems)
                         {
@@ -394,9 +548,9 @@
                 <section class="card">
                     <div class="card-head">
                         <div>
-                            <span class="step-kicker">② 系統整理的設計草稿（本機規則整理，非 AI 產出）</span>
-                            <h2>勾選本次要納入開發的功能模組</h2>
-                            <p class="m-0">勾選符合本次需求的模組；標記為「共用候選」代表具重用潛力，不會自動發布為全公司共用套件。</p>
+                            <span class="step-kicker">@(State.AiAnalysisCurrent && !string.IsNullOrEmpty(State.AiModelVersion) ? $"由 DGX AI（{State.AiModelVersion}）建議產生 · 可勾選採納／取消拒絕／編修" : "本機整理模組初稿（非 AI 產出）")</span>
+                            <h2>採納、拒絕或編修本次開發模組</h2>
+                            <p class="m-0">勾選代表採納納入本次開發設計，取消勾選代表拒絕；不會自動視為已確認，須由工程師編修與確認。</p>
                         </div>
                     </div>
 
@@ -414,10 +568,10 @@
                                     </span>
                                 </div>
                                 <dl>
-                                    <div><dt>對外介面：</dt><dd>@m.InterfaceContract</dd></div>
-                                    <div><dt>設計考量：</dt><dd>@m.ChangeReason</dd></div>
+                                    <div><dt>輸入／輸出與介面契約：</dt><dd>@m.InterfaceContract</dd></div>
+                                    <div><dt>職責與相依關係：</dt><dd>@m.ChangeReason</dd></div>
                                     <div><dt>重用評估：</dt><dd>@m.ReusePotential</dd></div>
-                                    <div><dt>拆分邊界：</dt><dd>@m.NoSplitRationale</dd></div>
+                                    <div><dt>拆分與不拆分理由：</dt><dd>@m.NoSplitRationale</dd></div>
                                 </dl>
                             </div>
                         }
@@ -427,12 +581,16 @@
                 <section class="card">
                     <div class="card-head">
                         <div>
-                            <h2>系統整理的設計草稿（本機規則彙整，可自由編修）</h2>
-                            <p class="m-0">此草稿由本機規則依「原始需求 ＋ 補充回答 ＋ 本機文件解析」整理產生，<strong>並非 DGX AI 直接生成</strong>；您可參考上方 DGX AI 建議直接修改。</p>
+                            <h2>@(State.AiAnalysisCurrent ? "開發設計初稿（已自動整合 DGX AI 建議，可直接編修）" : "系統整理的設計草稿（本機整理，不含 AI，可自由編修）")</h2>
+                            <p class="m-0">
+                                @(State.AiAnalysisCurrent
+                                    ? "系統已將 DGX AI 分析結果自動填入此編輯區，無需手動複製貼上；請直接修訂並調整至符合實際開發需求。"
+                                    : "此草稿僅由本機規則整理（不含 DGX AI 分析），請工程師補充或執行 DGX AI 分析。")
+                            </p>
                         </div>
                     </div>
                     <label class="field mb-0">
-                        <textarea name="designText" required rows="11" disabled="@(!Mutable)">@State.DesignText</textarea>
+                        <textarea name="designText" required rows="14" disabled="@(!Mutable)">@State.DesignText</textarea>
                     </label>
                 </section>
             </form>
@@ -440,14 +598,45 @@
             @if (Mutable)
             {
                 <details class="drawer">
+                    <summary>✎ 編修單一模組提案（保留不可變歷史，建立修訂版並自動取代勾選）</summary>
+                    @foreach (var m in View.Draft.Proposals.Where(x => State.ProposalIds.Contains(x.ProposalId)))
+                    {
+                        <details class="mb-12">
+                            <summary><strong>編修：@m.Responsibility</strong></summary>
+                            <form method="post" action="/work-actions/prepare" class="mt-10">
+                                <AntiforgeryToken />
+                                <ContextFields Case="View" />
+                                <input type="hidden" name="stepAction" value="replace-proposal" />
+                                <input type="hidden" name="replaceId" value="@m.ProposalId" />
+                                <div class="form-row-2">
+                                    <label class="field"><span class="field-label">模組名稱與主要職責</span><textarea name="responsibility" required rows="2">@m.Responsibility</textarea></label>
+                                    <label class="field"><span class="field-label">輸入／輸出與介面契約</span><textarea name="contract" required rows="2">@m.InterfaceContract</textarea></label>
+                                    <label class="field"><span class="field-label">職責說明與相依關係</span><textarea name="reason" required rows="2">@m.ChangeReason</textarea></label>
+                                    <label class="field"><span class="field-label">重用評估</span><textarea name="reuse" required rows="2">@m.ReusePotential</textarea></label>
+                                </div>
+                                <label class="field"><span class="field-label">拆分與不拆分理由</span><textarea name="noSplit" required rows="2">@m.NoSplitRationale</textarea></label>
+                                <label class="field">
+                                    <span class="field-label">模組分類</span>
+                                    <select name="classification">
+                                        <option value="Internal" selected="@(m.ProposedClassification == ModuleClassification.Internal)">本案專用模組</option>
+                                        <option value="SharedCandidate" selected="@(m.ProposedClassification == ModuleClassification.SharedCandidate)">共用候選（具重用價值）</option>
+                                    </select>
+                                </label>
+                                <button type="submit" class="secondary">儲存此模組修訂版</button>
+                            </form>
+                        </details>
+                    }
+                </details>
+
+                <details class="drawer">
                     <summary>＋ 新增自訂模組分工（選填）</summary>
                     <form method="post" action="/work-actions/module">
                         <AntiforgeryToken />
                         <ContextFields Case="View" />
                         <div class="form-row-2">
-                            <label class="field"><span class="field-label">負責功能</span><textarea name="responsibility" required rows="2"></textarea></label>
+                            <label class="field"><span class="field-label">模組名稱與負責功能</span><textarea name="responsibility" required rows="2"></textarea></label>
                             <label class="field"><span class="field-label">輸入／輸出介面</span><textarea name="contract" required rows="2"></textarea></label>
-                            <label class="field"><span class="field-label">設計理由</span><textarea name="reason" required rows="2"></textarea></label>
+                            <label class="field"><span class="field-label">設計理由與相依關係</span><textarea name="reason" required rows="2"></textarea></label>
                             <label class="field"><span class="field-label">重用潛力</span><textarea name="reuse" required rows="2"></textarea></label>
                         </div>
                         <label class="field"><span class="field-label">為何不進一步拆分</span><textarea name="noSplit" required rows="2"></textarea></label>
@@ -471,7 +660,7 @@
                 <div class="step-footer-right">
                     @if (State.ReadCompleted)
                     {
-                        <button type="submit" form="step3-save-form" name="wizardTarget" value="4" disabled="@(!Mutable)">下一步：確認設計並開始開發 →</button>
+                        <button type="submit" form="step3-save-form" name="wizardTarget" value="4" disabled="@(!Mutable)">下一步：確認設計並下載開發文件 →</button>
                     }
                     else
                     {
@@ -492,34 +681,43 @@
                 var docName = FileProvenance?.FileName ?? "開發設計-v1.md";
                 var verNum = FileProvenance?.VersionNumber ?? 1;
                 <section class="card">
-                    <span class="step-kicker">④ 工程師確認的開發設計版本（v@(verNum)）</span>
+                    <span class="step-kicker">工程師確認的開發設計版本（v@(verNum)）</span>
                     <div class="banner success">
-                        <strong>設計規格已由工程師確認，現在可以開始開發！</strong>
-                        <p>系統已保存本次確認的設計文件 <code>@docName</code>（版本號 <code>v@(verNum)</code> 僅代表設計文件修訂版次，<strong>不代表 AI 審核或公司品質核准</strong>）。</p>
+                        <strong>設計規格已由工程師確認，現在可以下載完整開發設計文件並開始開發！</strong>
+                        <p>系統已封存不可變設計版本 <code>@docName</code>（版本號 <code>v@(verNum)</code> 僅代表設計修訂版次，<strong>不代表 AI 審核或公司品質核准</strong>）。</p>
                     </div>
                     <div class="provenance-grid">
                         <div class="provenance-card">
-                            <strong>「@docName」檔案來源（系統彙整，非 AI 產出）</strong>
-                            <p>由系統彙整「① 原始需求與附件摘要 ＋ ② 本機規則整理草稿與選定模組 ＋ ③ 工程師編修與待確認事項」並經工程師確認後匯出。</p>
+                            <strong>「@docName」完整 10 章節架構</strong>
+                            <p>整合需求摘要、DGX Vision 流程圖判讀（若已執行且未過期）、業務流程簡化、系統架構與資料流、選定模組契約、重用評估、權限安全、開發任務與驗收測試、待確認風險與完整 SHA-256 追溯紀錄。</p>
                         </div>
-                        <div class="provenance-card @(AiReport is not null ? "ai-src" : "")">
+                        <div class="provenance-card @(AiReport?.IsCurrent == true ? "ai-src" : "")">
                             <strong>DGX AI 分析紀錄狀態</strong>
-                            @if (AiReport is not null)
+                            @if (AiReport is not null && AiReport.IsCurrent)
                             {
-                                <p>已留存真實 DGX AI 分析（模型：<code>@AiReport.Report.ModelVersion</code>，時間：@AiReport.Report.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm")），獨立保存於稽核紀錄供對照。</p>
+                                <p>已整合最新 DGX AI 分析（模型：<code>@AiReport.Report.ModelVersion</code>，時間：@AiReport.Report.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm")）並綁定當次輸入快照。</p>
+                            }
+                            else if (AiReport is not null)
+                            {
+                                <p>先前 AI 分析因輸入變更已過期，本版匯出檔未將過期結果視為最新依據。</p>
                             }
                             else
                             {
-                                <p>本案尚未執行 DGX AI 分析；此文件完全由工程師輸入與本機規則整理確認。</p>
+                                <p>本案未執行 DGX AI 分析；此文件僅包含工程師輸入與本機整理結果。</p>
                             }
                         </div>
                     </div>
                     <div class="flex-row mt-16">
-                        <a class="btn secondary" href="/api/work/@View.Project/@View.Intake/design-file">↓ 下載工程師確認版（@docName）</a>
+                        <a class="btn secondary" href="/api/work/@View.Project/@View.Intake/design-file">↓ 下載完整開發設計文件（@docName）</a>
                         <form method="post" action="/work-actions/begin-development" class="m-0">
                             <AntiforgeryToken />
                             <ContextFields Case="View" />
                             <button type="submit">開始開發（完成後進入上傳程式審查） →</button>
+                        </form>
+                        <form method="post" action="/work-actions/new-design-version" class="m-0">
+                            <AntiforgeryToken />
+                            <ContextFields Case="View" />
+                            <button type="submit" class="secondary">修改需求／重跑 AI（建立新設計版本，保留 v@(verNum) 不可變紀錄）</button>
                         </form>
                     </div>
                 </section>
@@ -528,45 +726,57 @@
             {
                 <section class="card">
                     <span class="step-kicker">步驟 4 / 4 · 最後確認</span>
-                    <h2>確認設計規格，取得開發文件</h2>
+                    <h2>確認設計規格，匯出完整開發設計文件</h2>
                     <div class="banner info">
                         <strong>開發前不需等待人工審核</strong>
-                        <p>由工程師確認這份設計規格後即可立即開始開發；等程式完成並提交後，再進行 AI 品質審查與授權人工核准。</p>
+                        <p>確認後系統將建立不可變設計基準並產出含 10 大章節與完整 SHA-256 來源追溯的 <code>開發設計-vN.md</code>，供開發與後續 AI 程式審查對照。</p>
                     </div>
+
+                    @if (AiReport is not null && !AiReport.IsCurrent)
+                    {
+                        <div class="banner amber">
+                            <strong>注意：需求、附件或補充回答已異動，先前 DGX AI 分析已過期</strong>
+                            <p>若希望新版開發設計文件納入最新流程圖與架構分析，建議先回步驟 2／3 重新執行 DGX AI 分析；直接確認則不會引用過期 AI 分析。</p>
+                        </div>
+                    }
 
                     <div class="provenance-grid">
                         <div class="provenance-card">
                             <strong>① 原始需求與附件</strong>
-                            <p>工程師輸入需求文字@(State.Documents.Length > 0 ? $" ＋ {State.Documents.Length} 份上傳文件（{string.Join("、", State.Documents.Select(d => d.FileName))}）" : "（未上傳附件）")。</p>
+                            <p>工程師需求文字@(State.Documents.Length > 0 ? $" ＋ {State.Documents.Length} 份上傳文件（{string.Join("、", State.Documents.Select(d => $"{d.FileName} v{d.Version}"))}）" : "（未上傳附件）")。</p>
                         </div>
-                        <div class="provenance-card">
-                            <strong>② 系統整理的設計草稿（非 AI）</strong>
-                            <p>由本機規則依需求與補充回答整理的初稿，經您在步驟 3 編修與選定模組。</p>
-                        </div>
-                        <div class="provenance-card @(AiReport is not null ? "ai-src" : "")">
-                            <strong>③ DGX AI 分析與模組化建議</strong>
-                            @if (AiReport is not null)
+                        <div class="provenance-card @(AiReport?.IsCurrent == true ? "ai-src" : "")">
+                            <strong>② DGX AI 流程圖與架構分析</strong>
+                            @if (AiReport is not null && AiReport.IsCurrent)
                             {
-                                <p>模型 <code>@AiReport.Report.ModelVersion</code> 於 @AiReport.Report.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm") 產出（獨立保存，非自動核准）。</p>
+                                <p>模型 <code>@AiReport.Report.ModelVersion</code> 於 @AiReport.Report.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm") 產出（對應最新輸入快照，將整合寫入匯出文件）。</p>
+                            }
+                            else if (AiReport is not null)
+                            {
+                                <p>先前分析已過期（輸入已變更），不會納入本版作為最新依據。</p>
                             }
                             else
                             {
-                                <p>尚未執行 DGX AI 分析（可隨時回步驟 2 執行）。</p>
+                                <p>尚未執行 DGX AI 分析（可回步驟 2 執行）。</p>
                             }
                         </div>
                         <div class="provenance-card">
-                            <strong>④ 確認後匯出檔：開發設計-v1.md</strong>
-                            <p>匯出工程師確認版本（彙整 ① 與 ②）；版本號 v1／v2 僅代表設計文件版次，不代表 AI 審核通過。</p>
+                            <strong>③ 工程師選定模組（@State.ProposalIds.Length 項）</strong>
+                            <p>@string.Join("、", View.Draft.Proposals.Where(p => State.ProposalIds.Contains(p.ProposalId)).Select(p => p.Responsibility))</p>
+                        </div>
+                        <div class="provenance-card">
+                            <strong>④ 確認後匯出不可變版本</strong>
+                            <p>產出 10 章節 <code>開發設計-v@(View.Draft.Versions.Count + 1).md</code>；既有已確認舊版永不覆寫。</p>
                         </div>
                     </div>
 
-                    <h3>工程師待確認之設計文件內容（系統整理草稿＋工程師編修）</h3>
+                    <h3>工程師編修之設計說明預覽</h3>
                     <pre>@State.DesignText</pre>
 
                     @if (State.PendingItems.Length > 0)
                     {
                         <div class="banner amber mt-16">
-                            <strong>以下待確認事項會隨規格一併保存（不阻擋開始開發）</strong>
+                            <strong>以下待確認事項會隨規格一併保存於第 9 節（不阻擋開始開發）</strong>
                             <ul class="bullet-list">
                                 @foreach (var item in State.PendingItems)
                                 {
@@ -583,13 +793,13 @@
                             <ContextFields Case="View" />
                             <label class="check-row">
                                 <input type="checkbox" name="confirmed" required />
-                                <span><strong>我已核對以上開發設計與待確認事項</strong>，將以此版作為開發與後續 AI 程式審查的對照依據（此為工程師開發前確認，不等於正式人工品質核准）。</span>
+                                <span><strong>我已核對以上開發設計、流程圖判讀與待確認事項</strong>，將以此版作為開發與後續 AI 程式審查的對照依據（此為工程師開發前確認，不等於正式人工品質核准）。</span>
                             </label>
                         </form>
                     }
                     else
                     {
-                        <div class="banner amber">目前身分（@WorkbenchLabels.Subject(Actor.Subject)）無法執行工程師確認；請切換為開發工程師。</div>
+                        <div class="banner amber">目前身分（@RoleStore.DisplayIdentity(Actor)）僅可檢視，不可執行工程師確認。</div>
                     }
                 </section>
 
@@ -609,7 +819,7 @@
                     <div class="step-footer-right">
                         @if (Mutable)
                         {
-                            <button type="submit" form="step4-confirm-form">確認設計並取得開發規格 →</button>
+                            <button type="submit" form="step4-confirm-form">確認設計並產生開發設計文件 →</button>
                         }
                     </div>
                 </div>
@@ -621,10 +831,11 @@
 @code {
     [Parameter, EditorRequired] public CaseDetails View { get; set; } = default!;
     [Parameter] public bool Mutable { get; set; }
+    [Parameter] public bool AiFailed { get; set; }
     private PreparationState? State;
     private AiAnalysisSnapshot? AiReport;
     private DesignFileProvenance? FileProvenance;
-    private static readonly string[] Names = ["需求與附件", "AI 分析與補充", "設計草稿與建議", "確認設計版本"];
+    private static readonly string[] Names = ["需求與附件", "補充與 AI 分析", "AI 設計與模組編修", "確認並下載文件"];
 
     protected override void OnParametersSet()
     {
@@ -642,13 +853,23 @@
         <button type="submit" class="secondary" disabled="@(!Mutable)">← 上一步</button>
     </form>;
 
-    private static string Status(PreparationDocument d) => d.Status switch
+    private static string Status(PreparationDocument d, AiAnalysisSnapshot? aiReport)
     {
-        "Uploaded" => "已上傳，待讀取",
-        "ReadSuccess" => "文字解析完成",
-        "ReadFailed" => "本機文字解析失敗，建議使用 DGX AI 或人工補充",
-        _ => d.ConfirmedBy is null ? "圖片／流程圖（可使用 DGX AI 視覺分析）" : "已補充人工說明"
-    };
+        var ext = Path.GetExtension(d.FileName).ToLowerInvariant();
+        if (ext is ".png" or ".jpg" or ".jpeg")
+            return aiReport?.IsCurrent == true && aiReport.Report.DesignBlueprint?.Flowchart.HasVisualInput == true
+                ? $"已完成 DGX Vision 判讀（{aiReport.Report.ModelVersion} · AI 推論，待核對）"
+                : "點陣圖片（待 DGX Vision 模型判讀）";
+        if (ext == ".svg")
+            return "SVG（未經點陣視覺判讀，建議轉 PNG/JPG 或人工說明）";
+        return d.Status switch
+        {
+            "Uploaded" => "已上傳，待讀取",
+            "ReadSuccess" => "文字解析完成",
+            "ReadFailed" => "本機文字解析失敗，建議重傳或人工補充",
+            _ => d.ConfirmedBy is null ? "僅擷取文字／含未辨識圖形（未視覺判讀）" : "已補充人工說明"
+        };
+    }
 
     private static string QuestionLabel(string id) => id switch
     {

@@ -3,6 +3,7 @@ namespace AI.SQG.Design.Contracts;
 
 public sealed record PreparationDocument(Guid Id,string FileName,int Version,string Digest,string Status,string Text,string[] Unrecognized,string Tool,string ToolVersion,string? HumanSummary,string? ConfirmedBy);
 public sealed record PreparationQuestion(string Id,string Prompt,string Reason,string Answer);
+public sealed record ProposedModuleInput(string Responsibility,string InterfaceContract,string ChangeReason,string ReusePotential,string NoSplitRationale,string Classification);
 public sealed record PreparationState(string SchemaVersion,string InputDigest,DateTimeOffset RecordedAt,bool ReadCompleted,
     PreparationDocument[] Documents,Dictionary<string,string> Answers,PreparationQuestion[] Questions,
     string DesignText,Guid[] ProposalIds,string ProposalDigest,bool Confirmed,string? ConfirmedBy,bool Ready,int Step,string Next)
@@ -11,8 +12,28 @@ public sealed record PreparationState(string SchemaVersion,string InputDigest,Da
     public string[] ApprovalBlockers {get;init;}=[];
     public string? EngineerAcknowledgedBy {get;init;}
     public DateTimeOffset? EngineerAcknowledgedAt {get;init;}
+    public string? AiProvider {get;init;}
+    public string? AiModelVersion {get;init;}
+    public string? AiInputDigest {get;init;}
+    public string? AiArtifactKey {get;init;}
+    public bool AiAnalysisCurrent {get;init;}
+    public bool HasVisualFlowchart {get;init;}
+    public string? FlowchartVisualStatus {get;init;}
 }
-public sealed record PreparationEdit(string Action,Dictionary<string,string>? Answers=null,Dictionary<string,string>? DocumentNotes=null,string? DesignText=null,Guid[]? ProposalIds=null,bool Confirm=false,int? Step=null,string[]? ReviewedDocuments=null);
+public sealed record PreparationEdit(string Action,Dictionary<string,string>? Answers=null,Dictionary<string,string>? DocumentNotes=null,string? DesignText=null,Guid[]? ProposalIds=null,bool Confirm=false,int? Step=null,string[]? ReviewedDocuments=null)
+{
+    public ProposedModuleInput[]? SeedModules {get;init;}
+    public string? AiProvider {get;init;}
+    public string? AiModelVersion {get;init;}
+    public string? AiInputDigest {get;init;}
+    public string? AiArtifactKey {get;init;}
+    public bool AiAnalysisCurrent {get;init;}
+    public bool HasVisualFlowchart {get;init;}
+    public string? FlowchartVisualStatus {get;init;}
+    public bool AllowLocalFallback {get;init;}
+    public Guid? ReplaceProposalId {get;init;}
+    public ProposedModuleInput? ReplacementModule {get;init;}
+}
 public interface IDesignPreparation
 {
     PreparationState Read(IDataSession session,Guid project,Guid intake);

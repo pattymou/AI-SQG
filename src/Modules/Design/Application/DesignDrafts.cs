@@ -120,29 +120,313 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             new("哪些部分先不要拆開","待人工確認",$"目前可確認的需求範圍僅為：{excerpt}","少量純資料轉換與同一步驟內的驗證先留在所屬工作中；未出現獨立變更、替換或重用需求前，不另拆專案或共用套件。"),
             new("外部介面與維護風險","待補證據",external.Length==0?"文字尚未提供外部系統或資料格式。":"文字明示："+string.Join('、',external),"確認輸入格式版本、逾時／斷線、權限與復原方式；介面透過可替換邊界隔離，不讓設備或供應商細節滲入核心。"),
             new("可重用能力","僅授權登錄目錄",capabilities.Length==0?"目前可見登錄目錄的文字比對沒有命中。":string.Join('\n',capabilities),"本次沒有查詢未授權或未登錄的Repository，也未執行企業語意搜尋；不能據此宣稱公司沒有相似功能。"),
-            new("建議流程與設計依據","人工審查準備",$"已保存{Artifacts(s,p,i).Count(a=>a.Kind!=ArtifactKind.AiOutput)}份需求／設計附件，依內容digest追蹤；未聲稱已解析PDF或圖片內容。","需求確認 → 工程師核對工作草案 → 獨立人工確認 → 取得凍結文件開發 → 提交程式 → 靜態初篩與人工品質確認 → 使用驗收 → 授權結案。")};
+            new("建議流程與設計依據","人工審查準備",$"已保存{Artifacts(s,p,i).Count(a=>a.Kind!=ArtifactKind.AiOutput)}份需求／設計附件，依內容digest追蹤；未聲稱已解析PDF或圖片內容。","需求確認 → 工程師核對工作草案 → 確認設計基準 → 取得凍結文件開發 → 提交程式 → 靜態初篩與人工品質確認 → 使用驗收 → 授權結案。")};
         return new("design-guidance/1.0",GuidanceDigest(s,p,i),"尚未啟用真實 AI 分析",proposals,sections,capabilities,"操作介面 → 本次需求核心 → 可變外部介面；各工作責任以人工確認的設計版本為準。",DateTimeOffset.UtcNow);
     }
+
     public DownloadedArtifact ExportApproved(IDataSession s,Guid p,Guid i,Guid baseline)
     {
         var rows=s.Query("SELECT b.design_version_id::text,b.design_digest,v.version::text,coalesce(b.confirmed_by,a.human_subject_id),coalesce(b.confirmed_at,a.decided_at)::text,b.baseline_kind FROM design.design_baseline b JOIN design.design_version v ON (v.project_id,v.id)=(b.project_id,b.design_version_id) LEFT JOIN governance.approval a ON (a.project_id,a.id)=(b.project_id,b.approval_id) WHERE b.project_id=$1::uuid AND b.id=$2::uuid AND v.intake_id=$3::uuid AND (b.baseline_kind='EngineerConfirmedDEV' OR a.decision='Approved')",p.ToString(),baseline.ToString(),i.ToString());
-        if(rows.Count!=1)throw new UnauthorizedAccessException("此案件沒有可取得的已確認設計版本。");var r=rows[0];var version=Guid.Parse(r[0]!);
-        var text=new StringBuilder($"# 開發設計依據 v{r[2]}\n\nDEV人工確認，非正式發布核准。\n\n設計基準：{baseline}\n\n設計摘要：{r[1]}\n\n確認者：{r[3]}，時間：{r[4]}\n\n## 需求文件\n\n");
-        foreach(var a in Artifacts(s,p,i,version).Where(a=>a.Kind==ArtifactKind.Requirement && a.Location.ObjectKey.EndsWith(".txt",StringComparison.OrdinalIgnoreCase)))text.AppendLine(Encoding.UTF8.GetString(ReadContent(p,a.Location,a.ContentDigest)));
-        if(r[5]=="EngineerConfirmedDEV")text.AppendLine("\nENGINEER-CONFIRMED DEV DESIGN: NOT COMPANY QUALITY APPROVAL.\n");
-        text.AppendLine("\n## 程式工作分工\n");foreach(var m in Proposals(s,p,i,version))text.AppendLine($"### {m.Responsibility}\n\n介面：{m.InterfaceContract}\n\n原因：{m.ChangeReason}\n\n重用：{m.ReusePotential}\n\n不拆分理由：{m.NoSplitRationale}\n");
-        var preparation=Artifacts(s,p,i,version).Where(a=>a.AuthorSubject=="LOCAL-GUIDED/1.0（非AI）")
-            .Select(a=>JsonSerializer.Deserialize<PreparationState>(ReadContent(p,a.Location,a.ContentDigest))!).Where(x=>x.Confirmed || x.EngineerAcknowledgedBy is not null).OrderByDescending(x=>x.RecordedAt).FirstOrDefault();
-        if(preparation is not null){
-            text.AppendLine("\n## 本版本確認的設計準備（不是AI分析）\n"+preparation.DesignText);
-            foreach(var answer in preparation.Answers)text.AppendLine($"\n補充回答 {answer.Key}：{answer.Value}");
-            text.AppendLine("\n## 待確認與文件讀取依據\n");
-            foreach(var pending in preparation.PendingItems)text.AppendLine("- "+pending);
-            foreach(var document in preparation.Documents)text.AppendLine($"- {document.FileName} v{document.Version}：{document.Status}；工具 {document.Tool} {document.ToolVersion}；SHA256 {document.Digest}。未辨識：{string.Join('；',document.Unrecognized)}");
+        if(rows.Count!=1)throw new UnauthorizedAccessException("此案件沒有可取得的已確認設計版本。");
+        var r=rows[0];var version=Guid.Parse(r[0]!);
+        var projectName=s.Query("SELECT name FROM catalog.project WHERE id=$1::uuid",p.ToString()).FirstOrDefault()?[0] ?? "開發案件";
+        var versionArtifacts=Artifacts(s,p,i,version);
+        var proposals=Proposals(s,p,i,version);
+        var preparation=versionArtifacts
+            .Where(a=>a.AuthorSubject=="LOCAL-GUIDED/1.0（非AI）")
+            .Select(a=>JsonSerializer.Deserialize<PreparationState>(ReadContent(p,a.Location,a.ContentDigest))!)
+            .Where(x=>x.Confirmed || x.EngineerAcknowledgedBy is not null)
+            .OrderByDescending(x=>x.RecordedAt)
+            .FirstOrDefault();
+
+        // Bind exact DGX-AI-DESIGN/1.0 artifact sealed inside this DesignVersion, rejecting stale AI reports.
+        var aiCandidates=versionArtifacts
+            .Where(a=>a.AuthorSubject=="DGX-AI-DESIGN/1.0")
+            .Select(a=>new { Artifact=a, Report=JsonSerializer.Deserialize<AiAnalysisReport>(ReadContent(p,a.Location,a.ContentDigest))! })
+            .OrderByDescending(x=>x.Report.CapturedAt)
+            .ToArray();
+
+        DesignArtifact? boundAiArtifact=null;
+        AiAnalysisReport? boundAiReport=null;
+        var aiWasStale=false;
+        if(preparation is not null && !string.IsNullOrWhiteSpace(preparation.AiInputDigest)) {
+            if(preparation.AiAnalysisCurrent) {
+                var matched=aiCandidates.FirstOrDefault(x=>x.Report.InputDigest==preparation.AiInputDigest);
+                if(matched is not null) { boundAiArtifact=matched.Artifact; boundAiReport=matched.Report; }
+            } else if(aiCandidates.Length>0) {
+                aiWasStale=true;
+            }
+        } else if(preparation is null || preparation.AiAnalysisCurrent) {
+            var latestAi=aiCandidates.FirstOrDefault();
+            if(latestAi is not null) { boundAiArtifact=latestAi.Artifact; boundAiReport=latestAi.Report; }
+        } else if(aiCandidates.Length>0) {
+            aiWasStale=true;
         }
-        text.AppendLine("\n## 開發後下一步\n\n完成開發後，提交原始碼ZIP或Git來源與完整Commit，附執行說明及測試紀錄。平台不執行未知程式。使用外部開發工具須依公司核准範圍，平台不自動外送內容。");
-        return new(Encoding.UTF8.GetBytes(text.ToString()),$"開發設計-v{r[2]}.md");
+
+        // Cross-check active (non-superseded) human requirement/attachment digests sealed in this DesignVersion against boundAiReport.InputItems.
+        // If any requirement or attachment was added/replaced AFTER the AI analysis without re-running DGX AI, reject the stale AI report.
+        if(boundAiReport is not null && boundAiReport.InputDigests is not null) {
+            var supersededIds=versionArtifacts.Where(a=>a.PreviousArtifactId is not null).Select(a=>a.PreviousArtifactId!.Value).ToHashSet();
+            var activeHumanDigests=versionArtifacts
+                .Where(a=>a.Kind!=ArtifactKind.AiOutput && !supersededIds.Contains(a.Id))
+                .Select(a=>a.ContentDigest)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var analyzedDigests=boundAiReport.InputDigests
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if(activeHumanDigests.Any(d=>!analyzedDigests.Contains(d))) {
+                aiWasStale=true;
+                boundAiReport=null;
+                boundAiArtifact=null;
+            }
+        }
+
+        var bp=boundAiReport?.DesignBlueprint;
+        var rawReq=versionArtifacts
+            .Where(a=>a.Kind==ArtifactKind.Requirement && a.Location.ObjectKey.EndsWith(".txt",StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(a=>a.Version)
+            .Select(a=>Encoding.UTF8.GetString(ReadContent(p,a.Location,a.ContentDigest)).Trim())
+            .FirstOrDefault() ?? CurrentText(s,p,i).Trim();
+
+        var sb=new StringBuilder();
+        sb.AppendLine($"# 開發設計文件 v{r[2]}｜{projectName}");
+        sb.AppendLine();
+        if(r[5]=="EngineerConfirmedDEV")
+            sb.AppendLine("> **ENGINEER-CONFIRMED DEV DESIGN: NOT COMPANY QUALITY APPROVAL.**（工程師開發前確認版，非正式人工品質核准或發布授權。）");
+        else
+            sb.AppendLine("> **DEV 設計基準版**（供開發與後續程式審查對照，非正式發布授權。）");
+        sb.AppendLine();
+
+        // 1. 需求摘要與使用情境
+        sb.AppendLine("## 1. 需求摘要與使用情境");
+        sb.AppendLine();
+        if(!string.IsNullOrWhiteSpace(bp?.RequirementSummary)) {
+            sb.AppendLine("### 需求目標摘要（AI 整理，工程師確認）");
+            sb.AppendLine(bp.RequirementSummary.Trim());
+            sb.AppendLine();
+        } else {
+            sb.AppendLine("### 工程師原始需求");
+            sb.AppendLine(rawReq);
+            sb.AppendLine();
+        }
+        if(!string.IsNullOrWhiteSpace(bp?.UserScenarios)) {
+            sb.AppendLine("### 使用角色與操作情境");
+            sb.AppendLine(bp.UserScenarios.Trim());
+            sb.AppendLine();
+        }
+        if(preparation is not null && preparation.Answers.Count>0) {
+            sb.AppendLine("### 工程師補充說明（人工輸入）");
+            foreach(var ans in preparation.Answers.OrderBy(k=>k.Key,StringComparer.Ordinal))
+                sb.AppendLine($"- **{AnswerLabel(ans.Key)}**：{ans.Value}");
+            sb.AppendLine();
+        }
+        if(!string.IsNullOrWhiteSpace(bp?.RequirementSummary)) {
+            sb.AppendLine("<details>");
+            sb.AppendLine("<summary>原始需求文字存證（工程師輸入）</summary>");
+            sb.AppendLine();
+            sb.AppendLine(rawReq);
+            sb.AppendLine("</details>");
+            sb.AppendLine();
+        }
+
+        // 2. 流程圖 AI 判讀結果
+        sb.AppendLine("## 2. 流程圖 AI 判讀結果");
+        sb.AppendLine();
+        if(aiWasStale) {
+            sb.AppendLine("> **注意**：需求、附件或補充資料在先前 AI 分析後已變更，舊版 AI 分析已過期且未作為本版設計依據。");
+            sb.AppendLine();
+        } else if(bp?.Flowchart is { } fc && fc.HasVisualInput) {
+            sb.AppendLine($"> 來源：DGX Vision 模型 `{boundAiReport!.ModelVersion}` 視覺推論（**Certainty: `Inferred`**，非自動核准；辨識不清項目列於下方待確認）。");
+            sb.AppendLine();
+            AppendBulletSection(sb,"流程節點與名稱",fc.Nodes);
+            AppendBulletSection(sb,"箭頭與執行順序",fc.ExecutionSequence);
+            AppendBulletSection(sb,"判斷條件與分支",fc.DecisionBranches);
+            AppendBulletSection(sb,"輸入與輸出",fc.InputsAndOutputs);
+            AppendBulletSection(sb,"外部系統交互",fc.ExternalInteractions);
+            AppendBulletSection(sb,"異常與缺漏流程",fc.MissingOrExceptionPaths);
+            AppendBulletSection(sb,"可簡化的操作步驟",fc.SimplificationOpportunities);
+            AppendBulletSection(sb,"辨識不清楚或待工程師核對項目",fc.UnclearItems);
+        } else if(boundAiReport is not null && boundAiReport.Observations.Any(o=>o.Topic.Contains("流程圖") || o.Topic.Contains("視覺"))) {
+            sb.AppendLine($"> 來源：DGX 模型 `{boundAiReport.ModelVersion}` 觀察紀錄（**Certainty: `Inferred`**）。");
+            sb.AppendLine();
+            foreach(var obs in boundAiReport.Observations.Where(o=>o.Topic.Contains("流程圖") || o.Topic.Contains("視覺"))) {
+                sb.AppendLine($"- **{obs.Topic}**（{obs.Certainty}）：{obs.Conclusion}");
+                sb.AppendLine($"  - 建議：{obs.Improvement}");
+            }
+            sb.AppendLine();
+        } else {
+            var visualNotes=preparation?.Documents.Where(d=>Path.GetExtension(d.FileName).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".svg" or ".pdf" or ".docx").ToArray() ?? [];
+            if(visualNotes.Length>0) {
+                sb.AppendLine("本版未包含對應最新輸入之 DGX Vision 點陣流程圖視覺判讀結果；SVG／PDF／DOCX 附件未假稱完成視覺判讀，僅記錄以下本機解析／人工轉述狀態：");
+                foreach(var d in visualNotes)
+                    sb.AppendLine($"- `{d.FileName}` (v{d.Version})：{d.Status}"+(string.IsNullOrWhiteSpace(d.HumanSummary)?"":"；人工補充："+d.HumanSummary));
+            } else {
+                sb.AppendLine("本案未上傳 PNG/JPG 流程圖圖片，無視覺流程圖判讀結果。");
+            }
+            sb.AppendLine();
+        }
+
+        // 3. 建議業務流程與操作簡化
+        sb.AppendLine("## 3. 建議業務流程與操作簡化");
+        sb.AppendLine();
+        if(!string.IsNullOrWhiteSpace(bp?.ProposedWorkflowAndSimplification)) {
+            sb.AppendLine(bp.ProposedWorkflowAndSimplification.Trim());
+        } else if(boundAiReport is not null) {
+            var wfObs=boundAiReport.Observations.Where(o=>o.Topic.Contains("流程") || o.Topic.Contains("簡化") || o.Topic.Contains("需求")).ToArray();
+            if(wfObs.Length>0)
+                foreach(var o in wfObs) sb.AppendLine($"- **{o.Topic}**：{o.Conclusion}（建議：{o.Improvement}）");
+            else
+                sb.AppendLine("請依第 4 節工程師編修設計與第 5 節確認模組實作單次提交、可追溯結果之業務流程。");
+        } else {
+            sb.AppendLine("未執行 DGX AI 流程分析；請依第 4 節工程師編修內容實作，避免跨畫面重複輸入。");
+        }
+        sb.AppendLine();
+
+        // 4. 系統架構與資料流
+        sb.AppendLine("## 4. 系統架構與資料流");
+        sb.AppendLine();
+        var aiArch=bp?.SystemArchitectureAndDataFlow?.Trim() ?? "";
+        var engDesign=preparation?.DesignText?.Trim() ?? "";
+        if(!string.IsNullOrWhiteSpace(aiArch) && !engDesign.Contains(aiArch,StringComparison.Ordinal)) {
+            sb.AppendLine("### DGX AI 架構與資料流建議（AI 輔助，經工程師確認）");
+            sb.AppendLine(aiArch);
+            sb.AppendLine();
+        }
+        if(!string.IsNullOrWhiteSpace(engDesign)) {
+            sb.AppendLine("### 工程師確認與編修之架構及設計說明");
+            sb.AppendLine(engDesign);
+            sb.AppendLine();
+        }
+
+        // 5. 模組職責、介面與相依關係
+        sb.AppendLine("## 5. 模組職責、介面與相依關係");
+        sb.AppendLine();
+        var aiModByName=(bp?.SuggestedModules ?? []).ToDictionary(m=>m.Name,StringComparer.OrdinalIgnoreCase);
+        for(var idx=0;idx<proposals.Count;idx++) {
+            var m=proposals[idx];
+            var clsLabel=m.ProposedClassification==ModuleClassification.SharedCandidate?"共用候選（尚未晉升正式共用）":"本案專用（Internal）";
+            sb.AppendLine($"### 5.{idx+1} {m.Responsibility}");
+            sb.AppendLine($"- **分類**：{clsLabel}");
+            sb.AppendLine($"- **輸入／輸出與介面契約**：{m.InterfaceContract}");
+            sb.AppendLine($"- **設計考量與相依關係**：{m.ChangeReason}");
+            if(aiModByName.TryGetValue(m.Responsibility,out var matchedMod) && !string.IsNullOrWhiteSpace(matchedMod.Dependencies))
+                sb.AppendLine($"- **模組相依方向（AI 建議）**：{matchedMod.Dependencies}");
+            sb.AppendLine($"- **拆分與不拆分邊界**：{m.NoSplitRationale}");
+            sb.AppendLine($"- **重用評估**：{m.ReusePotential}");
+            sb.AppendLine();
+        }
+
+        // 6. 重用及模組化評估
+        sb.AppendLine("## 6. 重用及模組化評估");
+        sb.AppendLine();
+        if(!string.IsNullOrWhiteSpace(bp?.ReuseAndModularityAssessment)) {
+            sb.AppendLine(bp.ReuseAndModularityAssessment.Trim());
+            sb.AppendLine();
+        }
+        sb.AppendLine("- **查證邊界聲明**：既有能力僅比對目前登入帳號具權限之 AI-SQG 已登錄目錄；未登錄或未查證之 CSIT／KM／企業既有 API 一律視為「未驗證」，不可假設可直接重用。");
+        sb.AppendLine();
+
+        // 7. 權限、安全與異常處理
+        sb.AppendLine("## 7. 權限、安全與異常處理");
+        sb.AppendLine();
+        if(!string.IsNullOrWhiteSpace(bp?.SecurityPermissionsAndErrors)) {
+            sb.AppendLine(bp.SecurityPermissionsAndErrors.Trim());
+        } else if(boundAiReport is not null) {
+            var secObs=boundAiReport.Observations.Where(o=>o.Topic.Contains("安全") || o.Topic.Contains("權限") || o.Topic.Contains("風險") || o.Topic.Contains("異常") || o.Topic.Contains("整合")).ToArray();
+            if(secObs.Length>0)
+                foreach(var o in secObs) sb.AppendLine($"- **{o.Topic}**（{o.Severity}／{o.Certainty}）：{o.Conclusion}；建議：{o.Improvement}");
+            else
+                sb.AppendLine("- 須於開發時落實輸入驗證、權限隔離、異常復原與稽核紀錄，嚴禁硬編碼帳密或跳過權限檢查。");
+        } else {
+            sb.AppendLine("- 須於開發時落實輸入驗證、權限隔離、異常復原與稽核紀錄，嚴禁硬編碼帳密或跳過權限檢查。");
+        }
+        sb.AppendLine();
+
+        // 8. 開發工作項目與驗收測試
+        sb.AppendLine("## 8. 開發工作項目與驗收測試");
+        sb.AppendLine();
+        if(bp?.DevelopmentTasks.Length>0)
+            AppendBulletSection(sb,"開發工作項目",bp.DevelopmentTasks);
+        else {
+            sb.AppendLine("### 開發工作項目");
+            foreach(var m in proposals) sb.AppendLine($"- 實作並驗證模組「{m.Responsibility}」之介面契約與錯誤處理。");
+            sb.AppendLine();
+        }
+        if(bp?.AcceptanceTests.Length>0)
+            AppendBulletSection(sb,"可執行測試與驗收條件",bp.AcceptanceTests);
+        else {
+            sb.AppendLine("### 可執行測試與驗收條件");
+            sb.AppendLine("- 正常流程測試：依第 1 節需求與第 5 節介面契約驗證端對端輸入與預期產出。");
+            sb.AppendLine("- 異常與權限測試：驗證無效輸入、缺漏欄位、未授權存取與外部介面失敗時之安全錯誤處理。");
+            sb.AppendLine();
+        }
+
+        // 9. 待確認風險與未取得的資料
+        sb.AppendLine("## 9. 待確認風險與未取得的資料");
+        sb.AppendLine();
+        var risks=new List<string>();
+        if(bp?.OpenQuestionsAndRisks.Length>0) risks.AddRange(bp.OpenQuestionsAndRisks);
+        if(preparation?.PendingItems.Length>0)
+            foreach(var pItem in preparation.PendingItems)
+                if(!risks.Any(x=>x.Equals(pItem,StringComparison.Ordinal))) risks.Add(pItem);
+        if(aiWasStale)
+            risks.Add("需求或附件異動後尚未重新執行 DGX AI 分析，確認前請重新核對差異。");
+        if(risks.Count==0)
+            sb.AppendLine("- 目前無額外系統標記缺項；開發完成送審前仍須由人工確認外部介面、資料格式與資安細節。");
+        else
+            foreach(var item in risks) sb.AppendLine($"- {item}");
+        sb.AppendLine();
+
+        // 10. AI 模型、輸入版本、來源及工程師確認紀錄
+        sb.AppendLine("## 10. AI 模型、輸入版本、來源及工程師確認紀錄");
+        sb.AppendLine();
+        sb.AppendLine($"- **設計版本**：v{r[2]}（Version ID: `{version}`）");
+        sb.AppendLine($"- **設計基準 ID**：`{baseline}`（類型：`{r[5]}`）");
+        sb.AppendLine($"- **設計快照摘要（SHA-256）**：`{r[1]}`");
+        sb.AppendLine($"- **確認者與時間**：`{r[3]}` · `{r[4]}`");
+        if(boundAiReport is not null && boundAiArtifact is not null) {
+            sb.AppendLine($"- **DGX AI 服務與模型**：`{boundAiReport.Provider}` / `{boundAiReport.ModelVersion}`");
+            sb.AppendLine($"- **DGX AI 分析時間**：`{boundAiReport.CapturedAt:O}`");
+            sb.AppendLine($"- **DGX AI 輸入快照摘要**：`{boundAiReport.InputDigest}`");
+            sb.AppendLine($"- **DGX AI 報告存證 SHA-256**：`{boundAiArtifact.ContentDigest}`");
+            sb.AppendLine($"- **流程圖視覺判讀狀態**：`{bp?.Flowchart.VisualStatus ?? (preparation?.FlowchartVisualStatus ?? "Analyzed")}`（僅供參考，非正式核准）");
+        } else {
+            sb.AppendLine($"- **DGX AI 分析狀態**：{(aiWasStale?"先前分析已因輸入異動而過期，本版未引用過期分析":"本版未引用 DGX AI 分析（純工程師輸入與本機整理）")}");
+        }
+        sb.AppendLine();
+        sb.AppendLine("### 來源文件與附件版本清冊");
+        if(preparation?.Documents.Length>0) {
+            foreach(var doc in preparation.Documents) {
+                var note=doc.Unrecognized.Length>0?string.Join("；",doc.Unrecognized):"無未辨識警告";
+                sb.AppendLine($"- `{doc.FileName}`（v{doc.Version}）｜狀態：`{doc.Status}`｜工具：{doc.Tool} {doc.ToolVersion}｜SHA-256：`{doc.Digest}`｜說明：{note}");
+            }
+        } else {
+            foreach(var a in versionArtifacts.Where(x=>x.Kind!=ArtifactKind.AiOutput))
+                sb.AppendLine($"- `{Path.GetFileName(a.Location.ObjectKey)}`（{a.Kind} v{a.Version}）｜SHA-256：`{a.ContentDigest}`");
+        }
+        sb.AppendLine();
+        sb.AppendLine("---");
+        sb.AppendLine("完成開發後，請提交受控原始碼 ZIP 或 Git 來源與完整 Commit，並附執行說明與自測紀錄進行 AI 程式碼品質審查與獨立人工核准。本平台不會自動部署正式環境。");
+        return new(Encoding.UTF8.GetBytes(sb.ToString()),$"開發設計-v{r[2]}.md");
     }
+
+    private static void AppendBulletSection(StringBuilder sb,string heading,string[] items)
+    {
+        if(items.Length==0)return;
+        sb.AppendLine($"### {heading}");
+        foreach(var item in items) sb.AppendLine($"- {item}");
+        sb.AppendLine();
+    }
+
+    private static string AnswerLabel(string id)=>id switch{
+        "users"=>"使用對象與情境",
+        "data"=>"資料來源與更新方式",
+        "features"=>"第一版核心功能",
+        "security"=>"權限與安全需求",
+        "integration"=>"外部系統與介面整合",
+        "acceptance"=>"成功範例與異常處理",
+        _=>id
+    };
+
     public Guid RecordAiAnalysis(IDataSession s,Guid project,Guid intake,string authorSubject,string digest,ArtifactLocation location)
     {
         authorization.Require(actor,WorkspaceAction.AuthorDraft);

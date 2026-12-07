@@ -71,7 +71,7 @@ else
 
     @if (View.Design.State is "Draft" or "ChangesRequested" or "EngineerConfirmed" or "AwaitingHuman")
     {
-        <GuidedDesign View="View.Design" Mutable="Mutable" />
+        <GuidedDesign View="View.Design" Mutable="Mutable" AiFailed="@(AiFailed == 1)" />
     }
     else
     {
@@ -132,7 +132,7 @@ else
                                 <span class="step-kicker">工程師確認的開發設計版本（v@(verNum)）</span>
                                 <h2 class="mb-4">@(View.Design.State is "Approved" or "Developing" ? $"開發設計文件已就緒（{docFile}）" : "設計版本重審中")</h2>
                                 <p class="m-0">
-                                    <code>@docFile</code> 為系統彙整「原始需求 ＋ 本機規則整理草稿 ＋ 工程師編修」經確認後匯出之開發依據（<strong>非 AI 直接生成</strong>；版本號 <code>v@(verNum)</code> 僅代表設計版次，不代表 AI 或公司審核通過）。
+                                    <code>@docFile</code> 為工程師確認後匯出之完整開發設計文件（整合需求、流程圖判讀、架構模組、測試條件與來源雜湊；版本號 <code>v@(verNum)</code> 僅代表設計版次，不代表正式品質核准）。
                                     @if (FileProvenance?.HasRealAiDesign == true)
                                     {
                                         <span> 本案另已留存 DGX AI 設計分析紀錄。</span>
@@ -652,6 +652,7 @@ else
     [Parameter] public Guid ProjectId { get; set; }
     [Parameter] public Guid IntakeId { get; set; }
     [SupplyParameterFromQuery(Name = "notice")] public string? Notice { get; set; }
+    [SupplyParameterFromQuery(Name = "aiFailed")] public int? AiFailed { get; set; }
 
     private DevelopmentView? View;
     private DesignFileProvenance? FileProvenance;
