@@ -6,6 +6,7 @@
 @inject ICurrentActor Actor
 @inject IdentityRoleStore RoleStore
 @inject IAiAnalysis Ai
+@inject ISharedIdentityProvider SharedIdentity
 @inject WorkbenchCaseIndex CaseIndex
 
 <a class="back-link" href="/">← 返回工作台</a>
@@ -22,9 +23,17 @@ else if (View is null)
 {
     <section class="card">
         <h1>無法存取此案件</h1>
-        <p>請確認目前登入的角色具備此案件權限，或返回工作台查看其他案件。</p>
-        <a class="btn" href="/">返回工作台</a>
-        <a class="btn secondary" href="/dev">切換角色</a>
+        @if (SharedIdentity.Status.IsConfigured)
+        {
+            <p>此案件僅限原建立工程師或具正式指派資格的獨立審核人員存取，您目前的帳號無權檢視此案件。</p>
+            <a class="btn" href="/">返回工作台</a>
+        }
+        else
+        {
+            <p>請確認目前登入的角色具備此案件權限，或返回工作台查看其他案件。</p>
+            <a class="btn" href="/">返回工作台</a>
+            <a class="btn secondary" href="/dev">切換角色</a>
+        }
     </section>
 }
 else
@@ -200,10 +209,13 @@ else
                 {
                     <div class="card">
                         <div class="banner amber">
-                            <strong>目前角色為「@WorkbenchLabels.Subject(Actor.Subject)」</strong>
-                            <p>上傳或重新提交程式碼需由「一般工程師」執行。</p>
+                            <strong>目前身分為「@RoleStore.DisplayIdentity(Actor)」</strong>
+                            <p>上傳或重新提交程式碼僅限此案件的原建立工程師操作。</p>
                         </div>
-                        <a class="btn secondary" href="/dev">切換角色</a>
+                        @if (!SharedIdentity.Status.IsConfigured)
+                        {
+                            <a class="btn secondary" href="/dev">切換角色</a>
+                        }
                     </div>
                 }
             }
@@ -457,7 +469,7 @@ else
                             <strong>@(View.AcceptanceApproval is not null ? "已完成 RD 使用驗收通過紀錄" : "等待「RD 使用驗收者」執行驗收")</strong>
                             <p>@(View.AcceptanceApproval is not null ? "可前往最後一步「授權人工結案」。" : "為保持獨立性，開發工程師與品質審核者不可代為驗收。")</p>
                         </div>
-                        @if (View.AcceptanceApproval is null)
+                        @if (View.AcceptanceApproval is null && !SharedIdentity.Status.IsConfigured)
                         {
                             <a class="btn secondary" href="/dev">切換為 RD 使用驗收者 →</a>
                         }
@@ -509,7 +521,10 @@ else
                             <strong>等待「結案授權者」進行最終人工核准</strong>
                             <p>先前的開發者與品質審核者不可自行最終結案。</p>
                         </div>
-                        <a class="btn secondary" href="/dev">切換為結案授權者 →</a>
+                        @if (!SharedIdentity.Status.IsConfigured)
+                        {
+                            <a class="btn secondary" href="/dev">切換為結案授權者 →</a>
+                        }
                     }
                 </section>
             }

@@ -3,6 +3,7 @@
 @inject WorkbenchCaseIndex CaseIndex
 @inject ICurrentActor Actor
 @inject IdentityRoleStore RoleStore
+@inject AI.SQG.Adapters.Abstractions.ISharedIdentityProvider SharedIdentity
 
 <div class="page-head">
     <div>
@@ -71,7 +72,7 @@
             @if (WaitingCases.Count == 0)
             {
                 <h2>目前輪到我處理（0 筆）</h2>
-                <p class="m-0">目前沒有等待「@WorkbenchLabels.Subject(Actor.Subject)」執行的案件。</p>
+                <p class="m-0">目前沒有等待「@RoleStore.DisplayIdentity(Actor)」執行的案件。</p>
             }
             else if (WaitingCases.Count <= 6)
             {
@@ -98,7 +99,7 @@
             {
                 <a class="btn" href="/work/new">建立新開發案件 →</a>
             }
-            else
+            else if (!SharedIdentity.Status.IsConfigured)
             {
                 <a class="btn secondary" href="/dev">切換其他身分</a>
             }

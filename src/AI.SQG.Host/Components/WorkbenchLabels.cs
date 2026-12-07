@@ -10,6 +10,7 @@ public static class WorkbenchLabels
         "dev-reviewer" => "品質審核者",
         "dev-acceptance" => "RD 使用驗收者",
         "dev-release" => "結案授權者",
+        var s when !string.IsNullOrEmpty(s) && s.StartsWith("csit:", StringComparison.Ordinal) => "已驗證員工",
         _ => "唯讀觀察者"
     };
 
@@ -19,6 +20,7 @@ public static class WorkbenchLabels
         "dev-reviewer" => "審核者",
         "dev-acceptance" => "RD 驗收",
         "dev-release" => "結案授權",
+        var s when !string.IsNullOrEmpty(s) && s.StartsWith("csit:", StringComparison.Ordinal) => "員工",
         _ => "觀察者"
     };
 

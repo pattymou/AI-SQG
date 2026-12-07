@@ -3,6 +3,7 @@
 @inject WorkbenchCaseIndex CaseIndex
 @inject ICurrentActor Actor
 @inject IdentityRoleStore RoleStore
+@inject AI.SQG.Adapters.Abstractions.ISharedIdentityProvider SharedIdentity
 
 <a class="back-link" href="/">← 返回工作台</a>
 <div class="page-head">
@@ -17,8 +18,8 @@
 @if (!RoleStore.IsEngineerActor(Actor))
 {
     <div class="banner amber">
-        <strong>目前身分為「@WorkbenchLabels.Subject(Actor.Subject)」</strong>
-        <p>上傳或重新提交程式碼需以「一般工程師」身分執行；<a href="/dev">點此切換身分</a>。</p>
+        <strong>目前身分為「@RoleStore.DisplayIdentity(Actor)」</strong>
+        <p>上傳或重新提交程式碼僅限原建立工程師帳號執行。@if (!SharedIdentity.Status.IsConfigured) { <text> <a href="/dev">點此切換身分</a>。</text> }</p>
     </div>
 }
 
@@ -91,7 +92,10 @@
 
     protected override void OnParametersSet()
     {
-        var working = CaseIndex.ListAll().Where(x => !x.IsTestData && !x.Card.Closed).ToList();
+        var allWorking = CaseIndex.ListAll().Where(x => !x.IsTestData && !x.Card.Closed);
+        var working = Actor.Subject.StartsWith("csit:", StringComparison.Ordinal)
+            ? allWorking.Where(x => string.Equals(x.Card.Owner, Actor.Subject, StringComparison.OrdinalIgnoreCase)).ToList()
+            : allWorking.ToList();
         ReadyCases = working.Where(x => x.Card.Progress is "開發中" or "程式需要修正" or "程式資料待補充").ToList();
         DesignCases = working.Where(x => x.StageTab is "intake" or "design").ToList();
     }

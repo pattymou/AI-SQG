@@ -29,7 +29,7 @@
     </div>
 
     <div class="wizard-page" data-wizard-step="@State.Step">
-        @if (View.State == "AwaitingHuman" && RoleStore.IsEngineerActor(Actor))
+        @if (View.State == "AwaitingHuman" && RoleStore.IsCaseAuthor(Actor, View.Draft.Submitter))
         {
             <div class="banner amber">
                 <strong>此案件為舊版待審設計案件</strong>

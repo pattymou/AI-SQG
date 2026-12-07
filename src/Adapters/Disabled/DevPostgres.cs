@@ -15,6 +15,7 @@ public sealed class DevPostgres : IDataSessions
     private readonly string finalReturnMigration;
     private readonly string uniqueBasisMigration;
     private readonly string withdrawMigration;
+    private readonly string rlsIsolationMigration;
     public sealed record Login(string Role, string Password);
     public DevPostgres(string root, bool isDevelopment)
     {
@@ -30,6 +31,8 @@ public sealed class DevPostgres : IDataSessions
         withdrawMigration="AI-SQG DEV wizard008 "+Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
             File.ReadAllText(Path.Combine(root,"database/wizard-dev-008.sql")).Replace("\r\n","\n"))))+"|009 "+Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
             File.ReadAllText(Path.Combine(root,"database/wizard-dev-009.sql")).Replace("\r\n","\n"))));
+        rlsIsolationMigration="AI-SQG DEV identity011 "+Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+            File.ReadAllText(Path.Combine(root,"database/identity-dev-011.sql")).Replace("\r\n","\n"))));
         logins = JsonSerializer.Deserialize<Dictionary<string, Login>>(Unprotect(File.ReadAllBytes(
             Path.Combine(root,"artifacts/local-secrets/postgres-dev/phase1-logins.dpapi"))))
             ?? throw new InvalidOperationException("DEV credentials unavailable.");
@@ -53,10 +56,10 @@ public sealed class DevPostgres : IDataSessions
         if (verifiedSubject == "role-admin")
         {
             if (roleAdminLogin is null) throw new InvalidOperationException("identity-role-admin DPAPI 憑證尚未就緒。");
-            return new Session(roleAdminLogin, wizardMigration, finalReturnMigration, uniqueBasisMigration, withdrawMigration, null, checkMigrations: false);
+            return new Session(roleAdminLogin, wizardMigration, finalReturnMigration, uniqueBasisMigration, withdrawMigration, rlsIsolationMigration, null, checkMigrations: false);
         }
         if (logins.TryGetValue(verifiedSubject, out var login))
-            return new Session(login, wizardMigration, finalReturnMigration, uniqueBasisMigration, withdrawMigration, null, checkMigrations: true);
+            return new Session(login, wizardMigration, finalReturnMigration, uniqueBasisMigration, withdrawMigration, rlsIsolationMigration, null, checkMigrations: true);
         if (verifiedSubject.StartsWith("csit:", StringComparison.Ordinal) && verifiedSubject.Length <= 125)
         {
             var opKey = WorkspaceOperationContext.Current switch
@@ -67,7 +70,7 @@ public sealed class DevPostgres : IDataSessions
                 WorkspaceAction.CloseCase => "dev-release",
                 _ => "dev-observer"
             };
-            return new Session(logins[opKey], wizardMigration, finalReturnMigration, uniqueBasisMigration, withdrawMigration, verifiedSubject, checkMigrations: true);
+            return new Session(logins[opKey], wizardMigration, finalReturnMigration, uniqueBasisMigration, withdrawMigration, rlsIsolationMigration, verifiedSubject, checkMigrations: true);
         }
         throw new UnauthorizedAccessException("請先登入系統。");
     }
@@ -87,7 +90,7 @@ public sealed class DevPostgres : IDataSessions
     private sealed class Session : IDataSession
     {
         private nint connection;
-        public Session(Login login,string wizardMigration,string finalReturnMigration,string uniqueBasisMigration,string withdrawMigration,string? verifiedSubject=null,bool checkMigrations=true)
+        public Session(Login login,string wizardMigration,string finalReturnMigration,string uniqueBasisMigration,string withdrawMigration,string rlsIsolationMigration,string? verifiedSubject=null,bool checkMigrations=true)
         {
             using var keys=new Utf8Array(["host","port","dbname","user","password","connect_timeout","application_name",null]);
             using var values=new Utf8Array(["127.0.0.1","5432","ai_sqg_phase1_dev",login.Role,login.Password,"5","AI-SQG-Phase1-DEV",null]);
@@ -110,6 +113,8 @@ public sealed class DevPostgres : IDataSessions
                         throw new InvalidOperationException("DEV unique engineering basis migration has not been verified.");
                     if(Query("SELECT col_description('design.design_baseline'::regclass,attnum) FROM pg_attribute WHERE attrelid='design.design_baseline'::regclass AND attname='confirmed_at'")[0][0]!=withdrawMigration)
                         throw new InvalidOperationException("DEV pending design transition migration has not been verified.");
+                    if(Query("SELECT obj_description(to_regclass('governance.project_membership'),'pg_class')")[0][0]!=rlsIsolationMigration)
+                        throw new InvalidOperationException("DEV per-subject RLS isolation migration has not been verified.");
                 }
                 if (!string.IsNullOrWhiteSpace(verifiedSubject))
                     Query("SELECT set_config('ai_sqg.verified_subject', $1, true)", verifiedSubject);

@@ -563,12 +563,94 @@ Check("Security: account named admin without formal Admin claim is NOT admin", (
     Assert(u.Account == "admin" && !u.IsSharedIdentityAdmin);
     Reject<UnauthorizedAccessException>(() => IdentityRolePolicy.ValidateGrant("csit:u-target", IdentityRole.QualityReviewer, [], u.SubjectId, u.IsSharedIdentityAdmin));
 });
+Check("Security: self-review is blocked across all gates even when author holds review roles", () => {
+    const string author = "csit:emp-author-01";
+    const string reviewer = "csit:emp-reviewer-02";
+    const string acceptor = "csit:emp-rd-03";
+    const string releaser = "csit:emp-release-04";
+    // Author holding QualityReviewer/RdAcceptance/ReleaseApprover STILL cannot self-approve any gate
+    Assert(!IdentityRolePolicy.CanApprove(author, [IdentityRole.QualityReviewer], author, ApprovalPurpose.DesignBaseline, []));
+    Assert(!IdentityRolePolicy.CanApprove(author, [IdentityRole.QualityReviewer], author, ApprovalPurpose.Gate2, []));
+    Assert(!IdentityRolePolicy.CanApprove(author, [IdentityRole.RdAcceptance], author, ApprovalPurpose.Gate3, []));
+    Assert(!IdentityRolePolicy.CanApprove(author, [IdentityRole.ReleaseApprover], author, ApprovalPurpose.FinalRelease, []));
+    // Unauthorized second employee cannot approve
+    Assert(!IdentityRolePolicy.CanApprove("csit:emp-unauth-99", [], author, ApprovalPurpose.Gate2, []));
+    // Independent authorized reviewers succeed only for their assigned gate and SoD
+    Assert(IdentityRolePolicy.CanApprove(reviewer, [IdentityRole.QualityReviewer], author, ApprovalPurpose.Gate2, []));
+    Assert(!IdentityRolePolicy.CanApprove(reviewer, [IdentityRole.QualityReviewer], author, ApprovalPurpose.Gate3, []));
+    Assert(IdentityRolePolicy.CanApprove(acceptor, [IdentityRole.RdAcceptance], author, ApprovalPurpose.Gate3, [reviewer]));
+    Assert(IdentityRolePolicy.CanApprove(releaser, [IdentityRole.ReleaseApprover], author, ApprovalPurpose.FinalRelease, [reviewer, acceptor]));
+    Assert(!IdentityRolePolicy.CanApprove(releaser, [IdentityRole.ReleaseApprover], author, ApprovalPurpose.FinalRelease, [releaser]));
+});
+Check("WorkspaceOperationContext tracks operation scope without collapsing Read to AuthorDraft", () => {
+    WorkspaceOperationContext.Set(WorkspaceAction.Read);
+    Assert(WorkspaceOperationContext.Current == WorkspaceAction.Read);
+    WorkspaceOperationContext.Set(WorkspaceAction.AuthorDraft);
+    Assert(WorkspaceOperationContext.Current == WorkspaceAction.AuthorDraft);
+    WorkspaceOperationContext.Set(WorkspaceAction.ReviewGate1);
+    Assert(WorkspaceOperationContext.Current == WorkspaceAction.ReviewGate1);
+});
 
 var failed = 0;
 foreach (var check in checks)
 {
     try { await check.Run(); Console.WriteLine("PASS " + check.Name); }
     catch (Exception ex) { failed++; Console.WriteLine("FAIL " + check.Name + ": " + ex.Message); }
+}
+if (args.Length >= 2 && args[0] == "--live-rls-probe")
+{
+    var liveRoot = Path.GetFullPath(args[1]);
+    var db = new DevPostgres(liveRoot, true);
+    // 1) Legacy dev-observer (no verified_subject) must NOT see any csit:* projects (only explicit db:ai_sqg_p1_observer fixtures)
+    using (var obs = db.Open("dev-observer"))
+    {
+        var csitLeaks = obs.Query("SELECT p.id::text FROM catalog.project p JOIN governance.project_membership m ON m.project_id=p.id WHERE m.subject_id LIKE 'csit:%'");
+        Assert(csitLeaks.Count == 0);
+    }
+    // 2) Verify every backfilled csit:* ProjectOwner can read own project via WorkspaceAction.Read (mapped to ai_sqg_p1_observer + verified_subject),
+    //    cannot self-review via ReviewGate1 (ai_sqg_p1_reviewer), and unauthorized csit:* employee gets 0 rows on Read & AuthorDraft!
+    string? firstOwner = null;
+    string? firstProj = null;
+    using (var adminRole = db.Open("role-admin"))
+    {
+        var verified = adminRole.Query("SELECT subject_id FROM governance.verified_identity WHERE is_active=true ORDER BY last_seen_at DESC");
+        Assert(verified.Count >= 1);
+        foreach (var v in verified)
+        {
+            var sub = v[0]!;
+            WorkspaceOperationContext.Set(WorkspaceAction.Read);
+            using var rs = db.Open(sub);
+            var ownProjects = rs.Query("SELECT id::text, name FROM catalog.project ORDER BY id");
+            if (ownProjects.Count > 0 && firstOwner is null)
+            {
+                firstOwner = sub;
+                firstProj = ownProjects[0][0]!;
+            }
+            // Cross-check: owner cannot access own project under ReviewGate1 (self-review forbidden at RLS!)
+            if (ownProjects.Count > 0)
+            {
+                var pid = ownProjects[0][0]!;
+                WorkspaceOperationContext.Set(WorkspaceAction.ReviewGate1);
+                using var revSelf = db.Open(sub);
+                var selfRows = revSelf.Query("SELECT id::text FROM catalog.project WHERE id=$1::uuid", pid);
+                Assert(selfRows.Count == 0);
+            }
+        }
+    }
+    Assert(firstOwner is not null && firstProj is not null);
+    const string unauthEmp = "csit:probe-unauth-emp-9999";
+    WorkspaceOperationContext.Set(WorkspaceAction.Read);
+    using (var unauthRead = db.Open(unauthEmp))
+    {
+        Assert(unauthRead.Query("SELECT id::text FROM catalog.project WHERE id=$1::uuid", firstProj!).Count == 0);
+    }
+    WorkspaceOperationContext.Set(WorkspaceAction.AuthorDraft);
+    using (var unauthWrite = db.Open(unauthEmp))
+    {
+        Assert(unauthWrite.Query("SELECT id::text FROM catalog.project WHERE id=$1::uuid", firstProj!).Count == 0);
+    }
+    Console.WriteLine($"PASS Live C# DevPostgres + PostgreSQL RLS probe: owner={firstOwner} read project={firstProj} via WorkspaceAction.Read(observer); legacy observer=0; unauth emp=0 (read & write); self-review=0.");
+    return 0;
 }
 if (args.Length >= 1 && args[0] == "--live-oidc-probe")
 {

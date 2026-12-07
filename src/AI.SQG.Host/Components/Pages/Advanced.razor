@@ -1,6 +1,7 @@
 @page "/advanced"
 @attribute [Authorize]
 @inject ProjectCatalog Catalog
+@inject AI.SQG.Adapters.Abstractions.ISharedIdentityProvider SharedIdentity
 
 <a class="back-link" href="/">← 返回工作台</a>
 <div class="page-head">
@@ -9,7 +10,10 @@
         <h1>專案目錄與審核管理</h1>
         <p>供維護專案設定、既有軟體能力目錄及進階查閱使用；一般開發與程式審查請直接由工作台操作。</p>
     </div>
-    <a class="btn secondary" href="/dev">切換測試身分</a>
+    @if (!SharedIdentity.Status.IsConfigured)
+    {
+        <a class="btn secondary" href="/dev">切換測試身分</a>
+    }
 </div>
 
 <section class="card">

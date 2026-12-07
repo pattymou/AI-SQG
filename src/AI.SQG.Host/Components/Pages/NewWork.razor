@@ -2,6 +2,7 @@
 @attribute [Authorize]
 @inject ICurrentActor Actor
 @inject IdentityRoleStore RoleStore
+@inject AI.SQG.Adapters.Abstractions.ISharedIdentityProvider SharedIdentity
 @inject Microsoft.AspNetCore.Http.IHttpContextAccessor HttpContextAccessor
 
 <a class="back-link" href="/">← 返回工作台</a>
@@ -22,10 +23,13 @@
 {
     <div class="card">
         <div class="banner amber">
-            <strong>目前身分為「@WorkbenchLabels.Subject(Actor.Subject)」</strong>
-            <p>建立新開發案件需要由「一般工程師」角色操作。</p>
+            <strong>目前身分為「@RoleStore.DisplayIdentity(Actor)」</strong>
+            <p>建立新開發案件需要由具開發權限的工程師帳號操作。</p>
         </div>
-        <a class="btn" href="/dev">切換為一般工程師 →</a>
+        @if (!SharedIdentity.Status.IsConfigured)
+        {
+            <a class="btn" href="/dev">切換為一般工程師 →</a>
+        }
         <a class="btn secondary" href="/">返回工作台</a>
     </div>
 }

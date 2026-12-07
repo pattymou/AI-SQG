@@ -211,10 +211,11 @@ public sealed class WorkbenchCaseIndex(
 
     public void DeleteCase(Guid projectId, Guid intakeId)
     {
-        var subject = authorization.Require(actor, WorkspaceAction.AuthorDraft);
+        authorization.Require(actor, WorkspaceAction.AuthorDraft);
         var item = ListAll().FirstOrDefault(x => x.Card.Project == projectId && x.Card.Intake == intakeId);
         if (item is null)
             throw new InvalidOperationException("找不到此案件或案件已刪除。");
+        var subject = authorization.Require(actor, WorkspaceAction.AuthorDraft);
         if (!item.CanDelete(subject))
             throw new UnauthorizedAccessException("此案件已進入人工審核或已結案，依治理規範不可刪除。");
 

@@ -256,7 +256,7 @@ app.MapPost("/dev/sign-in",async(HttpContext c,ISharedIdentityProvider sid)=>{
     var principal=new ClaimsPrincipal(new ClaimsIdentity([new(ClaimTypes.NameIdentifier,subject),new(ClaimTypes.Name,subject),new("identity_mode","DEV-TEST","AI-SQG-DEV")],"AI-SQG-DEV-TEST"));
     await c.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme,principal);return Results.Redirect("/");
 });
-app.MapPost("/dev/sign-out",async(HttpContext c)=>{await c.SignOutAsync();return Results.Redirect("/dev");}).RequireAuthorization();
+app.MapPost("/dev/sign-out",async(HttpContext c,ISharedIdentityProvider sid)=>{await c.SignOutAsync();return Results.Redirect(sid.Status.IsConfigured?"/login":"/dev");}).RequireAuthorization();
 var api=app.MapGroup("/api").RequireAuthorization();
 api.MapGet("/ai/status",(IAiAnalysis ai)=>ai.Availability);
 api.MapGet("/context",(HttpContext c,ICurrentActor actor,IWorkspaceAuthorization auth,IAntiforgery anti)=>Results.Ok(new{subject=auth.Require(actor,WorkspaceAction.Read),isTestIdentity=actor.Principal.FindFirst("identity_mode")?.Value!="SHARED-IDENTITY-OIDC",csrf=anti.GetAndStoreTokens(c).RequestToken}));
