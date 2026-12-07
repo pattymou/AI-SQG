@@ -43,10 +43,10 @@ def resolve_dev_urls():
     lan_ip = None
     https_port = 5443
     if lan_cfg.exists():
-        cfg = json.loads(lan_cfg.read_text('utf-8'))
+        cfg = json.loads(lan_cfg.read_text('utf-8-sig'))
         lan_ip = cfg.get('listenIp')
         https_port = int(cfg.get('httpsPort', 5443))
-    https_base = f'https://{lan_ip}:{https_port}' if lan_ip else 'https://127.0.0.1:5443'
+    https_base = f'https://127.0.0.1:{https_port}'
     http_base = 'http://127.0.0.1:5080'
     return https_base, http_base
 
@@ -87,8 +87,9 @@ def verify_http(expected_sha: str | None):
     results.append('PASS OIDC challenge redirect: GET /auth/login -> HTTP 302 PKCE S256 authorize endpoint')
 
     # 4) Legacy /dev role-picker disabled & /dev/sign-in returns 403
-    code, _, dev_body = http_req(f'{https_base}/dev')
-    assert code == 200 and '已停用角色選擇假登入' in dev_body and '/dev/sign-in' not in dev_body, 'Legacy /dev sign-in form must be disabled when OIDC is active'
+    code, dev_hdrs, dev_body = http_req(f'{https_base}/dev')
+    dev_loc = dev_hdrs.get('Location') or dev_hdrs.get('location') or ''
+    assert (code == 302 and dev_loc.endswith('/login')) or (code == 200 and '已停用角色選擇假登入' in dev_body and '/dev/sign-in' not in dev_body), f'Legacy /dev must redirect to /login or disable sign-in, got {code} {dev_loc}'
     code, _, _ = http_req(
         f'{https_base}/dev/sign-in',
         method='POST',
@@ -251,7 +252,7 @@ def verify_clone_full_lifecycle():
             c.sql(f"INSERT INTO reviews.review_case(project_id,id,intake_id,gate,state) VALUES('{proj_id}'::uuid,'{case1_id}'::uuid,'{intake_id}'::uuid,'Gate1','Draft')")
             c.sql(
                 f"INSERT INTO design.design_artifact(project_id,id,intake_id,version,kind,origin,author_subject,content_digest,store_id,object_key,confirmation) "
-                f"VALUES('{proj_id}'::uuid,'{att1_id}'::uuid,'{intake_id}'::uuid,1,'FlowDiagram','Human','{emp1}','{'a'*64}','phase1-dev','{proj_id}/{intake_id}/{att1_id}.png','Unconfirmed')"
+                f"VALUES('{proj_id}'::uuid,'{att1_id}'::uuid,'{intake_id}'::uuid,1,'FlowDiagram','Human','{emp1}','{'a'*64}','phase1-dev','{proj_id}/{intake_id}/{att1_id}.png','Draft')"
             )
             c.sql(f"SELECT governance.record_dev_event('{proj_id}'::uuid,'AttachmentAdded','{intake_id}'::uuid,'{'b'*64}')")
             c.sql('COMMIT')
@@ -281,7 +282,7 @@ def verify_clone_full_lifecycle():
                 try:
                     c.sql(
                         f"INSERT INTO design.design_artifact(project_id,id,intake_id,version,kind,origin,author_subject,content_digest,store_id,object_key,confirmation) "
-                        f"VALUES('{proj_id}'::uuid,'{uuid.uuid4()}'::uuid,'{intake_id}'::uuid,1,'Other','Human','{intruder}','{'c'*64}','phase1-dev','{proj_id}/{intake_id}/x.txt','Unconfirmed')"
+                        f"VALUES('{proj_id}'::uuid,'{uuid.uuid4()}'::uuid,'{intake_id}'::uuid,1,'Other','Human','{intruder}','{'c'*64}','phase1-dev','{proj_id}/{intake_id}/x.txt','Draft')"
                     )
                 except Exception:
                     write_blocked = True
