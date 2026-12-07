@@ -267,11 +267,13 @@ api.MapGet("/work/{p:guid}/{i:guid}",(Guid p,Guid i,DevelopmentWorkbench work)=>
 api.MapGet("/work/{p:guid}/{i:guid}/preparation",(Guid p,Guid i,Gate1Workflow gate)=>gate.Preparation(p,i));
 api.MapGet("/work/{p:guid}/{i:guid}/ai-design",(Guid p,Guid i,Gate1Workflow gate)=>gate.ReadAiDesignAnalysis(p,i) is { } r?Results.Ok(r):Results.NotFound());
 api.MapPost("/work/{p:guid}/{i:guid}/ai-design",async(Guid p,Guid i,Gate1Workflow gate,CancellationToken ct)=>Results.Ok(await gate.RunAiDesignAnalysisAsync(p,i,ct)));
+api.MapGet("/work/{p:guid}/{i:guid}/quality-gate",(Guid p,Guid i,Gate1Workflow gate)=>gate.ReadDesignQualityGate(p,i) is { } r?Results.Ok(r):Results.NotFound());
+api.MapPost("/work/{p:guid}/{i:guid}/quality-gate",async(Guid p,Guid i,Gate1Workflow gate,CancellationToken ct)=>Results.Ok(await gate.RunDesignQualityGateAsync(p,i,ct)));
 api.MapGet("/work/{p:guid}/{i:guid}/ai-code-review/{r:guid}",(Guid p,Guid i,Guid r,DevelopmentWorkbench work)=>work.ReadAiCodeReview(p,i,r) is { } rep?Results.Ok(rep):Results.NotFound());
 api.MapPost("/work/{p:guid}/{i:guid}/ai-code-review/{r:guid}",async(Guid p,Guid i,Guid r,DevelopmentWorkbench work,CancellationToken ct)=>Results.Ok(await work.RunAiCodeReviewAsync(p,i,r,ct)));
 api.MapPost("/work/{p:guid}/{i:guid}/preparation",async(Guid p,Guid i,PreparationInput x,Gate1Workflow gate,CancellationToken ct)=>await gate.PrepareStepAsync(p,i,x.Expected,x.Edit,ct));
 api.MapPost("/work/{p:guid}/{i:guid}/revise",(Guid p,Guid i,ReviseInput x,DevelopmentWorkbench work)=>{work.Revise(p,i,x.Expected,x.Text);return Results.Ok();});
-api.MapPost("/work/{p:guid}/{i:guid}/engineer-confirm",(Guid p,Guid i,EngineerConfirmInput x,Gate1Workflow gate)=>Results.Ok(new{baseline=gate.ConfirmEngineering(p,i,x.Expected,x.Confirmed)}));
+api.MapPost("/work/{p:guid}/{i:guid}/engineer-confirm",(Guid p,Guid i,EngineerConfirmInput x,Gate1Workflow gate)=>Results.Ok(new{baseline=gate.ConfirmEngineering(p,i,x.Expected,x.Confirmed,x.AcknowledgeReviewRisks)}));
 api.MapPost("/work/{p:guid}/{i:guid}/begin-development",(Guid p,Guid i,ExpectedInput x,Gate1Workflow gate)=>{gate.BeginDevelopment(p,i,x.Expected);return Results.Ok();});
 api.MapPost("/work/{p:guid}/{i:guid}/submit-design",(Guid p,Guid i,ExpectedInput x,DevelopmentWorkbench work)=>Results.Ok(new{version=work.SubmitDesign(p,i,x.Expected)}));
 api.MapGet("/work/{p:guid}/{i:guid}/design-file",(Guid p,Guid i,DevelopmentWorkbench work)=>{var d=work.DesignDocument(p,i);return Results.File(d.Content,"text/markdown; charset=utf-8",d.FileName);});
@@ -330,7 +332,7 @@ app.MapPost("/work-actions/{operation}",async(string operation,HttpContext c,Dev
         case "wizard":
             gate.PrepareStep(p,i,expected,new PreparationEdit("navigate",Step:int.Parse(V("target"))));break;
         case "engineering-confirm":
-            gate.ConfirmEngineering(p,i,expected,Yes("confirmed"));break;
+            gate.ConfirmEngineering(p,i,expected,Yes("confirmed"),Yes("acknowledgeRisks"));break;
         case "begin-development":gate.BeginDevelopment(p,i,expected);break;
         case "new-design-version":gate.StartNewDesignRevision(p,i,expected);break;
         case "withdraw-design":gate.WithdrawLegacy(p,i,expected);break;
@@ -358,6 +360,12 @@ app.MapPost("/work-actions/{operation}",async(string operation,HttpContext c,Dev
             PreparationEdit? pendingEdit=inlineAnswers.Count>0 || inlineNotes.Count>0 ? new PreparationEdit("answers",inlineAnswers,inlineNotes) : null;
             await gate.RunAiDesignAnalysisAsync(p,i,c.RequestAborted,applyToDraft:!Yes("keepDraft"),stayOnStep2:Yes("stayStep2"),pendingAnswers:pendingEdit);
             c.Items.Remove("AiActionFailed");break;
+        case "quality-gate":
+            c.Items["AiActionFailed"]=true;
+            await gate.RunDesignQualityGateAsync(p,i,c.RequestAborted);
+            c.Items.Remove("AiActionFailed");break;
+        case "adopt-consolidation":
+            gate.AdoptQualityGateConsolidation(p,i,expected);break;
         case "ai-code-review":await work.RunAiCodeReviewAsync(p,i,Guid.Parse(V("run")),c.RequestAborted);redirect=$"/work/{p}/{i}/report";break;
         case "module":gate.Propose(p,i,expected,V("responsibility"),V("contract"),V("reason"),V("reuse"),V("noSplit"),V("classification"));break;
         case "submit-design":work.SubmitDesign(p,i,expected);break;
@@ -384,7 +392,7 @@ namespace AI.SQG.Host{
     public sealed record ProjectInput(string Name);
     public sealed record IntakeInput(string Text);
     public sealed record ExpectedInput(long Expected);
-    public sealed record EngineerConfirmInput(long Expected,bool Confirmed);
+    public sealed record EngineerConfirmInput(long Expected,bool Confirmed,bool AcknowledgeReviewRisks=false);
     public sealed record PreparationInput(long Expected,PreparationEdit Edit);
     public sealed record SubmitInput(long Expected,Guid[] ProposalIds);
     public sealed record ProposalInput(long Expected,string Responsibility,string Contract,string Reason,string Reuse,string NoSplit,string Classification);

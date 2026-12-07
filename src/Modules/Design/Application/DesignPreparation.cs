@@ -33,7 +33,9 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                     : names.GetValueOrDefault(a.Location.ObjectKey,$"原檔名未留存（{a.Kind}-v{a.Version}{Path.GetExtension(a.Location.ObjectKey)}）");
                 return new PreparationDocument(a.ArtifactId,displayName,a.Version,a.Digest,"Uploaded","",[],"尚未讀取","",null,null){IsSystemGenerated=isSys};
             }).ToArray();
-            saved=new("gate1-preparation/1.0",fingerprint,DateTimeOffset.UtcNow,false,documents,saved?.Answers??[],[],"",[],"",false,null,false,1,"");
+            saved=new("gate1-preparation/1.0",fingerprint,DateTimeOffset.UtcNow,false,documents,saved?.Answers??[],[],"",[],"",false,null,false,1,""){
+                QuestionCatalog=saved?.QuestionCatalog is {Count:>0} ? new Dictionary<string,SavedQuestionMetadata>(saved.QuestionCatalog,StringComparer.Ordinal) : []
+            };
         } else {
             // Reconcile active ArtifactId/Version and system-generated classification even for pre-existing DEV records.
             var reconciled=saved.Documents.Select(doc=>{
@@ -56,7 +58,7 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
         var questions=saved.ReadCompleted?Questions(d.Text,saved.Documents,saved.Answers):[];
         var documentReady=saved.Documents.All(x=>x.Status=="ReadSuccess" || !string.IsNullOrWhiteSpace(x.HumanSummary)&&x.ConfirmedBy is not null);
         var pending=Questions(d.Text,saved.Documents,saved.Answers).Select(q=>QuestionLabel(q.Id)+"：尚未提供，待確認。")
-            .Concat(saved.Answers.Where(a=>IsUncertain(a.Value)).Select(a=>QuestionLabel(a.Key)+"："+a.Value+"（待確認，不會重複追問）。"))
+            .Concat(saved.Answers.Where(a=>IsUncertain(a.Value)).Select(a=>(saved.QuestionCatalog.TryGetValue(a.Key,out var qm)&&!string.IsNullOrWhiteSpace(qm.QuestionText)?qm.QuestionText:QuestionLabel(a.Key))+"："+a.Value+"（待確認，不會重複追問）。"))
             .Concat(saved.Documents.Where(x=>x.Status!="ReadSuccess" && (string.IsNullOrWhiteSpace(x.HumanSummary)||x.ConfirmedBy is null||IsUncertain(x.HumanSummary))).Select(x=>x.FileName+"："+(x.Status=="Uploaded"?"尚未讀取":x.Status=="ReadFailed"?"讀取失敗":(saved.AiAnalysisCurrent && saved.HasVisualFlowchart && IsRasterName(x.FileName)?"已完成 DGX Vision AI 視覺推論（待工程師核對）":"圖片或流程語意未經視覺AI判讀，需人工確認"))+"。"))
             .ToArray();
         var blockers=(!saved.ReadCompleted?new[]{"尚未完成文件讀取；可先看初稿，正式送審前需讀取並核對結果。"}:Array.Empty<string>()).Concat(pending).ToArray();
@@ -87,19 +89,20 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                                 : result.Unrecognized;
                     return doc with{Status=visualDoc?"NeedsHuman":result.Status,Text=result.Text,Unrecognized=unknown,Tool=result.Tool,ToolVersion=result.Version};
                 }).ToArray();
-                state=state with{ReadCompleted=true,Documents=docs,Confirmed=false,ConfirmedBy=null};break;
+                state=state with{ReadCompleted=true,Documents=docs,Confirmed=false,ConfirmedBy=null,QualityGateCurrent=false};break;
             case "answers":
                 var answers=new Dictionary<string,string>(state.Answers);
                 foreach(var item in edit.Answers??[]) {
                     if(!IsValidAnswerKey(item.Key) || item.Value.Length>6000)throw new ArgumentException("補充回答格式不符。");
                     if(!string.IsNullOrWhiteSpace(item.Value))answers[item.Key]=item.Value.Trim();else answers.Remove(item.Key);
                 }
+                var mergedCatalog=MergeQuestionCatalog(state.QuestionCatalog,edit.QuestionCatalogUpdates);
                 var reviewed=state.Documents.Select(doc=>edit.DocumentNotes?.TryGetValue(doc.Id.ToString(),out var note)==true && !string.IsNullOrWhiteSpace(note)
                     ?note.Length>6000?throw new ArgumentException("人工轉述最多6000字，說明實際內容與未辨識部分。") :doc with{HumanSummary=note.Trim(),ConfirmedBy=(edit.ReviewedDocuments is null || edit.ReviewedDocuments.Contains(doc.Id.ToString()))&&!IsUncertain(note)?actor.Subject:null}:doc).ToArray();
                 var changed=!answers.OrderBy(x=>x.Key).SequenceEqual(state.Answers.OrderBy(x=>x.Key)) || !reviewed.SequenceEqual(state.Documents);
                 state=changed
-                    ? state with{Answers=answers,Documents=reviewed,Confirmed=false,ConfirmedBy=null,AiAnalysisCurrent=false}
-                    : state with{Answers=answers,Documents=reviewed};break;
+                    ? state with{Answers=answers,Documents=reviewed,QuestionCatalog=mergedCatalog,Confirmed=false,ConfirmedBy=null,AiAnalysisCurrent=false,QualityGateCurrent=false}
+                    : state with{Answers=answers,Documents=reviewed,QuestionCatalog=mergedCatalog};break;
             case "apply-ai-draft":
                 Contract.Text(d.Text);
                 if(string.IsNullOrWhiteSpace(edit.DesignText) || edit.DesignText.Length is <30 or >50000)
@@ -129,6 +132,7 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                     throw new ArgumentException("DGX AI 未回傳有效模組建議，請重試或手動新增模組。");
                 }
                 d=drafts.Read(s,p,i);
+                var aiCatalog=MergeQuestionCatalog(state.QuestionCatalog,edit.QuestionCatalogUpdates);
                 state=state with{
                     DesignText=edit.DesignText,
                     ProposalIds=aiIds,
@@ -141,7 +145,45 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                     AiArtifactKey=edit.AiArtifactKey,
                     AiAnalysisCurrent=edit.AiAnalysisCurrent,
                     HasVisualFlowchart=edit.HasVisualFlowchart,
-                    FlowchartVisualStatus=edit.FlowchartVisualStatus
+                    FlowchartVisualStatus=edit.FlowchartVisualStatus,
+                    QuestionCatalog=aiCatalog,
+                    QualityGateCurrent=false
+                };break;
+            case "record-quality-gate":
+                state=state with{
+                    QualityGateVerdict=edit.QualityGateVerdict,
+                    QualityGateInputDigest=edit.QualityGateInputDigest,
+                    QualityGateArtifactKey=edit.QualityGateArtifactKey,
+                    QualityGateCurrent=edit.QualityGateCurrent,
+                    QualityGateDecisionNote=string.IsNullOrWhiteSpace(edit.QualityGateDecisionNote)?state.QualityGateDecisionNote:edit.QualityGateDecisionNote
+                };break;
+            case "apply-consolidation":
+                var normList=edit.SeedModules??[];
+                if(normList.Length==0)throw new ArgumentException("沒有可套用的 AI 模組合併方案。");
+                var normIds=new List<Guid>();
+                foreach(var m in normList) {
+                    var existing=d.Proposals.FirstOrDefault(x=>
+                        string.Equals(x.Responsibility,m.Responsibility,StringComparison.Ordinal)
+                        && string.Equals(x.InterfaceContract,m.InterfaceContract,StringComparison.Ordinal));
+                    if(existing is not null) {
+                        normIds.Add(existing.ProposalId);
+                    } else {
+                        var cls=m.Classification=="SharedCandidate"?"SharedCandidate":"Internal";
+                        drafts.AddProposal(s,p,i,m.Responsibility,m.InterfaceContract,m.ChangeReason,m.ReusePotential,m.NoSplitRationale,cls);
+                        d=drafts.Read(s,p,i);
+                        var added=d.Proposals.Last(x=>string.Equals(x.Responsibility,m.Responsibility,StringComparison.Ordinal));
+                        normIds.Add(added.ProposalId);
+                    }
+                }
+                d=drafts.Read(s,p,i);
+                var finalNormIds=normIds.Distinct().ToArray();
+                state=state with{
+                    ProposalIds=finalNormIds,
+                    ProposalDigest=ProposalDigest(d,finalNormIds),
+                    Confirmed=false,
+                    ConfirmedBy=null,
+                    QualityGateCurrent=false,
+                    QualityGateDecisionNote=edit.QualityGateDecisionNote ?? $"工程師已於 {DateTimeOffset.UtcNow:O} 採納 AI 模組化合併建議（共 {finalNormIds.Length} 個正規化模組）。"
                 };break;
             case "replace-proposal":
                 if(edit.ReplaceProposalId is null || edit.ReplacementModule is null)
@@ -153,7 +195,7 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                 d=drafts.Read(s,p,i);
                 var createdId=d.Proposals.First(x=>!beforeIds.Contains(x.ProposalId)).ProposalId;
                 var nextIds=state.ProposalIds.Where(id=>id!=edit.ReplaceProposalId.Value).Append(createdId).Distinct().ToArray();
-                state=state with{ProposalIds=nextIds,ProposalDigest=ProposalDigest(d,nextIds),Confirmed=false,ConfirmedBy=null};break;
+                state=state with{ProposalIds=nextIds,ProposalDigest=ProposalDigest(d,nextIds),Confirmed=false,ConfirmedBy=null,QualityGateCurrent=false};break;
             case "draft":
                 // Explicit local non-AI fallback draft only (never claims AI analysis completed).
                 if(edit.Answers?.Count>0 || edit.DocumentNotes?.Count>0){Edit(s,p,i,edit with{Action="answers"});state=Read(s,p,i);}
@@ -170,16 +212,18 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                 var tokens=Regex.Matches(context,@"[A-Za-z][A-Za-z0-9_-]{1,}|[\p{IsCJKUnifiedIdeographs}]{2,6}").Select(x=>x.Value).Distinct().ToArray();
                 var matches=coverage.Take(100).Where(r=>tokens.Any(t=>r[1]!.Contains(t,StringComparison.OrdinalIgnoreCase))).Select(r=>$"{r[0]}／{r[1]}／契約{r[2]}").ToArray();
                 var narrative=$"# 本機規則整理草稿（未執行 DGX AI 分析）\n\n## 需求依據與完整性\n{excerpt}\n這是依已提供資料建立的初步假設，未經 DGX AI 流程圖與架構分析，不表示資訊齊全或設計已核准。\n\n## 建議業務流程與簡化\n依本次輸入{source}，一次提交資料，處理{feature}後顯示可追溯結果；不要在畫面間重複輸入已知資料。\n\n## 架構草案\n操作介面 → 本案工作核心 → 資料來源／授權邊界；部署與技術選型待人工確認。\n\n## 外部變動與維護風險\n{integration}\n檢查格式／版本、權限、逾時及復原；沒有證據的介面只列待確認，不當成既定事實。\n\n## 既有能力搜尋與覆蓋\n只比對目前登入授權可見且已登錄的前100項能力名稱；{(coverage.Count>100?"結果有截斷，":"")}不可宣稱公司沒有類似功能。\n{(matches.Length==0?"本次範圍零命中；未登錄、未授權與查詢不到的來源均未覆蓋。":string.Join('\n',matches))}\n\n## 待確認事項\n"+(state.ApprovalBlockers.Length==0?"目前沒有缺項提示；仍須工程師核對設計。":string.Join('\n',state.ApprovalBlockers.Select(x=>"- "+x)));
-                state=state with{DesignText=narrative,ProposalIds=ids,ProposalDigest=ProposalDigest(d,ids),Confirmed=false,ConfirmedBy=null,AiAnalysisCurrent=false};break;
+                state=state with{DesignText=narrative,ProposalIds=ids,ProposalDigest=ProposalDigest(d,ids),Confirmed=false,ConfirmedBy=null,AiAnalysisCurrent=false,QualityGateCurrent=false};break;
             case "save":
                 if(state.ProposalIds.Length==0 && (edit.ProposalIds is null || edit.ProposalIds.Length==0))throw new ArgumentException("請先準備設計草案並選擇至少一個模組。");
                 if(string.IsNullOrWhiteSpace(edit.DesignText) || edit.DesignText.Length is <30 or >50000)throw new ArgumentException("請保存30～50000字的設計依據。");
                 var selected=edit.ProposalIds??state.ProposalIds;if(selected.Length==0 || selected.Distinct().Count()!=selected.Length || selected.Any(id=>!d.Proposals.Any(x=>x.ProposalId==id)))throw new ArgumentException("請選擇本案至少一份模組草案。");
-                state=state with{DesignText=edit.DesignText,ProposalIds=selected,ProposalDigest=ProposalDigest(d,selected),Confirmed=false,ConfirmedBy=null};break;
+                var designChanged=edit.DesignText!=state.DesignText || !selected.Order().SequenceEqual(state.ProposalIds.Order());
+                state=state with{DesignText=edit.DesignText,ProposalIds=selected,ProposalDigest=ProposalDigest(d,selected),Confirmed=false,ConfirmedBy=null,QualityGateCurrent=designChanged?false:state.QualityGateCurrent};break;
             case "ack-engineering":
                 if(!edit.Confirm || !state.ReadCompleted || state.DesignText.Length<30 || state.ProposalIds.Length==0 || ProposalDigest(d,state.ProposalIds)!=state.ProposalDigest)
                     throw new ArgumentException("請先讀取文件並保存設計與分工，再確認包含未驗證事項的開發規格。這不是公司品質核准。");
-                state=state with{EngineerAcknowledgedBy=actor.Subject,EngineerAcknowledgedAt=DateTimeOffset.UtcNow,Confirmed=false,ConfirmedBy=null};break;
+                var decisionNote=string.IsNullOrWhiteSpace(edit.QualityGateDecisionNote)?state.QualityGateDecisionNote:(string.IsNullOrWhiteSpace(state.QualityGateDecisionNote)?edit.QualityGateDecisionNote:state.QualityGateDecisionNote+"；"+edit.QualityGateDecisionNote);
+                state=state with{EngineerAcknowledgedBy=actor.Subject,EngineerAcknowledgedAt=DateTimeOffset.UtcNow,Confirmed=false,ConfirmedBy=null,QualityGateDecisionNote=decisionNote};break;
             case "confirm":
                 if(state.ApprovalBlockers.Length>0)throw new ArgumentException("初步草案已可查看；正式送審前仍需處理："+string.Join('；',state.ApprovalBlockers));
                 if(!edit.Confirm || state.Step!=3 || state.DesignText.Length<30 || state.ProposalIds.Length==0 || state.Questions.Length>0 || state.Documents.Any(x=>x.Status!="ReadSuccess"&&string.IsNullOrWhiteSpace(x.HumanSummary)) || ProposalDigest(d,state.ProposalIds)!=state.ProposalDigest)throw new ArgumentException("請完成文件確認、必要問題與設計草案後，明確確認此為待人工審核設計。");
@@ -196,6 +240,16 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
         var id=Guid.NewGuid();var bytes=JsonSerializer.SerializeToUtf8Bytes(state);var key=store.Put(p,i,id,".json",bytes);
         DesignDrafts.AddArtifact(s,new(new(p),id,i,1,ArtifactKind.AiOutput,ArtifactOrigin.Imported,Author,Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)),new("phase1-dev",key)));
         s.Query("SELECT governance.record_dev_event($1::uuid,'DesignPreparationSaved',$2::uuid,$3)",p.ToString(),i.ToString(),Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)));
+    }
+    private static Dictionary<string,SavedQuestionMetadata> MergeQuestionCatalog(Dictionary<string,SavedQuestionMetadata>? existing,Dictionary<string,SavedQuestionMetadata>? updates) {
+        var merged=existing is null ? new Dictionary<string,SavedQuestionMetadata>(StringComparer.Ordinal) : new Dictionary<string,SavedQuestionMetadata>(existing,StringComparer.Ordinal);
+        if(updates is not null) {
+            foreach(var kv in updates) {
+                if(!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value.QuestionText))
+                    merged[kv.Key]=kv.Value;
+            }
+        }
+        return merged;
     }
     private static bool IsSystemRequirementArtifact(DesignArtifactSummary a,Dictionary<string,string> names)=>
         a.Kind=="Requirement" && a.Location.ObjectKey.EndsWith(".txt",StringComparison.OrdinalIgnoreCase) && !names.ContainsKey(a.Location.ObjectKey);

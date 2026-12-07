@@ -660,27 +660,220 @@
                 </div>
             }
 
+            @if (Ai.Availability.IsRealModel)
+            {
+                var qg = QualityGate?.Report.QualityGate;
+                var qgCurrent = QualityGate?.IsCurrent == true && qg is not null;
+                var verdictTone = !qgCurrent ? "amber" : qg!.Verdict switch { "PASS" => "success", "REVIEW_REQUIRED" => "amber", _ => "danger" };
+                var verdictLabel = !qgCurrent
+                    ? (QualityGate is null ? "尚未執行品質 Gate 檢查" : "設計已變更，舊檢查已過期")
+                    : qg!.Verdict switch { "PASS" => "PASS · 設計完整可進入確認", "REVIEW_REQUIRED" => "REVIEW_REQUIRED · 存在可接受風險須確認", _ => "NEEDS_REVISION · 存在重大缺漏或矛盾（阻擋封存）" };
+
+                <section class="card" id="design-quality-gate">
+                    <div class="card-head">
+                        <div>
+                            <span class="step-kicker">AI 設計品質 Gate 與模組化審查（步驟 4 封存前必檢）</span>
+                            <h2>模組重複、回答一致性與規格完整性檢查</h2>
+                            @if (QualityGate is not null)
+                            {
+                                <small>
+                                    模型：<strong>@QualityGate.Report.ModelVersion</strong> · 檢查時間：@QualityGate.Report.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
+                                    · 輸入快照：<code>@QualityGate.Report.InputDigest[..12]</code>
+                                </small>
+                            }
+                            else
+                            {
+                                <small>系統將檢查已選模組職責是否重複或邊界重疊、工程師回答是否切題或版本衝突，以及關鍵開發規格是否完整。</small>
+                            }
+                        </div>
+                        <span class="badge @verdictTone">@verdictLabel</span>
+                    </div>
+
+                    @if (Mutable)
+                    {
+                        <div class="flex-row mb-14">
+                            <form method="post" action="/work-actions/quality-gate" class="m-0" data-ai-loading="true" data-ai-title="DGX AI 正在執行設計品質 Gate 與模組化審查" data-ai-desc="正在檢查模組重複、回答一致性與關鍵規格完整性，完成後將顯示判定結果">
+                                <AntiforgeryToken />
+                                <ContextFields Case="View" />
+                                <button type="submit" class="ai-btn">
+                                    @(QualityGate is null ? $"執行 AI 設計品質 Gate 檢查（{Ai.Availability.TextModel}）" : $"以最新設計重新執行品質 Gate 檢查（{Ai.Availability.TextModel}）")
+                                </button>
+                            </form>
+                            @if (qgCurrent && qg!.ConsolidationPlan.NormalizedModules.Length > 0)
+                            {
+                                <form method="post" action="/work-actions/adopt-consolidation" class="m-0">
+                                    <AntiforgeryToken />
+                                    <ContextFields Case="View" />
+                                    <button type="submit" class="secondary">採納 AI 建議模組合併方案（@qg.ConsolidationPlan.NormalizedModules.Length 個正規化模組，不覆寫舊版）</button>
+                                </form>
+                            }
+                        </div>
+                    }
+
+                    @if (QualityGate is not null && !QualityGate.IsCurrent)
+                    {
+                        <div class="banner amber mb-14">
+                            <strong>設計內容、模組或回答已異動，先前的品質 Gate 結果已失效</strong>
+                            <p>為確保最終開發設計文件與最新輸入一致，請點擊上方「重新執行品質 Gate 檢查」。</p>
+                        </div>
+                    }
+
+                    @if (qg is not null)
+                    {
+                        <div class="banner @verdictTone mb-14">
+                            <strong>判定摘要（@qg.Verdict）</strong>
+                            <p>@qg.VerdictSummary</p>
+                            @if (qg.BlockingReasons.Length > 0)
+                            {
+                                <ul class="bullet-list mt-6">
+                                    @foreach (var br in qg.BlockingReasons)
+                                    {
+                                        <li>@br</li>
+                                    }
+                                </ul>
+                            }
+                        </div>
+
+                        @if (qg.ModuleOverlaps.Length > 0)
+                        {
+                            <h3>① 模組重複、重疊與邊界衝突（@qg.ModuleOverlaps.Length 項）</h3>
+                            @foreach (var ov in qg.ModuleOverlaps)
+                            {
+                                <article class="finding-card @WorkbenchLabels.SeverityTone(ov.Severity)">
+                                    <div class="finding-head">
+                                        <h4>[@ov.OverlapType] @string.Join(" ／ ", ov.InvolvedModules)</h4>
+                                        <span class="badge @WorkbenchLabels.SeverityTone(ov.Severity)">@WorkbenchLabels.Severity(ov.Severity)</span>
+                                    </div>
+                                    <div class="finding-grid">
+                                        <p class="m-0">@ov.Reason</p>
+                                        <span class="finding-loc">依據來源：@ov.EvidenceSource</span>
+                                        <div class="finding-fix"><strong>建議處理：</strong>@ov.SuggestedAction</div>
+                                    </div>
+                                </article>
+                            }
+                        }
+
+                        @if (qg.ConsolidationPlan.MergeSuggestions.Length > 0 || qg.ConsolidationPlan.SplitSuggestions.Length > 0 || qg.ConsolidationPlan.NormalizedModules.Length > 0)
+                        {
+                            <details class="drawer mt-12" open="@(qg.ModuleOverlaps.Length > 0)">
+                                <summary>② AI 建議模組合併與正規化方案（建議保留 @qg.ConsolidationPlan.KeepModules.Length · 合併 @qg.ConsolidationPlan.MergeSuggestions.Length · 正規化清單 @qg.ConsolidationPlan.NormalizedModules.Length 個）</summary>
+                                @if (!string.IsNullOrWhiteSpace(qg.ConsolidationPlan.UnifiedResourceManagement))
+                                {
+                                    <p class="mt-6"><strong>統一設備／資源控制邊界：</strong>@qg.ConsolidationPlan.UnifiedResourceManagement</p>
+                                }
+                                @if (qg.ConsolidationPlan.MergeSuggestions.Length > 0)
+                                {
+                                    <strong>建議合併</strong>
+                                    <ul class="bullet-list">
+                                        @foreach (var mg in qg.ConsolidationPlan.MergeSuggestions)
+                                        {
+                                            <li><code>@string.Join(" + ", mg.SourceModules)</code> → <strong>@mg.TargetModuleName</strong>（唯一主職責：@mg.PrimaryResponsibility；理由：@mg.Reason）</li>
+                                        }
+                                    </ul>
+                                }
+                                @if (qg.ConsolidationPlan.SplitSuggestions.Length > 0)
+                                {
+                                    <strong>建議拆分</strong>
+                                    <ul class="bullet-list">
+                                        @foreach (var sp in qg.ConsolidationPlan.SplitSuggestions)
+                                        {
+                                            <li><code>@sp.SourceModule</code> → <strong>@string.Join(" + ", sp.TargetModules)</strong>（理由：@sp.Reason）</li>
+                                        }
+                                    </ul>
+                                }
+                                @if (qg.ConsolidationPlan.NormalizedModules.Length > 0)
+                                {
+                                    <strong>正規化模組建議（點擊上方「採納 AI 建議模組合併方案」可一鍵套用並自由編修）</strong>
+                                    <ul class="bullet-list">
+                                        @foreach (var nm in qg.ConsolidationPlan.NormalizedModules)
+                                        {
+                                            <li><strong>@nm.Name</strong>：@nm.UniqueResponsibility｜契約：<code>@nm.InterfaceContract</code>｜相依：@nm.Dependencies｜重用：@nm.ReuseVerificationStatus</li>
+                                        }
+                                    </ul>
+                                }
+                            </details>
+                        }
+
+                        var answerIssues = qg.AnswerConsistencyFindings.Where(x => x.FindingType != "Consistent").ToArray();
+                        @if (answerIssues.Length > 0)
+                        {
+                            <h3 class="mt-14">③ 需求／流程圖／回答矛盾與答非所問檢查（@answerIssues.Length 項問題）</h3>
+                            @foreach (var ac in answerIssues)
+                            {
+                                <article class="finding-card @WorkbenchLabels.SeverityTone(ac.Severity)">
+                                    <div class="finding-head">
+                                        <h4>[@ac.FindingType] @ac.QuestionText</h4>
+                                        <span class="badge @WorkbenchLabels.SeverityTone(ac.Severity)">@WorkbenchLabels.Severity(ac.Severity)</span>
+                                    </div>
+                                    <div class="finding-grid">
+                                        <p class="m-0"><strong>工程師回答：</strong>@ac.EngineerAnswer</p>
+                                        <p class="m-0"><strong>審查說明：</strong>@ac.Explanation</p>
+                                        @if (ac.ConflictingSources.Length > 0)
+                                        {
+                                            <span class="finding-loc">衝突雙方來源：@string.Join(" vs. ", ac.ConflictingSources)</span>
+                                        }
+                                        <div class="finding-fix"><strong>請工程師處理（AI 不自行猜測版本）：</strong>@ac.SuggestedResolution</div>
+                                    </div>
+                                </article>
+                            }
+                        }
+
+                        @if (qg.SpecGaps.Length > 0)
+                        {
+                            <h3 class="mt-14">④ 關鍵與待補開發規格檢查（共 @qg.SpecGaps.Length 項 · 阻擋級 @qg.SpecGaps.Count(x => x.IsBlocking) 項）</h3>
+                            @foreach (var gap in qg.SpecGaps)
+                            {
+                                <article class="finding-card @WorkbenchLabels.SeverityTone(gap.Severity)">
+                                    <div class="finding-head">
+                                        <h4>[@gap.Category] @gap.Title</h4>
+                                        <div class="finding-badges">
+                                            <span class="badge @(gap.IsBlocking ? "danger" : "amber")">@(gap.IsBlocking ? "重大阻擋" : "待確認風險")</span>
+                                            <span class="badge @WorkbenchLabels.SeverityTone(gap.Severity)">@WorkbenchLabels.Severity(gap.Severity)</span>
+                                        </div>
+                                    </div>
+                                    <div class="finding-grid">
+                                        <p class="m-0">@gap.BlockingReason</p>
+                                        <span class="finding-loc">引用來源：@gap.EvidenceSource</span>
+                                        <div class="finding-fix"><strong>具體修正方式：</strong>@gap.ConcreteFix</div>
+                                    </div>
+                                </article>
+                            }
+                        }
+
+                        <div class="banner info mt-14 mb-0">
+                            <strong>⑤ 可重用能力查證評估</strong>
+                            <p class="m-0">@qg.ReuseVerificationAssessment</p>
+                        </div>
+                    }
+                </section>
+            }
+
             <form id="step3-save-form" method="post" action="/work-actions/prepare">
                 <AntiforgeryToken />
                 <ContextFields Case="View" />
                 <input type="hidden" name="stepAction" value="save" />
 
+                @{
+                    var activeModules = View.Draft.Proposals.Where(m => State.ProposalIds.Contains(m.ProposalId)).ToArray();
+                    var archivedModules = View.Draft.Proposals.Where(m => !State.ProposalIds.Contains(m.ProposalId)).ToArray();
+                }
+
                 <section class="card">
                     <div class="card-head">
                         <div>
-                            <span class="step-kicker">@(State.AiAnalysisCurrent && !string.IsNullOrEmpty(State.AiModelVersion) ? $"由 DGX AI（{State.AiModelVersion}）建議產生 · 可勾選採納／取消拒絕／編修" : "本機整理模組初稿（非 AI 產出）")</span>
+                            <span class="step-kicker">@(State.AiAnalysisCurrent && !string.IsNullOrEmpty(State.AiModelVersion) ? $"目前選定的有效模組（共 {activeModules.Length} 項 · 僅勾選項目會寫入開發設計文件）" : "本機整理模組初稿（非 AI 產出）")</span>
                             <h2>採納、拒絕或編修本次開發模組</h2>
-                            <p class="m-0">勾選代表採納納入本次開發設計，取消勾選代表拒絕；不會自動視為已確認，須由工程師編修與確認。</p>
+                            <p class="m-0">勾選代表採納納入本次開發設計，取消勾選代表拒絕；若修改模組或設計說明，舊的品質 Gate 結果將自動失效並須重新檢查。</p>
                         </div>
                     </div>
 
                     <div class="module-list">
-                        @foreach (var m in View.Draft.Proposals)
+                        @foreach (var m in activeModules)
                         {
                             <div class="module-card">
                                 <div class="module-card-head">
                                     <label class="check-row plain-check">
-                                        <input type="checkbox" name="selected" value="@m.ProposalId" checked="@State.ProposalIds.Contains(m.ProposalId)" disabled="@(!Mutable)" />
+                                        <input type="checkbox" name="selected" value="@m.ProposalId" checked="true" disabled="@(!Mutable)" />
                                         <strong>@m.Responsibility</strong>
                                     </label>
                                     <span class="badge @(m.ProposedClassification == ModuleClassification.SharedCandidate ? "info" : "")">
@@ -696,6 +889,31 @@
                             </div>
                         }
                     </div>
+
+                    @if (archivedModules.Length > 0)
+                    {
+                        <details class="drawer mt-14">
+                            <summary>檢視歷史未採納／已被替換之候選模組（共 @archivedModules.Length 項 · 不會寫入最終開發設計文件）</summary>
+                            <div class="module-list">
+                                @foreach (var m in archivedModules)
+                                {
+                                    <div class="module-card">
+                                        <div class="module-card-head">
+                                            <label class="check-row plain-check">
+                                                <input type="checkbox" name="selected" value="@m.ProposalId" disabled="@(!Mutable)" />
+                                                <strong>@m.Responsibility</strong>
+                                            </label>
+                                            <span class="badge">未採納</span>
+                                        </div>
+                                        <dl>
+                                            <div><dt>輸入／輸出與介面契約：</dt><dd>@m.InterfaceContract</dd></div>
+                                            <div><dt>職責與相依關係：</dt><dd>@m.ChangeReason</dd></div>
+                                        </dl>
+                                    </div>
+                                }
+                            </div>
+                        </details>
+                    }
                 </section>
 
                 <section class="card">
@@ -860,10 +1078,59 @@
                         </div>
                     }
 
+                    @{
+                        var step4Qg = QualityGate?.Report.QualityGate;
+                        var step4QgCurrent = QualityGate?.IsCurrent == true && step4Qg is not null;
+                        var step4BlockedByGate = Ai.Availability.IsRealModel && (!step4QgCurrent || step4Qg!.Verdict == "NEEDS_REVISION");
+                        var step4NeedsRiskAck = Ai.Availability.IsRealModel && step4QgCurrent && step4Qg!.Verdict == "REVIEW_REQUIRED";
+                    }
+
+                    @if (Ai.Availability.IsRealModel)
+                    {
+                        if (!step4QgCurrent)
+                        {
+                            <div class="banner danger">
+                                <strong>封存前須完成最新的「AI 設計品質 Gate 檢查」</strong>
+                                <p>目前尚未執行品質 Gate 檢查，或設計／模組／回答已於檢查後變更。請先回步驟 3 執行最新檢查，系統不會略過或將 AI 失敗偽裝為 PASS。</p>
+                            </div>
+                        }
+                        else if (step4Qg!.Verdict == "NEEDS_REVISION")
+                        {
+                            <div class="banner danger">
+                                <strong>設計品質 Gate 判定為 NEEDS_REVISION — 已阻擋封存</strong>
+                                <p>@step4Qg.VerdictSummary</p>
+                                @if (step4Qg.BlockingReasons.Length > 0)
+                                {
+                                    <ul class="bullet-list mt-6">
+                                        @foreach (var br in step4Qg.BlockingReasons)
+                                        {
+                                            <li>@br</li>
+                                        }
+                                    </ul>
+                                }
+                                <p class="mt-6 mb-0">請回步驟 3 修正上述重大缺漏／矛盾並重新通過品質 Gate 檢查後，再執行封存。</p>
+                            </div>
+                        }
+                        else if (step4Qg.Verdict == "REVIEW_REQUIRED")
+                        {
+                            <div class="banner amber">
+                                <strong>設計品質 Gate 判定為 REVIEW_REQUIRED（存在可接受但須工程師確認之風險）</strong>
+                                <p>@step4Qg.VerdictSummary</p>
+                            </div>
+                        }
+                        else
+                        {
+                            <div class="banner success">
+                                <strong>設計品質 Gate 判定為 PASS（已對應最新設計快照）</strong>
+                                <p>@step4Qg.VerdictSummary</p>
+                            </div>
+                        }
+                    }
+
                     <div class="provenance-grid">
                         <div class="provenance-card">
-                            <strong>① 原始需求與附件</strong>
-                            <p>工程師需求文字@(State.Documents.Length > 0 ? $" ＋ {State.Documents.Length} 份上傳文件（{string.Join("、", State.Documents.Select(d => $"{d.FileName} v{d.Version}"))}）" : "（未上傳附件）")。</p>
+                            <strong>① 原始需求與人工上傳附件</strong>
+                            <p>工程師需求文字@(UserDocuments.Length > 0 ? $" ＋ {UserDocuments.Length} 份人工上傳附件（{string.Join("、", UserDocuments.Select(d => $"{d.FileName} v{d.Version}"))}）" : "（未上傳附件）")。</p>
                         </div>
                         <div class="provenance-card @(AiReport?.IsCurrent == true ? "ai-src" : "")">
                             <strong>② DGX AI 流程圖與架構分析</strong>
@@ -881,7 +1148,7 @@
                             }
                         </div>
                         <div class="provenance-card">
-                            <strong>③ 工程師選定模組（@State.ProposalIds.Length 項）</strong>
+                            <strong>③ 最終選定有效模組（@State.ProposalIds.Length 項）</strong>
                             <p>@string.Join("、", View.Draft.Proposals.Where(p => State.ProposalIds.Contains(p.ProposalId)).Select(p => p.Responsibility))</p>
                         </div>
                         <div class="provenance-card">
@@ -896,7 +1163,7 @@
                     @if (State.PendingItems.Length > 0)
                     {
                         <div class="banner amber mt-16">
-                            <strong>以下待確認事項會隨規格一併保存於第 9 節（不阻擋開始開發）</strong>
+                            <strong>以下待確認事項會隨規格一併保存於第 9 節</strong>
                             <ul class="bullet-list">
                                 @foreach (var item in State.PendingItems)
                                 {
@@ -912,9 +1179,16 @@
                             <AntiforgeryToken />
                             <ContextFields Case="View" />
                             <label class="check-row">
-                                <input type="checkbox" name="confirmed" required />
+                                <input type="checkbox" name="confirmed" required disabled="@step4BlockedByGate" />
                                 <span><strong>我已核對以上開發設計、流程圖判讀與待確認事項</strong>，將以此版作為開發與後續 AI 程式審查的對照依據（此為工程師開發前確認，不等於正式人工品質核准）。</span>
                             </label>
+                            @if (step4NeedsRiskAck)
+                            {
+                                <label class="check-row mt-10">
+                                    <input type="checkbox" name="acknowledgeRisks" required />
+                                    <span><strong>我已檢視上述 REVIEW_REQUIRED 風險項目</strong>，同意納入第 9 節待確認清單並於開發階段追蹤解決（此非公司獨立品質核准）。</span>
+                                </label>
+                            }
                         </form>
                     }
                     else
@@ -939,7 +1213,9 @@
                     <div class="step-footer-right">
                         @if (Mutable)
                         {
-                            <button type="submit" form="step4-confirm-form">確認設計並產生開發設計文件 →</button>
+                            <button type="submit" form="step4-confirm-form" disabled="@step4BlockedByGate">
+                                @(step4BlockedByGate ? "請先回步驟 3 通過設計品質 Gate 檢查" : "確認設計並產生開發設計文件 →")
+                            </button>
                         }
                     </div>
                 </div>
@@ -954,15 +1230,17 @@
     [Parameter] public bool AiFailed { get; set; }
     private PreparationState? State;
     private AiAnalysisSnapshot? AiReport;
+    private DesignQualityGateSnapshot? QualityGate;
     private DesignFileProvenance? FileProvenance;
     private PreparationDocument[] UserDocuments = [];
     private PreparationDocument[] SystemRequirementDocuments = [];
-    private static readonly string[] Names = ["需求與附件", "AI 分析與動態提問", "AI 設計與模組編修", "確認並下載文件"];
+    private static readonly string[] Names = ["需求與附件", "AI 分析與動態提問", "設計編修與品質 Gate", "確認並下載文件"];
 
     protected override void OnParametersSet()
     {
         State = Gate.Preparation(View.Project, View.Intake);
         AiReport = Gate.ReadAiDesignAnalysis(View.Project, View.Intake);
+        QualityGate = Gate.ReadDesignQualityGate(View.Project, View.Intake);
         FileProvenance = CaseIndex.ReadDesignFileProvenance(View.Project, View.Intake);
         UserDocuments = State.Documents.Where(d => !d.IsSystemGenerated).ToArray();
         SystemRequirementDocuments = State.Documents.Where(d => d.IsSystemGenerated).ToArray();
@@ -970,6 +1248,8 @@
 
     private string ResolveAnswerLabel(string key)
     {
+        if (State?.QuestionCatalog.TryGetValue(key, out var meta) == true && !string.IsNullOrWhiteSpace(meta.QuestionText))
+            return meta.QuestionText;
         if (key.StartsWith("ai:", StringComparison.Ordinal))
         {
             var id = key[3..];

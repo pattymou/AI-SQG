@@ -149,14 +149,15 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
         DesignArtifact? boundAiArtifact=null;
         AiAnalysisReport? boundAiReport=null;
         var aiWasStale=false;
+        var allowPostGateVisualCarryover=preparation is not null && preparation.QualityGateCurrent;
         if(preparation is not null && !string.IsNullOrWhiteSpace(preparation.AiInputDigest)) {
-            if(preparation.AiAnalysisCurrent) {
-                var matched=aiCandidates.FirstOrDefault(x=>x.Report.InputDigest==preparation.AiInputDigest);
+            if(preparation.AiAnalysisCurrent || allowPostGateVisualCarryover) {
+                var matched=aiCandidates.FirstOrDefault(x=>x.Report.InputDigest==preparation.AiInputDigest) ?? aiCandidates.FirstOrDefault();
                 if(matched is not null) { boundAiArtifact=matched.Artifact; boundAiReport=matched.Report; }
             } else if(aiCandidates.Length>0) {
                 aiWasStale=true;
             }
-        } else if(preparation is null || preparation.AiAnalysisCurrent) {
+        } else if(preparation is null || preparation.AiAnalysisCurrent || allowPostGateVisualCarryover) {
             var latestAi=aiCandidates.FirstOrDefault();
             if(latestAi is not null) { boundAiArtifact=latestAi.Artifact; boundAiReport=latestAi.Report; }
         } else if(aiCandidates.Length>0) {
@@ -179,6 +180,20 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
                 boundAiArtifact=null;
             }
         }
+
+        // Bind exact DGX-AI-QUALITY-GATE/1.0 artifact sealed inside this DesignVersion (rejecting stale quality gates).
+        var qgCandidates=versionArtifacts
+            .Where(a=>a.AuthorSubject=="DGX-AI-QUALITY-GATE/1.0")
+            .Select(a=>new { Artifact=a, Report=JsonSerializer.Deserialize<AiAnalysisReport>(ReadContent(p,a.Location,a.ContentDigest))! })
+            .OrderByDescending(x=>x.Report.CapturedAt)
+            .ToArray();
+        DesignArtifact? boundQgArtifact=null;
+        AiAnalysisReport? boundQgReport=null;
+        if(preparation is not null && preparation.QualityGateCurrent && !string.IsNullOrWhiteSpace(preparation.QualityGateInputDigest)) {
+            var matchedQg=qgCandidates.FirstOrDefault(x=>x.Report.InputDigest==preparation.QualityGateInputDigest && x.Report.QualityGate is not null);
+            if(matchedQg is not null) { boundQgArtifact=matchedQg.Artifact; boundQgReport=matchedQg.Report; }
+        }
+        var qg=boundQgReport?.QualityGate;
 
         var bp=boundAiReport?.DesignBlueprint;
         var rawReq=versionArtifacts
@@ -213,17 +228,26 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             sb.AppendLine(bp.UserScenarios.Trim());
             sb.AppendLine();
         }
-        var aiQuestionTextMap=aiCandidates
-            .Where(x=>x.Report.DesignBlueprint?.ClarifyingQuestions is {Length:>0})
-            .SelectMany(x=>x.Report.DesignBlueprint!.ClarifyingQuestions)
-            .GroupBy(q=>"ai:"+q.Id,StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g=>g.Key,g=>g.First().Question,StringComparer.OrdinalIgnoreCase);
+        // Build complete Q&A metadata map: historical AI reports (chronological) overlaid with PreparationState.QuestionCatalog so q2/q3 NEVER lose full question text & source!
+        var qaMetaMap=new Dictionary<string,SavedQuestionMetadata>(StringComparer.OrdinalIgnoreCase);
+        foreach(var cand in aiCandidates.OrderBy(x=>x.Report.CapturedAt))
+            if(cand.Report.DesignBlueprint?.ClarifyingQuestions is {Length:>0} qs)
+                foreach(var q in qs)
+                    qaMetaMap["ai:"+q.Id]=new SavedQuestionMetadata(q.Question,q.WhyNeeded,q.SourceReference,cand.Report.ModelVersion);
+        if(preparation?.QuestionCatalog is {Count:>0})
+            foreach(var kv in preparation.QuestionCatalog)
+                qaMetaMap[kv.Key]=kv.Value;
 
         if(preparation is not null && preparation.Answers.Count>0) {
-            sb.AppendLine("### 工程師補充說明（人工輸入）");
+            sb.AppendLine("### 工程師補充說明與問答紀錄（保留完整問題原文、回答與來源）");
             foreach(var ans in preparation.Answers.OrderBy(k=>k.Key,StringComparer.Ordinal)) {
-                var label=aiQuestionTextMap.TryGetValue(ans.Key,out var qText) ? qText : AnswerLabel(ans.Key);
-                sb.AppendLine($"- **{label}**：{ans.Value}");
+                if(qaMetaMap.TryGetValue(ans.Key,out var meta)) {
+                    sb.AppendLine($"- **問題（`{ans.Key}`）**：{meta.QuestionText}");
+                    sb.AppendLine($"  - **工程師回答**：{ans.Value}");
+                    sb.AppendLine($"  - **對應來源**：{meta.SourceReference}");
+                } else {
+                    sb.AppendLine($"- **{AnswerLabel(ans.Key)}**：{ans.Value}");
+                }
             }
             sb.AppendLine();
         }
@@ -326,11 +350,31 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
         // 6. 重用及模組化評估
         sb.AppendLine("## 6. 重用及模組化評估");
         sb.AppendLine();
-        if(!string.IsNullOrWhiteSpace(bp?.ReuseAndModularityAssessment)) {
+        if(!string.IsNullOrWhiteSpace(qg?.ReuseVerificationAssessment)) {
+            sb.AppendLine(qg.ReuseVerificationAssessment.Trim());
+            sb.AppendLine();
+        } else if(!string.IsNullOrWhiteSpace(bp?.ReuseAndModularityAssessment)) {
             sb.AppendLine(bp.ReuseAndModularityAssessment.Trim());
             sb.AppendLine();
         }
-        sb.AppendLine("- **查證邊界聲明**：既有能力僅比對目前登入帳號具權限之 AI-SQG 已登錄目錄；未登錄或未查證之 CSIT／KM／企業既有 API 一律視為「未驗證」，不可假設可直接重用。");
+        if(qg is not null) {
+            sb.AppendLine("### AI 設計品質 Gate 與模組化審查摘要");
+            sb.AppendLine($"- **品質 Gate 判定**：`{qg.Verdict}` — {qg.VerdictSummary}");
+            if(!string.IsNullOrWhiteSpace(qg.ConsolidationPlan.UnifiedResourceManagement))
+                sb.AppendLine($"- **統一資源／設備控制邊界**：{qg.ConsolidationPlan.UnifiedResourceManagement}");
+            if(qg.ConsolidationPlan.MergeSuggestions.Length>0) {
+                sb.AppendLine("- **AI 建議模組合併紀錄**：");
+                foreach(var mg in qg.ConsolidationPlan.MergeSuggestions)
+                    sb.AppendLine($"  - `{string.Join(" + ",mg.SourceModules)}` → **{mg.TargetModuleName}**（主職責：{mg.PrimaryResponsibility}；理由：{mg.Reason}）");
+            }
+            if(!string.IsNullOrWhiteSpace(preparation?.QualityGateDecisionNote))
+                sb.AppendLine($"- **工程師決策紀錄**：{preparation.QualityGateDecisionNote}");
+            sb.AppendLine();
+        } else if(!string.IsNullOrWhiteSpace(preparation?.QualityGateDecisionNote)) {
+            sb.AppendLine($"- **工程師模組化決策紀錄**：{preparation.QualityGateDecisionNote}");
+            sb.AppendLine();
+        }
+        sb.AppendLine("- **查證邊界聲明**：既有能力僅比對目前登入帳號具權限之 AI-SQG 授權登錄目錄；**授權目錄未查得項目不等於公司不存在**，開發前仍須人工查證既有公司能力，不可假設未查證之 CSIT／KM／企業 API 可直接重用，亦不可將未查得直接宣稱為全部必須新開發。");
         sb.AppendLine();
 
         // 7. 權限、安全與異常處理
@@ -373,9 +417,28 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
         sb.AppendLine();
         var risks=new List<string>();
         if(bp?.OpenQuestionsAndRisks.Length>0) risks.AddRange(bp.OpenQuestionsAndRisks);
+        if(qg is not null) {
+            foreach(var gap in qg.SpecGaps) {
+                var item=$"[{gap.Severity}/{gap.Category}] {gap.Title}：{gap.BlockingReason}（建議修正：{gap.ConcreteFix}；來源：{gap.EvidenceSource}）";
+                if(!risks.Any(x=>x.Equals(item,StringComparison.Ordinal))) risks.Add(item);
+            }
+            foreach(var ac in qg.AnswerConsistencyFindings.Where(x=>x.FindingType!="Consistent")) {
+                var item=$"[回答檢查/{ac.FindingType}] {ac.QuestionText} — {ac.Explanation}（建議：{ac.SuggestedResolution}）";
+                if(!risks.Any(x=>x.Equals(item,StringComparison.Ordinal))) risks.Add(item);
+            }
+        }
         if(preparation?.PendingItems.Length>0)
-            foreach(var pItem in preparation.PendingItems)
-                if(!risks.Any(x=>x.Equals(pItem,StringComparison.Ordinal))) risks.Add(pItem);
+            foreach(var pItem in preparation.PendingItems) {
+                var resolvedItem=pItem;
+                foreach(var kv in qaMetaMap) {
+                    if(kv.Key.StartsWith("ai:",StringComparison.Ordinal)) {
+                        var legacyPrefix="AI 動態確認項目（"+kv.Key[3..]+"）";
+                        if(resolvedItem.StartsWith(legacyPrefix,StringComparison.Ordinal))
+                            resolvedItem=kv.Value.QuestionText+resolvedItem[legacyPrefix.Length..];
+                    }
+                }
+                if(!risks.Any(x=>x.Equals(resolvedItem,StringComparison.Ordinal))) risks.Add(resolvedItem);
+            }
         if(aiWasStale)
             risks.Add("需求或附件異動後尚未重新執行 DGX AI 分析，確認前請重新核對差異。");
         if(risks.Count==0)
@@ -399,6 +462,13 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             sb.AppendLine($"- **流程圖視覺判讀狀態**：`{bp?.Flowchart.VisualStatus ?? (preparation?.FlowchartVisualStatus ?? "Analyzed")}`（僅供參考，非正式核准）");
         } else {
             sb.AppendLine($"- **DGX AI 分析狀態**：{(aiWasStale?"先前分析已因輸入異動而過期，本版未引用過期分析":"本版未引用 DGX AI 分析（純工程師輸入與本機整理）")}");
+        }
+        if(boundQgReport is not null && boundQgArtifact is not null && qg is not null) {
+            sb.AppendLine($"- **AI 設計品質 Gate 判定**：`{qg.Verdict}`（模型：`{boundQgReport.ModelVersion}` · 時間：`{boundQgReport.CapturedAt:O}`）");
+            sb.AppendLine($"- **品質 Gate 輸入快照摘要**：`{boundQgReport.InputDigest}`");
+            sb.AppendLine($"- **品質 Gate 報告存證 SHA-256**：`{boundQgArtifact.ContentDigest}`");
+            if(!string.IsNullOrWhiteSpace(preparation?.QualityGateDecisionNote))
+                sb.AppendLine($"- **工程師品質決策紀錄**：{preparation.QualityGateDecisionNote}");
         }
         sb.AppendLine();
         sb.AppendLine("### 來源文件與附件版本清冊");

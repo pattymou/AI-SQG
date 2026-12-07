@@ -3,7 +3,7 @@ using AI.SQG.SharedKernel;
 
 namespace AI.SQG.Adapters.Abstractions;
 
-public enum AiAnalysisTask { Design, CodeReview }
+public enum AiAnalysisTask { Design, CodeReview, DesignQualityGate }
 public enum AiInputKind { Requirement, DocumentText, Image, DesignBasis, SourceCode, CatalogCoverage }
 
 // Controlled local references, never a client-supplied URL or permission to send data.
@@ -29,7 +29,7 @@ public sealed class AiAnalysisRequest
             Contract.Id(input.Id);Contract.Defined(input.Kind);Contract.Digest(input.ContentDigest);Contract.Text(input.MediaType);Contract.Text(input.ReadStatus);ArgumentNullException.ThrowIfNull(input.Location);
         }
         if(scope is not null && scope.ProjectId!=project)throw new UnauthorizedAccessException("Wrong scope project.");
-        if(task==AiAnalysisTask.Design && !Inputs.Any(x=>x.Kind==AiInputKind.Requirement))throw new ArgumentException("Design needs a requirement input.");
+        if(task is AiAnalysisTask.Design or AiAnalysisTask.DesignQualityGate && !Inputs.Any(x=>x.Kind==AiInputKind.Requirement))throw new ArgumentException("Design needs a requirement input.");
         if(task==AiAnalysisTask.CodeReview){
             if(scope is null)throw new ArgumentException("Code review needs a frozen design and source scope.");scope.RequireCode();
             if(!Inputs.Any(x=>x.Kind==AiInputKind.DesignBasis)||!Inputs.Any(x=>x.Kind==AiInputKind.SourceCode))throw new ArgumentException("Exact design and code evidence required.");
@@ -97,6 +97,71 @@ public sealed record AiDesignBlueprint(
     public AiClarifyingQuestion[] ClarifyingQuestions {get;init;}=[];
 }
 
+public sealed record AiModuleOverlapFinding(
+    string Severity,
+    string[] InvolvedModules,
+    string OverlapType,
+    string Reason,
+    string EvidenceSource,
+    string SuggestedAction);
+
+public sealed record AiModuleMergeSuggestion(
+    string[] SourceModules,
+    string TargetModuleName,
+    string PrimaryResponsibility,
+    string Reason);
+
+public sealed record AiModuleSplitSuggestion(
+    string SourceModule,
+    string[] TargetModules,
+    string Reason);
+
+public sealed record AiNormalizedModuleSpec(
+    string Name,
+    string UniqueResponsibility,
+    string InterfaceContract,
+    string Dependencies,
+    string SplitRationale,
+    string ReuseVerificationStatus,
+    string Classification);
+
+public sealed record AiModuleConsolidationPlan(
+    string[] KeepModules,
+    AiModuleMergeSuggestion[] MergeSuggestions,
+    AiModuleSplitSuggestion[] SplitSuggestions,
+    AiNormalizedModuleSpec[] NormalizedModules,
+    string UnifiedResourceManagement);
+
+public sealed record AiAnswerConsistencyFinding(
+    string QuestionKey,
+    string QuestionText,
+    string EngineerAnswer,
+    string FindingType,
+    string Severity,
+    string Explanation,
+    string[] ConflictingSources,
+    string SuggestedResolution);
+
+public sealed record AiSpecGapFinding(
+    string Category,
+    string Severity,
+    string Title,
+    string BlockingReason,
+    string ConcreteFix,
+    string EvidenceSource,
+    bool IsBlocking);
+
+public sealed record AiDesignQualityReport(
+    string Verdict,
+    string VerdictSummary,
+    string[] BlockingReasons,
+    AiModuleOverlapFinding[] ModuleOverlaps,
+    AiModuleConsolidationPlan ConsolidationPlan,
+    AiAnswerConsistencyFinding[] AnswerConsistencyFindings,
+    AiSpecGapFinding[] SpecGaps,
+    string ReuseVerificationAssessment,
+    string[] EngineerNextActions);
+
 // Model output is a proposal, never an ApprovalReceipt. Citations must resolve to exact inputs.
 public sealed record AiCitation(Guid InputId,string ContentDigest,string Locator);
 public sealed record AiObservation(string Topic,string Conclusion,string Severity,string Certainty,
@@ -105,6 +170,7 @@ public sealed record AiAnalysisReport(string SchemaVersion,string InputDigest,st
     AiAnalysisTask Task,DateTimeOffset CapturedAt,AiObservation[] Observations)
 {
     public AiDesignBlueprint? DesignBlueprint {get;init;}
+    public AiDesignQualityReport? QualityGate {get;init;}
     public string[]? InputDigests {get;init;}
 }
 public sealed class AiAnalysisOutput

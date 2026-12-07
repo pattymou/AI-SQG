@@ -5,6 +5,7 @@ public sealed record PreparationDocument(Guid Id,string FileName,int Version,str
 {
     public bool IsSystemGenerated {get;init;}
 }
+public sealed record SavedQuestionMetadata(string QuestionText,string WhyNeeded,string SourceReference,string? AskedByModel=null);
 public sealed record PreparationQuestion(string Id,string Prompt,string Reason,string Answer);
 public sealed record ProposedModuleInput(string Responsibility,string InterfaceContract,string ChangeReason,string ReusePotential,string NoSplitRationale,string Classification);
 public sealed record PreparationState(string SchemaVersion,string InputDigest,DateTimeOffset RecordedAt,bool ReadCompleted,
@@ -22,6 +23,12 @@ public sealed record PreparationState(string SchemaVersion,string InputDigest,Da
     public bool AiAnalysisCurrent {get;init;}
     public bool HasVisualFlowchart {get;init;}
     public string? FlowchartVisualStatus {get;init;}
+    public Dictionary<string,SavedQuestionMetadata> QuestionCatalog {get;init;}=[];
+    public string? QualityGateVerdict {get;init;}
+    public string? QualityGateInputDigest {get;init;}
+    public string? QualityGateArtifactKey {get;init;}
+    public bool QualityGateCurrent {get;init;}
+    public string? QualityGateDecisionNote {get;init;}
 }
 public sealed record PreparationEdit(string Action,Dictionary<string,string>? Answers=null,Dictionary<string,string>? DocumentNotes=null,string? DesignText=null,Guid[]? ProposalIds=null,bool Confirm=false,int? Step=null,string[]? ReviewedDocuments=null)
 {
@@ -36,6 +43,12 @@ public sealed record PreparationEdit(string Action,Dictionary<string,string>? An
     public bool AllowLocalFallback {get;init;}
     public Guid? ReplaceProposalId {get;init;}
     public ProposedModuleInput? ReplacementModule {get;init;}
+    public Dictionary<string,SavedQuestionMetadata>? QuestionCatalogUpdates {get;init;}
+    public string? QualityGateVerdict {get;init;}
+    public string? QualityGateInputDigest {get;init;}
+    public string? QualityGateArtifactKey {get;init;}
+    public bool QualityGateCurrent {get;init;}
+    public string? QualityGateDecisionNote {get;init;}
 }
 public interface IDesignPreparation
 {

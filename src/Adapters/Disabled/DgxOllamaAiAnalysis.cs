@@ -167,13 +167,14 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             string usedModel = selectedModel;
             List<AiObservation>? observations = null;
             AiDesignBlueprint? blueprint = null;
+            AiDesignQualityReport? qualityGate = null;
             string? lastFormatIssue = null;
 
             for (var attempt = 1; attempt <= maxAttempts; attempt++)
             {
                 var attemptSystemPrompt = attempt == 1
                     ? systemPrompt
-                    : systemPrompt + "\n\n【受控精簡重試模式】前次回應因長度遭截斷或 JSON 未閉合。本次請嚴格精簡：observations 最多 2 項（每項 1 句）、每個陣列元素精煉至 1 句以內、suggestedModules 2～4 項、clarifyingQuestions 2～4 項，務必輸出完整且合法閉合的單一 JSON 物件，不可超長截斷。";
+                    : systemPrompt + "\n\n【受控精簡重試模式】前次回應因長度遭截斷或 JSON 未閉合。本次請嚴格精簡：observations 最多 2 項（每項 1 句）、每個陣列元素精煉至 1 句以內、模組與問題各保留最關鍵項目，務必輸出完整且合法閉合的單一 JSON 物件，不可超長截斷。";
 
                 var payload = new Dictionary<string, object?>
                 {
@@ -184,7 +185,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     ["options"] = new Dictionary<string, object>
                     {
                         ["temperature"] = 0,
-                        ["num_predict"] = request.Task == AiAnalysisTask.Design ? 4096 : 2048
+                        ["num_predict"] = request.Task is AiAnalysisTask.Design or AiAnalysisTask.DesignQualityGate ? 4096 : 2048
                     },
                     ["messages"] = new object[]
                     {
@@ -231,7 +232,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
 
                 try
                 {
-                    (observations, blueprint) = ParseAndValidateResponse(request, content, sentRasterImages, unparsedVisualFiles);
+                    (observations, blueprint, qualityGate) = ParseAndValidateResponse(request, content, sentRasterImages, unparsedVisualFiles);
                     break;
                 }
                 catch (JsonException)
@@ -262,6 +263,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 validated.Observations.ToArray())
             {
                 DesignBlueprint = blueprint,
+                QualityGate = qualityGate,
                 InputDigests = request.Inputs.Select(x => x.ContentDigest).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
             };
 
@@ -271,9 +273,12 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             var digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
             var modCount = blueprint?.SuggestedModules.Length ?? 0;
             var qCount = blueprint?.ClarifyingQuestions.Length ?? 0;
-            var summary = request.Task == AiAnalysisTask.CodeReview
-                ? $"DGX 本機模型 {usedModel} 已完成程式碼審查（共 {report.Observations.Length} 項觀察；僅供人工參考，不具核准效力）。"
-                : $"DGX 本機模型 {usedModel} 已完成{(sentRasterImages > 0 ? "多模態設計與流程圖視覺分析" : "需求與架構設計分析")}（共 {report.Observations.Length} 項觀察、{modCount} 項建議模組、{qCount} 題待確認提問；僅供工程師編修參考，不具核准效力）。";
+            var summary = request.Task switch
+            {
+                AiAnalysisTask.CodeReview => $"DGX 本機模型 {usedModel} 已完成程式碼審查（共 {report.Observations.Length} 項觀察；僅供人工參考，不具核准效力）。",
+                AiAnalysisTask.DesignQualityGate => $"DGX 本機模型 {usedModel} 已完成設計品質 Gate 審查（判定：{qualityGate?.Verdict ?? "NEEDS_REVISION"}；模組重疊 {qualityGate?.ModuleOverlaps.Length ?? 0} 項、回答矛盾 {qualityGate?.AnswerConsistencyFindings.Count(x => x.FindingType != "Consistent") ?? 0} 項、規格缺漏 {qualityGate?.SpecGaps.Length ?? 0} 項）。",
+                _ => $"DGX 本機模型 {usedModel} 已完成{(sentRasterImages > 0 ? "多模態設計與流程圖視覺分析" : "需求與架構設計分析")}（共 {report.Observations.Length} 項觀察、{modCount} 項建議模組、{qCount} 題待確認提問；僅供工程師編修參考，不具核准效力）。"
+            };
 
             return new AdapterResult(
                 request.CorrelationId,
@@ -395,6 +400,122 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
               }
               規則：不可憑空捏造未出現的程式碼；資訊不足請標註 InsufficientInformation；必須至少提供 2 項具體觀察。
               """
+            : request.Task == AiAnalysisTask.DesignQualityGate
+            ? """
+              你是企業軟體品質治理平台（AI-SQG）的「AI 設計品質 Gate 與模組化審查顧問」。你的任務不是重寫需求摘要，而是像資深架構師一樣嚴格審查輸入中的：原始需求、流程圖判讀結果、工程師問答紀錄、已選模組清單、設計說明與授權目錄範圍。
+              【嚴格審查規則】
+              1. **模組化深度審查（絕不可只看模組名稱字串是否相同）**：請綜合比較每個已選模組的「實際職責、輸入輸出契約、相依方向、在流程圖中負責的節點」，精準找出：
+                 - Duplicate（功能重複，如兩個模組都負責紀錄或儲存同類資料）
+                 - Overlap（職責重疊，如環境初始化與連接／設定管理重複控管同一組資源）
+                 - BoundaryCrossover（責任邊界交叉不清，如流程編排／點位控制／任務調度模組的職責敘述同時包辦了底層工具、協定或量測執行模組的具體操作，必須標記為 High，並要求編排層僅負責流程狀態與排程，底層模組專責單一工具／協定執行）
+                 - CircularDependency（循環相依或反向相依）
+                 - OverSplit（過度拆分）或 MissingCapability（缺少核心流程編排 Orchestrator、統一設備／共享資源控制邊界、共用契約介面或結果報告責任）
+                 每項發現必須寫出具體理由與引用來源（模組名稱與對應流程節點）。
+              2. **提出具體模組化改善方案（consolidationPlan）**：
+                 - 明確列出建議保留（keepModules）、建議合併（mergeSuggestions：來源模組清單、合併後目標模組名稱、唯一主職責、合併理由）、建議拆分（splitSuggestions）、統一設備／共享資源管理邊界（unifiedResourceManagement）。
+                 - 提出完整正規化後的模組清單（normalizedModules，2～6 個職責單一、無重複、無循環相依的模組），每模組須有唯一主職責、具體 I/O 契約、單向相依關係、拆分邊界、與誠實的重用查證狀態；若有同類外部工具／協定／引擎（如多種測試工具或多種外部供應商），應透過統一契約／介面隔離，而非混在編排層中。
+                 - 你的方案僅供工程師採納或編修，不可假稱已覆寫工程師確認版本。
+              3. **逐筆檢查工程師回答的切題性與矛盾（answerConsistencyFindings）**：
+                 - 針對輸入中每一筆 (questionKey, questionText, engineerAnswer)，嚴格檢查：
+                   (a) 是否真正回答原問題？若回答與問題主題無關（例如問某項配置／模式／位置，卻回答不相干的工具名稱或版本），必須標記 findingType="OffTopic"（疑似答非所問，絕不可視為已確認）。
+                   (b) 務必逐一交叉比對「原始需求、流程圖節點文字（特別是軟體／工具／API／協定／硬體版本號或門檻數值）、設計說明」與「每一條工程師回答」；若任何版本號、協定、規則或技術限制互相衝突（即使該筆回答同時已被標記為 OffTopic），必須額外新增一筆 findingType="VersionConflict"（或 "Contradiction"）且 severity="High"，在 conflictingSources 同時明確列出雙方原始來源（例如「流程圖節點：...」與「工程師回答：...」），要求工程師明確確認正確版本或註記待確認，**嚴禁 AI 自行猜測哪個版本正確**！
+                   (c) 若回答切題且無矛盾，標記 findingType="Consistent"。
+              4. **開發關鍵規格完整性檢查（specGaps）**：
+                 - 檢查是否缺少影響開發的關鍵規格：Pass/Fail 判定規則、失敗重試／異常恢復機制、設備／硬體／共享資源安全鎖定與釋放、具體 I/O 介面與資料格式契約（JSON／CSV／Schema）、關鍵權限隔離與安全邊界、可執行驗收測試條件。
+                 - 凡影響開發契約、設備安全、重要權限、測試判定的重大未解缺漏，必須標記 isBlocking=true、severity="High" 或 "Critical"，並寫明 blockingReason、concreteFix、evidenceSource。
+                 - 非關鍵細節可設 isBlocking=false、severity="Low" 或 "Medium"（允許列為待確認，不需全部填完才可通過）。
+              5. **重用查證誠實性（reuseVerificationAssessment）**：
+                 - 絕不可因授權目錄為空或未命中，就宣稱「公司沒有既有模組／所有模組必須全部新開發」！必須明確區分「已於授權目錄查證」與「授權目錄未查得（待工程師人工查證公司既有能力，不可等同不存在）」。
+              6. **嚴格品質 Gate 判定（verdict）**：
+                 - NEEDS_REVISION：存在任一 isBlocking=true 重大缺漏、或任一 High/Critical 模組重複／重疊／邊界衝突／循環相依、或任一 OffTopic／VersionConflict／Contradiction 矛盾。
+                 - REVIEW_REQUIRED：無上述阻擋項，但存在可接受且需工程師明確確認記錄的風險或待確認細節。
+                 - PASS：主要規格完整、模組無重複與邊界衝突、回答切題一致。
+              7. 請精煉輸出（observations 2～3 則重點，每個欄位 1～2 句），確保輸出完整合法閉合的單一 JSON 物件，不可超長截斷。
+
+              請以繁體中文輸出**嚴格 JSON**（不要加 Markdown 圍欄或額外文字），格式如下：
+              {
+                "observations": [
+                  {
+                    "topic": "審查重點主題",
+                    "conclusion": "精煉核心審查結論（1～2 句）",
+                    "severity": "Informational|Low|Medium|High|Critical",
+                    "certainty": "Verified|Inferred|InsufficientInformation",
+                    "citations": [{ "inputId": "上方清單中的確切 GUID", "locator": "模組名稱／流程節點／問答編號" }],
+                    "improvement": "具體修正動作（1 句）"
+                  }
+                ],
+                "qualityGate": {
+                  "verdict": "PASS|NEEDS_REVISION|REVIEW_REQUIRED",
+                  "verdictSummary": "整體設計品質判定摘要（2～3 句）",
+                  "blockingReasons": ["若為 NEEDS_REVISION，逐項列出具體阻擋原因"],
+                  "moduleOverlaps": [
+                    {
+                      "severity": "Low|Medium|High|Critical",
+                      "involvedModules": ["模組A", "模組B"],
+                      "overlapType": "Duplicate|Overlap|BoundaryCrossover|CircularDependency|OverSplit|MissingCapability",
+                      "reason": "依實際職責、I/O 與流程說明為何重複、重疊或邊界不清",
+                      "evidenceSource": "引用模組契約或流程圖節點",
+                      "suggestedAction": "具體合併、拆分或釐清建議"
+                    }
+                  ],
+                  "consolidationPlan": {
+                    "keepModules": ["建議直接保留之模組名稱"],
+                    "mergeSuggestions": [
+                      {
+                        "sourceModules": ["原模組1", "原模組2"],
+                        "targetModuleName": "建議合併後模組名稱",
+                        "primaryResponsibility": "合併後的唯一主要職責",
+                        "reason": "合併理由與消除的重疊"
+                      }
+                    ],
+                    "splitSuggestions": [
+                      {
+                        "sourceModule": "過大或混雜之原模組",
+                        "targetModules": ["拆分模組A", "拆分模組B"],
+                        "reason": "拆分理由"
+                      }
+                    ],
+                    "unifiedResourceManagement": "統一設備／共享資源／外部邊界控制責任說明",
+                    "normalizedModules": [
+                      {
+                        "name": "正規化後具體模組名稱",
+                        "uniqueResponsibility": "唯一主要職責（1 句）",
+                        "interfaceContract": "明確 I/O 契約、資料格式與錯誤碼（1 句）",
+                        "dependencies": "單向相依目標（不可循環相依）",
+                        "splitRationale": "拆分與不應過度拆分理由",
+                        "reuseVerificationStatus": "授權目錄查證狀態（未查得須標註待人工查證，不可寫成不存在）",
+                        "classification": "Internal|SharedCandidate"
+                      }
+                    ]
+                  },
+                  "answerConsistencyFindings": [
+                    {
+                      "questionKey": "原問答 key",
+                      "questionText": "完整原始問題文字",
+                      "engineerAnswer": "工程師實際回答",
+                      "findingType": "OffTopic|VersionConflict|Contradiction|Ambiguous|Consistent",
+                      "severity": "Informational|Low|Medium|High|Critical",
+                      "explanation": "為何判定切題、答非所問或存在衝突",
+                      "conflictingSources": ["來源1（如流程圖原文）", "來源2（如工程師回答）"],
+                      "suggestedResolution": "要求工程師確認或選擇的具體動作（禁止 AI 自行猜測版本）"
+                    }
+                  ],
+                  "specGaps": [
+                    {
+                      "category": "InterfaceContract|DataFormat|ErrorHandling|PassFailCriteria|DeviceResourceSafety|PermissionSecurity|AcceptanceTest|ReuseVerification",
+                      "severity": "Low|Medium|High|Critical",
+                      "title": "缺漏項目名稱",
+                      "blockingReason": "為何會影響開發或造成風險",
+                      "concreteFix": "工程師應補充的具體規格內容",
+                      "evidenceSource": "對應需求段落、流程圖節點或問題",
+                      "isBlocking": true
+                    }
+                  ],
+                  "reuseVerificationAssessment": "依據授權目錄範圍的誠實重用查證說明（未查得不等於公司不存在）",
+                  "engineerNextActions": ["具體修正步驟 1", "具體修正步驟 2"]
+                }
+              }
+              """
             : """
               你是企業軟體品質治理平台（AI-SQG）的資深系統架構與需求設計顧問（本機 DGX 推論）。你的輸出僅供工程師編修與確認，絕非正式核准。
               請嚴格根據受控輸入（需求文字、本機解析文件、補充回答、授權既有能力目錄，以及實際附加的 PNG/JPG 流程圖），產出具體、可直接指導開發的設計藍圖與觀察。
@@ -467,7 +588,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         return (systemPrompt, sb.ToString(), images, images.Count, unparsedVisualFiles);
     }
 
-    private static (List<AiObservation> Observations, AiDesignBlueprint? Blueprint) ParseAndValidateResponse(
+    private (List<AiObservation> Observations, AiDesignBlueprint? Blueprint, AiDesignQualityReport? QualityGate) ParseAndValidateResponse(
         AiAnalysisRequest request,
         string rawContent,
         int sentRasterImages,
@@ -476,8 +597,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         var cleaned = StripJsonFence(rawContent);
         using var doc = JsonDocument.Parse(cleaned);
 
-        var observations = ParseObservations(request, doc.RootElement);
         AiDesignBlueprint? blueprint = null;
+        AiDesignQualityReport? qualityGate = null;
 
         if (request.Task == AiAnalysisTask.Design &&
             doc.RootElement.ValueKind == JsonValueKind.Object &&
@@ -485,6 +606,40 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             bpEl.ValueKind == JsonValueKind.Object)
         {
             blueprint = ParseDesignBlueprint(bpEl, sentRasterImages, unparsedVisualFiles);
+        }
+
+        if (request.Task == AiAnalysisTask.DesignQualityGate)
+        {
+            var qgEl = doc.RootElement.ValueKind == JsonValueKind.Object &&
+                       doc.RootElement.TryGetProperty("qualityGate", out var qgProp) &&
+                       qgProp.ValueKind == JsonValueKind.Object
+                ? qgProp
+                : doc.RootElement;
+            if (qgEl.ValueKind != JsonValueKind.Object || (!qgEl.TryGetProperty("verdict", out _) && !qgEl.TryGetProperty("moduleOverlaps", out _) && !qgEl.TryGetProperty("specGaps", out _)))
+                throw new JsonException("DesignQualityGate JSON missing qualityGate structure.");
+            qualityGate = ParseDesignQualityReport(qgEl, request, store);
+        }
+
+        List<AiObservation> observations;
+        try
+        {
+            observations = ParseObservations(request, doc.RootElement);
+        }
+        catch (JsonException) when (request.Task == AiAnalysisTask.DesignQualityGate && qualityGate is not null)
+        {
+            var defaultInput = request.Inputs.FirstOrDefault(x => x.Kind == AiInputKind.DocumentText)
+                            ?? request.Inputs.FirstOrDefault(x => x.Kind == AiInputKind.Requirement)
+                            ?? request.Inputs[0];
+            observations =
+            [
+                new AiObservation(
+                    $"設計品質 Gate 判定：{qualityGate.Verdict}",
+                    Truncate(qualityGate.VerdictSummary, 4000),
+                    qualityGate.Verdict == "NEEDS_REVISION" ? "High" : qualityGate.Verdict == "REVIEW_REQUIRED" ? "Medium" : "Informational",
+                    "Inferred",
+                    [new AiCitation(defaultInput.Id, defaultInput.ContentDigest, "設計品質 Gate 整體評估")],
+                    Truncate(qualityGate.EngineerNextActions.FirstOrDefault() ?? "請依設計品質 Gate 審查結果逐項修正後重新檢查。", 1000))
+            ];
         }
 
         // If raster images were sent, guarantee an Inferred visual observation citing an actual raster image exists.
@@ -507,7 +662,280 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
         }
 
-        return (observations, blueprint);
+        return (observations, blueprint, qualityGate);
+    }
+
+    private static AiDesignQualityReport ParseDesignQualityReport(JsonElement qg, AiAnalysisRequest request, IArtifactStore store)
+    {
+        var overlaps = new List<AiModuleOverlapFinding>();
+        if (qg.TryGetProperty("moduleOverlaps", out var ovEl) && ovEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in ovEl.EnumerateArray().Take(15))
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var reason = GetStr(item, "reason", "detail", "description");
+                if (string.IsNullOrWhiteSpace(reason)) continue;
+                var rawType = (GetStr(item, "overlapType", "type", "category") ?? "Overlap").Trim();
+                var overlapType = rawType switch
+                {
+                    "Duplicate" or "Overlap" or "BoundaryCrossover" or "CircularDependency" or "OverSplit" or "MissingCapability" => rawType,
+                    _ when rawType.Contains("dup", StringComparison.OrdinalIgnoreCase) => "Duplicate",
+                    _ when rawType.Contains("circ", StringComparison.OrdinalIgnoreCase) => "CircularDependency",
+                    _ when rawType.Contains("cross", StringComparison.OrdinalIgnoreCase) || rawType.Contains("bound", StringComparison.OrdinalIgnoreCase) => "BoundaryCrossover",
+                    _ when rawType.Contains("split", StringComparison.OrdinalIgnoreCase) => "OverSplit",
+                    _ when rawType.Contains("miss", StringComparison.OrdinalIgnoreCase) => "MissingCapability",
+                    _ => "Overlap"
+                };
+                overlaps.Add(new AiModuleOverlapFinding(
+                    NormalizeSeverity(GetStr(item, "severity")),
+                    GetStrArray(item, "involvedModules", "modules"),
+                    overlapType,
+                    Truncate(reason, 1200),
+                    Truncate(GetStr(item, "evidenceSource", "source", "evidence") ?? "已選模組職責與流程節點", 400),
+                    Truncate(GetStr(item, "suggestedAction", "action", "fix") ?? "建議釐清職責邊界或合併重疊模組。", 600)));
+            }
+        }
+
+        var keepModules = Array.Empty<string>();
+        var merges = new List<AiModuleMergeSuggestion>();
+        var splits = new List<AiModuleSplitSuggestion>();
+        var normalized = new List<AiNormalizedModuleSpec>();
+        var unifiedRes = "";
+        if (qg.TryGetProperty("consolidationPlan", out var cpEl) && cpEl.ValueKind == JsonValueKind.Object)
+        {
+            keepModules = GetStrArray(cpEl, "keepModules", "keep");
+            unifiedRes = Truncate(GetStr(cpEl, "unifiedResourceManagement", "resourceManagement") ?? "", 1500);
+            if (cpEl.TryGetProperty("mergeSuggestions", out var mgEl) && mgEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var m in mgEl.EnumerateArray().Take(10))
+                {
+                    if (m.ValueKind != JsonValueKind.Object) continue;
+                    var target = GetStr(m, "targetModuleName", "target", "name");
+                    if (string.IsNullOrWhiteSpace(target)) continue;
+                    merges.Add(new AiModuleMergeSuggestion(
+                        GetStrArray(m, "sourceModules", "sources"),
+                        Truncate(target, 120),
+                        Truncate(GetStr(m, "primaryResponsibility", "responsibility") ?? target, 800),
+                        Truncate(GetStr(m, "reason", "rationale") ?? "消除模組職責重複與邊界重疊。", 800)));
+                }
+            }
+            if (cpEl.TryGetProperty("splitSuggestions", out var spEl) && spEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var sp in spEl.EnumerateArray().Take(8))
+                {
+                    if (sp.ValueKind != JsonValueKind.Object) continue;
+                    var src = GetStr(sp, "sourceModule", "source", "module");
+                    if (string.IsNullOrWhiteSpace(src)) continue;
+                    splits.Add(new AiModuleSplitSuggestion(
+                        Truncate(src, 120),
+                        GetStrArray(sp, "targetModules", "targets"),
+                        Truncate(GetStr(sp, "reason", "rationale") ?? "拆分混雜職責以維持單一責任。", 800)));
+                }
+            }
+            if (cpEl.TryGetProperty("normalizedModules", out var nmEl) && nmEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var nm in nmEl.EnumerateArray().Take(8))
+                {
+                    if (nm.ValueKind != JsonValueKind.Object) continue;
+                    var name = GetStr(nm, "name", "moduleName", "title");
+                    var resp = GetStr(nm, "uniqueResponsibility", "responsibility", "purpose");
+                    if (string.IsNullOrWhiteSpace(name) && string.IsNullOrWhiteSpace(resp)) continue;
+                    name ??= Truncate(resp!, 60);
+                    resp ??= name;
+                    var reuseRaw = GetStr(nm, "reuseVerificationStatus", "reuseAssessment", "reuse") ?? "授權目錄未查得，待工程師人工查證公司既有能力（不可直接視為不存在）。";
+                    var reuseSafe = EnforceHonestReuseWording(reuseRaw);
+                    var rawCls = (GetStr(nm, "classification", "proposedClassification") ?? "Internal").Trim();
+                    normalized.Add(new AiNormalizedModuleSpec(
+                        Truncate(name, 120),
+                        Truncate(resp, 1000),
+                        Truncate(GetStr(nm, "interfaceContract", "contract", "io") ?? "輸入／輸出介面契約待工程師確認。", 1200),
+                        Truncate(GetStr(nm, "dependencies", "dependsOn") ?? "單向依賴（待工程師確認）。", 800),
+                        Truncate(GetStr(nm, "splitRationale", "rationale") ?? "保持單一主要職責，避免與其他模組邊界重疊。", 800),
+                        Truncate(reuseSafe, 800),
+                        rawCls.Equals("SharedCandidate", StringComparison.OrdinalIgnoreCase) ? "SharedCandidate" : "Internal"));
+                }
+            }
+        }
+        var plan = new AiModuleConsolidationPlan(keepModules, merges.ToArray(), splits.ToArray(), normalized.ToArray(), unifiedRes);
+
+        var consistency = new List<AiAnswerConsistencyFinding>();
+        if (qg.TryGetProperty("answerConsistencyFindings", out var acEl) && acEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in acEl.EnumerateArray().Take(15))
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var qText = GetStr(item, "questionText", "question") ?? "";
+                var ans = GetStr(item, "engineerAnswer", "answer") ?? "";
+                var exp = GetStr(item, "explanation", "reason", "detail") ?? "";
+                if (string.IsNullOrWhiteSpace(qText) && string.IsNullOrWhiteSpace(exp)) continue;
+                var rawFt = (GetStr(item, "findingType", "type", "status") ?? "Consistent").Trim();
+                var ft = rawFt switch
+                {
+                    "OffTopic" or "VersionConflict" or "Contradiction" or "Ambiguous" or "Consistent" => rawFt,
+                    _ when rawFt.Contains("off", StringComparison.OrdinalIgnoreCase) || rawFt.Contains("irrel", StringComparison.OrdinalIgnoreCase) => "OffTopic",
+                    _ when rawFt.Contains("ver", StringComparison.OrdinalIgnoreCase) => "VersionConflict",
+                    _ when rawFt.Contains("confl", StringComparison.OrdinalIgnoreCase) || rawFt.Contains("contra", StringComparison.OrdinalIgnoreCase) => "Contradiction",
+                    _ when rawFt.Contains("ambig", StringComparison.OrdinalIgnoreCase) => "Ambiguous",
+                    _ => "Consistent"
+                };
+                var sev = NormalizeSeverity(GetStr(item, "severity"));
+                if (ft is "OffTopic" or "VersionConflict" or "Contradiction" && sev is "Informational" or "Low")
+                    sev = "High";
+                consistency.Add(new AiAnswerConsistencyFinding(
+                    Truncate(GetStr(item, "questionKey", "key", "id") ?? "", 64),
+                    Truncate(qText, 500),
+                    Truncate(ans, 1000),
+                    ft,
+                    sev,
+                    Truncate(exp, 1000),
+                    GetStrArray(item, "conflictingSources", "sources"),
+                    Truncate(GetStr(item, "suggestedResolution", "resolution", "action") ?? "請工程師明確修正回答或標註待確認（AI 不得自行猜測）。", 600)));
+            }
+        }
+
+        var specGaps = new List<AiSpecGapFinding>();
+        if (qg.TryGetProperty("specGaps", out var sgEl) && sgEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in sgEl.EnumerateArray().Take(15))
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var title = GetStr(item, "title", "name", "gap");
+                var blockingReason = GetStr(item, "blockingReason", "reason", "detail");
+                if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(blockingReason)) continue;
+                var sev = NormalizeSeverity(GetStr(item, "severity"));
+                var isBlocking = item.TryGetProperty("isBlocking", out var blk) && blk.ValueKind == JsonValueKind.True;
+                if (sev == "Critical") isBlocking = true;
+                specGaps.Add(new AiSpecGapFinding(
+                    Truncate(GetStr(item, "category", "type") ?? "InterfaceContract", 64),
+                    sev,
+                    Truncate(title ?? blockingReason!, 200),
+                    Truncate(blockingReason ?? title!, 800),
+                    Truncate(GetStr(item, "concreteFix", "fix", "suggestedFix") ?? "請於設計說明或模組契約補充明確規格與驗收條件。", 800),
+                    Truncate(GetStr(item, "evidenceSource", "source", "evidence") ?? "需求內容與流程圖節點", 400),
+                    isBlocking));
+            }
+        }
+
+        // Cross-source version conflict safety net: if deterministic extraction from the controlled quality-gate JSON input
+        // found unresolved version conflicts between requirement/flowchart and engineer answers, ensure they are NEVER silently omitted
+        // (and ALWAYS list BOTH original sources without AI guessing which version is correct).
+        var qgJsonInput = request.Inputs.FirstOrDefault(x => x.Kind == AiInputKind.DocumentText && x.MediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase));
+        if (qgJsonInput is not null)
+        {
+            try
+            {
+                using var inputDoc = JsonDocument.Parse(store.Read(qgJsonInput.Location.ObjectKey, qgJsonInput.ContentDigest));
+                if (inputDoc.RootElement.TryGetProperty("detectedCrossSourceVersionConflicts", out var vcArr) && vcArr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var vc in vcArr.EnumerateArray().Take(10))
+                    {
+                        if (vc.ValueKind != JsonValueKind.Object) continue;
+                        var comp = GetStr(vc, "component") ?? "";
+                        var qKey = GetStr(vc, "questionKey") ?? "";
+                        var qText = GetStr(vc, "questionText") ?? qKey;
+                        var ans = GetStr(vc, "engineerAnswer") ?? "";
+                        var refVer = GetStr(vc, "referenceVersions") ?? "";
+                        var ansVer = GetStr(vc, "answerVersions") ?? "";
+                        var refSrc = GetStr(vc, "referenceSource") ?? "";
+                        var ansSrc = GetStr(vc, "answerSource") ?? "";
+                        if (string.IsNullOrWhiteSpace(comp) || string.IsNullOrWhiteSpace(refVer) || string.IsNullOrWhiteSpace(ansVer)) continue;
+                        var alreadyReported = consistency.Any(c =>
+                            c.FindingType == "VersionConflict" &&
+                            (c.Explanation.Contains(comp, StringComparison.OrdinalIgnoreCase) ||
+                             c.ConflictingSources.Any(s => s.Contains(comp, StringComparison.OrdinalIgnoreCase))));
+                        if (!alreadyReported)
+                        {
+                            consistency.Add(new AiAnswerConsistencyFinding(
+                                Truncate(qKey, 64),
+                                Truncate(qText, 500),
+                                Truncate(ans, 1000),
+                                "VersionConflict",
+                                "High",
+                                Truncate($"偵測到跨來源版本衝突：「{comp}」在參考來源標示版本 {refVer}，但工程師回答中標示版本 {ansVer}；版本衝突不可由 AI 猜測，須由工程師明確確認正式採用版本或標註待確認。", 1000),
+                                [Truncate(refSrc, 400), Truncate(ansSrc, 400)],
+                                Truncate($"請工程師核對雙方來源並明確指定「{comp}」正式版本（例如確認採用 {refVer} 或更新流程圖與規格文件以統一版本），並重新執行品質 Gate 檢查。", 600)));
+                        }
+                    }
+                }
+            }
+            catch { /* Ignore malformed optional input metadata; LLM findings remain intact */ }
+        }
+
+        // Programmatic verdict enforcement: NEVER allow PASS when blocking gaps, high/critical overlaps, or off-topic/version conflicts exist!
+        var blockingReasons = GetStrArray(qg, "blockingReasons", "blockers").ToList();
+        var hasBlockingOverlap = overlaps.Any(o => o.Severity is "High" or "Critical" && o.OverlapType is "Duplicate" or "Overlap" or "BoundaryCrossover" or "CircularDependency");
+        var hasBlockingAnswerIssue = consistency.Any(c => c.FindingType is "OffTopic" or "VersionConflict" or "Contradiction");
+        var hasBlockingGap = specGaps.Any(g => g.IsBlocking);
+
+        if (hasBlockingOverlap)
+        {
+            foreach (var o in overlaps.Where(x => x.Severity is "High" or "Critical" && x.OverlapType is "Duplicate" or "Overlap" or "BoundaryCrossover" or "CircularDependency").Take(4))
+            {
+                var line = $"模組化問題（{o.OverlapType}）：{string.Join("／", o.InvolvedModules)} — {o.Reason}";
+                if (!blockingReasons.Any(r => r.Contains(o.OverlapType, StringComparison.OrdinalIgnoreCase) && o.InvolvedModules.Any(m => r.Contains(m, StringComparison.OrdinalIgnoreCase))))
+                    blockingReasons.Add(Truncate(line, 400));
+            }
+        }
+        if (hasBlockingAnswerIssue)
+        {
+            foreach (var c in consistency.Where(x => x.FindingType is "OffTopic" or "VersionConflict" or "Contradiction").Take(4))
+            {
+                var line = $"回答一致性問題（{c.FindingType}）：{c.QuestionText} — {c.Explanation}";
+                if (!blockingReasons.Any(r => r.Contains(c.FindingType, StringComparison.OrdinalIgnoreCase) && (!string.IsNullOrEmpty(c.QuestionKey) && r.Contains(c.QuestionKey, StringComparison.OrdinalIgnoreCase))))
+                    blockingReasons.Add(Truncate(line, 400));
+            }
+        }
+        if (hasBlockingGap)
+        {
+            foreach (var g in specGaps.Where(x => x.IsBlocking).Take(4))
+            {
+                var line = $"關鍵規格缺漏（{g.Category}）：{g.Title} — {g.BlockingReason}";
+                if (!blockingReasons.Any(r => r.Contains(g.Title, StringComparison.OrdinalIgnoreCase)))
+                    blockingReasons.Add(Truncate(line, 400));
+            }
+        }
+
+        var rawVerdict = (GetStr(qg, "verdict", "status", "result") ?? "NEEDS_REVISION").Trim().ToUpperInvariant();
+        var verdict = rawVerdict is "PASS" or "NEEDS_REVISION" or "REVIEW_REQUIRED" ? rawVerdict : "NEEDS_REVISION";
+        if (hasBlockingOverlap || hasBlockingAnswerIssue || hasBlockingGap || blockingReasons.Count > 0)
+            verdict = "NEEDS_REVISION";
+        else if (verdict == "PASS" && (specGaps.Count > 0 || overlaps.Count > 0 || consistency.Any(c => c.FindingType == "Ambiguous")))
+            verdict = "REVIEW_REQUIRED";
+
+        var reuseAssessment = EnforceHonestReuseWording(
+            GetStr(qg, "reuseVerificationAssessment", "reuseAssessment")
+            ?? "僅完成目前登入帳號具權限之 AI-SQG 授權目錄比對；未查得項目不得視為公司不存在，須由工程師另行查證既有能力。");
+
+        var summary = GetStr(qg, "verdictSummary", "summary")
+            ?? (verdict switch
+            {
+                "PASS" => "設計規格完整、模組職責清晰且回答一致，可進入步驟 4 封存工程師確認版開發設計。",
+                "REVIEW_REQUIRED" => "無重大阻擋錯誤，但存在需工程師明確確認記錄之風險或待確認細節。",
+                _ => $"發現 {blockingReasons.Count} 項影響開發的重大模組重疊、回答矛盾或關鍵規格缺漏，請修正後重新檢查。"
+            });
+
+        return new AiDesignQualityReport(
+            verdict,
+            Truncate(summary, 1500),
+            blockingReasons.Distinct(StringComparer.Ordinal).Take(12).ToArray(),
+            overlaps.ToArray(),
+            plan,
+            consistency.ToArray(),
+            specGaps.ToArray(),
+            Truncate(reuseAssessment, 1500),
+            GetStrArray(qg, "engineerNextActions", "nextActions", "actions"));
+    }
+
+    private static string EnforceHonestReuseWording(string text)
+    {
+        var t = (text ?? "").Trim();
+        if (string.IsNullOrEmpty(t))
+            return "僅完成授權登錄目錄比對；未查得項目不等於公司不存在，仍須人工查證既有公司能力。";
+        var claimsAllNew = t.Contains("全部需新開發") || t.Contains("全部需自研") || t.Contains("均需自研") || t.Contains("全部必須新開發") || t.Contains("公司沒有");
+        var hasDisclaimer = t.Contains("不等於不存在") || t.Contains("不可視為不存在") || t.Contains("待人工查證") || t.Contains("未查證");
+        if (claimsAllNew && !hasDisclaimer)
+            t += "（補充查證邊界：僅比對目前授權登錄目錄，未查得不等於公司不存在既有模組，開發前仍須人工查證。）";
+        return t;
     }
 
     private static AiDesignBlueprint ParseDesignBlueprint(JsonElement bp, int sentRasterImages, List<string> unparsedVisualFiles)
@@ -560,7 +988,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 var contract = GetStr(m, "interfaceContract", "contract", "io") ?? "輸入／輸出介面待工程師依需求補齊。";
                 var deps = GetStr(m, "dependencies", "dependsOn") ?? "無額外跨模組相依（待工程師確認）。";
                 var split = GetStr(m, "splitRationale", "noSplitRationale", "rationale") ?? "依單一職責獨立邊界，避免過度細拆增加維護成本。";
-                var reuse = GetStr(m, "reuseAssessment", "reusePotential", "reuse") ?? "僅依授權登錄目錄比對，未驗證既有 CSIT/KM API 可直接重用。";
+                var reuse = EnforceHonestReuseWording(GetStr(m, "reuseAssessment", "reusePotential", "reuse") ?? "僅依授權登錄目錄比對，未查得項目不等於不存在，須人工查證既有公司能力。");
                 var rawClass = (GetStr(m, "classification", "proposedClassification") ?? "Internal").Trim();
                 var classification = rawClass.Equals("SharedCandidate", StringComparison.OrdinalIgnoreCase) ? "SharedCandidate" : "Internal";
 
@@ -589,7 +1017,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             Truncate(GetStr(bp, "proposedWorkflowAndSimplification", "workflowSimplification", "proposedWorkflow") ?? "", 3000),
             Truncate(GetStr(bp, "systemArchitectureAndDataFlow", "architecture", "dataFlow") ?? "", 4000),
             modules.ToArray(),
-            Truncate(GetStr(bp, "reuseAndModularityAssessment", "modularityAssessment", "reuseAssessment") ?? "", 2500),
+            Truncate(EnforceHonestReuseWording(GetStr(bp, "reuseAndModularityAssessment", "modularityAssessment", "reuseAssessment") ?? ""), 2500),
             Truncate(GetStr(bp, "securityPermissionsAndErrors", "securityAndErrors", "security") ?? "", 3000),
             GetStrArray(bp, "developmentTasks", "tasks", "workItems"),
             GetStrArray(bp, "acceptanceTests", "testCases", "acceptanceCriteria"),
@@ -614,10 +1042,17 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             var question = GetStr(item, "question", "prompt", "title")?.Trim();
             if (string.IsNullOrWhiteSpace(question) || !seenText.Add(question)) continue;
             idx++;
-            var rawId = (GetStr(item, "id", "key") ?? $"q{idx}").Trim().ToLowerInvariant();
+            var rawId = (GetStr(item, "id", "key") ?? "").Trim().ToLowerInvariant();
             var cleanId = new string(rawId.Where(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-').Take(28).ToArray());
-            if (string.IsNullOrWhiteSpace(cleanId) || !seenIds.Add(cleanId))
-                cleanId = $"q{idx}";
+            // Prevent sequential q1/q2/q3 ID collisions across multiple AI re-runs by hashing generic sequential IDs to content-stable IDs.
+            var isGenericSequential = string.IsNullOrWhiteSpace(cleanId) || Regex.IsMatch(cleanId, @"^q\d{1,2}$");
+            if (isGenericSequential)
+            {
+                var qHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(question)))[..8];
+                cleanId = $"q_{qHash}";
+            }
+            if (!seenIds.Add(cleanId))
+                cleanId = $"q_{idx}_{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(question)))[..6]}";
             seenIds.Add(cleanId);
             var why = GetStr(item, "whyNeeded", "reason", "impact") ?? "確認此項目有助於決定架構邊界與實作規格。";
             var source = GetStr(item, "sourceReference", "source", "node", "locator") ?? "需求內容與上傳附件";

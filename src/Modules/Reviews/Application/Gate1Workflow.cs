@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using AI.SQG.SharedKernel;
 using AI.SQG.Adapters.Abstractions;
 using AI.SQG.Design.Contracts;
@@ -10,6 +11,7 @@ namespace AI.SQG.Reviews.Application;
 
 public sealed record CaseSummary(Guid Intake,string Text,string State,long RowVersion);
 public sealed record AiAnalysisSnapshot(AiAnalysisReport Report,string ArtifactKey,string ArtifactDigest,bool IsCurrent);
+public sealed record DesignQualityGateSnapshot(AiAnalysisReport Report,string ArtifactKey,string ArtifactDigest,bool IsCurrent);
 public sealed record CaseDetails(Guid Project,Guid Intake,Guid CaseId,string State,long RowVersion,
     Guid? SubmittedVersion,IntakeDetails Draft,IReadOnlyList<string?[]> Decisions,IReadOnlyList<string?[]> Events,int WizardStep=1);
 public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDesignDrafts design,IGateDecisions decisions,IWorkspaceAuthorization authorization,IDesignPreparation preparation,IAiAnalysis ai,IArtifactStore files)
@@ -45,6 +47,333 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
 
     private const string RealDesignAiAuthor="DGX-AI-DESIGN/1.0";
     private const string DesignAiContextAuthor="AI-DESIGN-CONTEXT/1.0";
+    private const string QualityGateAuthor="DGX-AI-QUALITY-GATE/1.0";
+    private const string QualityGateInputAuthor="AI-QUALITY-GATE-INPUT/1.0";
+
+    private Dictionary<string,SavedQuestionMetadata> ResolveQuestionCatalog(IDataSession s,Guid p,Guid i,PreparationState prep)
+    {
+        var map=new Dictionary<string,SavedQuestionMetadata>(StringComparer.OrdinalIgnoreCase);
+        var aiReports=s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),RealDesignAiAuthor)
+            .Select(r=>JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(r[0]!,r[1]!)))
+            .Where(rep=>rep?.DesignBlueprint?.ClarifyingQuestions is {Length:>0})
+            .OrderBy(rep=>rep!.CapturedAt)
+            .ToArray();
+        // Apply chronologically so latest run's wording wins for legacy sequential keys, while saved QuestionCatalog entries take highest priority.
+        foreach(var rep in aiReports)
+            foreach(var q in rep!.DesignBlueprint!.ClarifyingQuestions)
+                map["ai:"+q.Id]=new SavedQuestionMetadata(q.Question,q.WhyNeeded,q.SourceReference,rep.ModelVersion);
+        if(prep.QuestionCatalog is {Count:>0})
+            foreach(var kv in prep.QuestionCatalog)
+                map[kv.Key]=kv.Value;
+        return map;
+    }
+
+    private AiAnalysisRequest BuildDesignQualityGateRequest(IDataSession s,Guid p,Guid i,bool persistInput)
+    {
+        var draft=design.Read(s,p,i);
+        var prep=preparation.Read(s,p,i);
+        var superseded=draft.Artifacts.Where(x=>x.PreviousArtifactId is not null).Select(x=>x.PreviousArtifactId!.Value).ToHashSet();
+        var activeArtifacts=draft.Artifacts.Where(x=>!superseded.Contains(x.ArtifactId)).ToArray();
+
+        var inputs=new List<AiInputReference>();
+        var req=activeArtifacts.LastOrDefault(a=>a.Kind=="Requirement" && a.Location.ObjectKey.EndsWith(".txt",StringComparison.OrdinalIgnoreCase))
+            ?? draft.Artifacts.LastOrDefault(a=>a.Kind=="Requirement" && a.Location.ObjectKey.EndsWith(".txt",StringComparison.OrdinalIgnoreCase));
+        if(req is null)
+            throw new InvalidOperationException("找不到受控需求文字附件，無法執行設計品質 Gate 檢查。");
+        inputs.Add(new(new(p),req.ArtifactId,AiInputKind.Requirement,req.Location,req.Digest,"text/plain","ReadSuccess"));
+
+        var latestDesignAi=s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),RealDesignAiAuthor)
+            .Select(r=>JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(r[0]!,r[1]!)))
+            .Where(rep=>rep is not null)
+            .OrderByDescending(rep=>rep!.CapturedAt)
+            .FirstOrDefault();
+
+        var qCatalog=ResolveQuestionCatalog(s,p,i,prep);
+        var qaRecords=prep.Answers
+            .OrderBy(kv=>kv.Key,StringComparer.Ordinal)
+            .Select(kv=>{
+                var hasMeta=qCatalog.TryGetValue(kv.Key,out var meta);
+                return new{
+                    questionKey=kv.Key,
+                    questionText=hasMeta ? meta!.QuestionText : LegacyQuestionLabel(kv.Key),
+                    whyNeeded=hasMeta ? meta!.WhyNeeded : "基礎設計背景確認",
+                    sourceReference=hasMeta ? meta!.SourceReference : "步驟 2 補充問答",
+                    engineerAnswer=kv.Value
+                };
+            }).ToArray();
+
+        var selectedSet=prep.ProposalIds.ToHashSet();
+        var selectedModules=draft.Proposals
+            .Where(m=>selectedSet.Contains(m.ProposalId))
+            .OrderBy(m=>m.ProposalId)
+            .Select(m=>new{
+                proposalId=m.ProposalId,
+                name=m.Responsibility,
+                interfaceContract=m.InterfaceContract,
+                responsibilityAndDependencies=m.ChangeReason,
+                reuseAssessment=m.ReusePotential,
+                splitRationale=m.NoSplitRationale,
+                classification=m.ProposedClassification.ToString()
+            }).ToArray();
+
+        var catalogCaps=s.Query("SELECT p.name,c.name,c.version,c.contract_digest FROM catalog.capability c JOIN catalog.project p ON p.id=c.project_id ORDER BY p.name,c.name LIMIT 100")
+            .Select(r=>new{project=r[0],name=r[1],version=r[2],contractDigest=r[3]}).ToArray();
+
+        var versionConflicts=DetectCrossSourceVersionConflicts(
+            draft.Text,
+            latestDesignAi?.DesignBlueprint?.Flowchart,
+            prep.Documents.Where(d=>!d.IsSystemGenerated).ToArray(),
+            qaRecords.Select(q=>(q.questionKey,q.questionText,q.engineerAnswer)).ToArray());
+
+        var gatePayload=new{
+            schemaVersion="ai-quality-gate-input/1.0",
+            requirementText=draft.Text,
+            userAttachments=prep.Documents.Where(d=>!d.IsSystemGenerated).OrderBy(d=>d.Id).Select(d=>new{
+                fileName=d.FileName,version=d.Version,digest=d.Digest,status=d.Status,
+                extractedText=d.Text.Length>12000?d.Text[..12000]:d.Text,
+                humanSummary=d.HumanSummary
+            }).ToArray(),
+            flowchartAnalysis=latestDesignAi?.DesignBlueprint?.Flowchart,
+            latestAiDesignModel=latestDesignAi?.ModelVersion,
+            latestAiDesignInputDigest=latestDesignAi?.InputDigest,
+            qaRecords,
+            detectedCrossSourceVersionConflicts=versionConflicts,
+            selectedModules,
+            designText=prep.DesignText,
+            authorizedCatalogCapabilities=catalogCaps,
+            catalogCoverageNote="僅查詢目前登入帳號具權限之 AI-SQG 授權目錄前 100 項；授權目錄未查得項目絕不可宣稱公司不存在或全部必須新開發，必須列為待人工查證。"
+        };
+
+        var payloadBytes=JsonSerializer.SerializeToUtf8Bytes(gatePayload);
+        var payloadDigest=Convert.ToHexStringLower(SHA256.HashData(payloadBytes));
+
+        var existingPayload=s.Query("SELECT id::text,object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3 AND content_digest=$4 ORDER BY id DESC LIMIT 1",
+            p.ToString(),i.ToString(),QualityGateInputAuthor,payloadDigest).FirstOrDefault();
+
+        if(existingPayload is not null)
+        {
+            inputs.Add(new(new(p),Guid.Parse(existingPayload[0]!),AiInputKind.DocumentText,new("phase1-dev",existingPayload[1]!),existingPayload[2]!,"application/json","ReadSuccess"));
+        }
+        else if(persistInput)
+        {
+            var key=files.Put(p,i,Guid.NewGuid(),".json",payloadBytes);
+            var id=design.RecordAiAnalysis(s,p,i,QualityGateInputAuthor,payloadDigest,new("phase1-dev",key));
+            inputs.Add(new(new(p),id,AiInputKind.DocumentText,new("phase1-dev",key),payloadDigest,"application/json","ReadSuccess"));
+        }
+        else
+        {
+            var synthId=new Guid(SHA256.HashData(payloadBytes).AsSpan(0,16));
+            inputs.Add(new(new(p),synthId,AiInputKind.DocumentText,new("phase1-dev",$"{p:D}/{i:D}/qgate-{payloadDigest[..12]}.json"),payloadDigest,"application/json","ReadSuccess"));
+        }
+
+        return new AiAnalysisRequest(i,new(p),AiAnalysisTask.DesignQualityGate,inputs);
+    }
+
+    private static readonly Regex GenericVersionPattern=new(
+        @"(?<![A-Za-z0-9])(?<name>[A-Za-z][A-Za-z_-]{2,24})(?:\s*(?:v|ver\.?|version|版本|，[^0-9\r\n]{0,12}?版本)\s*|\s+v?|\s*)(?<ver>\d+(?:\.\d+)*(?:\s*[/、]\s*\d+(?:\.\d+)*)*)(?![A-Za-z0-9])",
+        RegexOptions.Compiled|RegexOptions.IgnoreCase);
+    private static readonly Regex DeprecationPrefixPattern=new(
+        @"(停用|淘汰|棄用|不使用|取代|廢除|而非|不是|不採用|舊版|deprecat|replace|not\s+use)[^。\r\n]{0,12}$",
+        RegexOptions.Compiled|RegexOptions.IgnoreCase);
+    private static readonly HashSet<string> NonToolVersionStopwords=new(StringComparer.OrdinalIgnoreCase){
+        "step","phase","point","port","com","sha","utf","iso","http","https","tcp","udp","line","page","part","item",
+        "case","test","mode","model","version","ver","sec","min","max","timeout","retry","retries","attempt","angle",
+        "angles","count","limit","size","level","tier","day","days","hour","hours","gate","draft","plan"
+    };
+
+    private static object[] DetectCrossSourceVersionConflicts(
+        string requirementText,
+        AiFlowchartAnalysis? flowchart,
+        PreparationDocument[] userDocs,
+        (string Key,string QuestionText,string Answer)[] qaRecords)
+    {
+        var refSources=new List<(string Label,string Text)>{("原始需求",requirementText)};
+        if(flowchart is not null)
+        {
+            foreach(var node in flowchart.Nodes) refSources.Add(("流程圖節點",node));
+            foreach(var seq in flowchart.ExecutionSequence) refSources.Add(("流程圖執行順序",seq));
+            foreach(var br in flowchart.DecisionBranches) refSources.Add(("流程圖分支條件",br));
+            foreach(var ext in flowchart.ExternalInteractions) refSources.Add(("流程圖外部互動",ext));
+        }
+        foreach(var doc in userDocs)
+        {
+            if(!string.IsNullOrWhiteSpace(doc.Text)) refSources.Add(($"附件文字（{doc.FileName}）",doc.Text));
+            if(!string.IsNullOrWhiteSpace(doc.HumanSummary)) refSources.Add(($"附件人工說明（{doc.FileName}）",doc.HumanSummary));
+        }
+
+        // Map normalized component name -> list of (DisplayName, Versions[], SourceSnippet)
+        var refMap=new Dictionary<string,(string Display,HashSet<string> Versions,string SourceSnippet)>(StringComparer.OrdinalIgnoreCase);
+        foreach(var (label,text) in refSources)
+        {
+            if(string.IsNullOrWhiteSpace(text)) continue;
+            foreach(var (name,vers) in ExtractToolVersions(text))
+            {
+                if(!refMap.TryGetValue(name,out var cur))
+                {
+                    var snippet=text.Length>120?text[..120]+"…":text;
+                    refMap[name]=(name,new HashSet<string>(vers,StringComparer.OrdinalIgnoreCase),$"{label}：{snippet}");
+                }
+                else
+                {
+                    foreach(var v in vers) cur.Versions.Add(v);
+                }
+            }
+        }
+
+        var conflicts=new List<object>();
+        var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach(var qa in qaRecords)
+        {
+            if(string.IsNullOrWhiteSpace(qa.Answer)) continue;
+            foreach(var (name,ansVers) in ExtractToolVersions(qa.Answer))
+            {
+                if(!refMap.TryGetValue(name,out var refInfo)) continue;
+                var overlaps=ansVers.Any(av=>refInfo.Versions.Any(rv=>
+                    rv.Equals(av,StringComparison.OrdinalIgnoreCase)
+                    || rv.StartsWith(av+".",StringComparison.OrdinalIgnoreCase)
+                    || av.StartsWith(rv+".",StringComparison.OrdinalIgnoreCase)));
+                if(overlaps) continue;
+                var dedupKey=$"{name}|{qa.Key}";
+                if(!seen.Add(dedupKey)) continue;
+                conflicts.Add(new{
+                    component=refInfo.Display,
+                    questionKey=qa.Key,
+                    questionText=qa.QuestionText,
+                    engineerAnswer=qa.Answer,
+                    referenceVersions=string.Join("/",refInfo.Versions.OrderBy(x=>x,StringComparer.Ordinal)),
+                    answerVersions=string.Join("/",ansVers.OrderBy(x=>x,StringComparer.Ordinal)),
+                    referenceSource=refInfo.SourceSnippet,
+                    answerSource=$"工程師回答（{qa.Key}）：{qa.Answer}"
+                });
+            }
+        }
+        return conflicts.ToArray();
+    }
+
+    private static List<(string Name,string[] Versions)> ExtractToolVersions(string text)
+    {
+        var grouped=new Dictionary<string,(string Display,HashSet<string> Vers)>(StringComparer.OrdinalIgnoreCase);
+        foreach(Match m in GenericVersionPattern.Matches(text))
+        {
+            var name=m.Groups["name"].Value.Trim();
+            if(NonToolVersionStopwords.Contains(name)) continue;
+            var prefixStart=Math.Max(0,m.Index-16);
+            var prefix=text[prefixStart..m.Index];
+            if(DeprecationPrefixPattern.IsMatch(prefix)) continue;
+            var rawVer=m.Groups["ver"].Value;
+            var vers=rawVer.Split(['/','、'],StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries);
+            if(vers.Length==0) continue;
+            if(!grouped.TryGetValue(name,out var entry))
+                grouped[name]=entry=(name,new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+            foreach(var v in vers) entry.Vers.Add(v);
+        }
+        return grouped.Values.Select(x=>(x.Display,x.Vers.ToArray())).ToList();
+    }
+
+    private static string LegacyQuestionLabel(string id)=>id switch{
+        "users"=>"使用對象與情境",
+        "data"=>"資料來源與更新方式",
+        "features"=>"第一版核心功能",
+        "security"=>"權限與安全需求",
+        "integration"=>"外部系統與介面整合",
+        "acceptance"=>"成功範例與異常處理",
+        _=>id
+    };
+
+    public DesignQualityGateSnapshot? ReadDesignQualityGate(Guid p,Guid i)
+    {
+        using var s=sessions.Open(authorization.Require(actor,WorkspaceAction.Read));Case(s,p,i);
+        var rows=s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),QualityGateAuthor);
+        if(rows.Count==0)return null;
+        var currentDigest=BuildDesignQualityGateRequest(s,p,i,persistInput:false).InputDigest;
+        return rows.Select(r=>{
+            var key=r[0]!;var dig=r[1]!;
+            var rep=JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(key,dig))!;
+            return new DesignQualityGateSnapshot(rep,key,dig,rep.InputDigest==currentDigest);
+        }).OrderByDescending(x=>x.Report.CapturedAt).First();
+    }
+
+    public async Task<DesignQualityGateSnapshot> RunDesignQualityGateAsync(Guid p,Guid i,CancellationToken ct)
+    {
+        authorization.Require(actor,WorkspaceAction.AuthorDraft);
+        if(!ai.Availability.Available || !ai.Availability.IsRealModel)
+            throw new InvalidOperationException("DGX AI 服務無法連線：無法執行設計品質 Gate 檢查（系統不會將 AI 不可用偽裝為 PASS）。");
+
+        AiAnalysisRequest request;
+        using(var s=sessions.Open(actor.Subject))
+        {
+            Lock(s,p);var c=Case(s,p,i);
+            if(c[1] is not("Draft" or "ChangesRequested"))throw new StaleVersionException("案件目前不可執行設計品質檢查。");
+            var prep=preparation.Read(s,p,i);
+            if(prep.ProposalIds.Length==0 || prep.DesignText.Length<30)
+                throw new InvalidOperationException("請先完成設計草稿與模組選擇，再執行設計品質 Gate 檢查。");
+            request=BuildDesignQualityGateRequest(s,p,i,persistInput:true);
+            s.Commit();
+        }
+
+        var result=await ai.AnalyzeAsync(request,ct);
+        if(result.Status!=AdapterStatus.Completed || result.Artifacts.Length!=1 || result.InputDigest!=request.InputDigest)
+            throw new InvalidOperationException(string.IsNullOrWhiteSpace(result.Message)
+                ? "DGX AI 設計品質 Gate 檢查未完成（系統不會將失敗偽裝為 PASS），請稍後重試。"
+                : result.Message);
+
+        var artifact=result.Artifacts[0];
+        var report=JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(artifact.Location.ObjectKey,artifact.Digest))
+            ?? throw new InvalidOperationException("DGX AI 設計品質 Gate 結果無法解析。");
+        if(report.QualityGate is null)
+            throw new InvalidOperationException("DGX AI 設計品質 Gate 未回傳結構化判定，系統未視為 PASS，請重試。");
+
+        authorization.Require(actor,WorkspaceAction.AuthorDraft);
+        using(var s=sessions.Open(actor.Subject))
+        {
+            Lock(s,p);var c=Case(s,p,i);
+            if(c[1] is not("Draft" or "ChangesRequested"))throw new StaleVersionException("檢查期間案件狀態已變更。");
+            design.RecordAiAnalysis(s,p,i,QualityGateAuthor,artifact.Digest,artifact.Location);
+            preparation.Edit(s,p,i,new PreparationEdit("record-quality-gate"){
+                QualityGateVerdict=report.QualityGate.Verdict,
+                QualityGateInputDigest=report.InputDigest,
+                QualityGateArtifactKey=artifact.Location.ObjectKey,
+                QualityGateCurrent=true
+            });
+            Event(s,p,i,"DesignQualityGateCompleted",artifact.Digest);
+            s.Commit();
+        }
+        return new DesignQualityGateSnapshot(report,artifact.Location.ObjectKey,artifact.Digest,true);
+    }
+
+    public PreparationState AdoptQualityGateConsolidation(Guid p,Guid i,long expected)
+    {
+        authorization.Require(actor,WorkspaceAction.AuthorDraft);
+        using var s=sessions.Open(actor.Subject);
+        var c=Mutable(s,p,i,expected);
+        var rows=s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),QualityGateAuthor);
+        if(rows.Count==0)throw new InvalidOperationException("尚未執行設計品質 Gate 檢查，無法採納模組合併方案。");
+        var currentDigest=BuildDesignQualityGateRequest(s,p,i,persistInput:false).InputDigest;
+        var latest=rows.Select(r=>JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(r[0]!,r[1]!))!)
+            .OrderByDescending(x=>x.CapturedAt).First();
+        if(latest.InputDigest!=currentDigest || latest.QualityGate is null)
+            throw new InvalidOperationException("先前設計品質 Gate 檢查已過期，請先重新檢查再採納合併建議。");
+        var norm=latest.QualityGate.ConsolidationPlan.NormalizedModules;
+        if(norm.Length==0)throw new InvalidOperationException("本次品質檢查未產生正規化模組清單。");
+
+        var oldCount=preparation.Read(s,p,i).ProposalIds.Length;
+        var seed=norm.Select(m=>new ProposedModuleInput(
+            m.Name,
+            m.InterfaceContract,
+            $"{m.UniqueResponsibility}｜相依關係：{m.Dependencies}",
+            m.ReuseVerificationStatus,
+            m.SplitRationale,
+            m.Classification)).ToArray();
+        var note=$"工程師於 {DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm} UTC 明確採納 AI 模組化合併建議（將 {oldCount} 個原模組正規化為 {seed.Length} 個單一職責模組；不覆寫既有已確認版本）。";
+        preparation.Edit(s,p,i,new PreparationEdit("apply-consolidation"){
+            SeedModules=seed,
+            QualityGateDecisionNote=note
+        });
+        s.Query("UPDATE reviews.review_case SET wizard_step=3,row_version=row_version+1 WHERE project_id=$1::uuid AND id=$2::uuid",p.ToString(),c[0]);
+        Event(s,p,i,"DesignConsolidationAdopted",Contract.Hash(seed.Select(x=>x.Responsibility).ToArray()));
+        s.Commit();
+        return Preparation(p,i);
+    }
 
     private AiAnalysisRequest BuildDesignAiRequest(IDataSession s,Guid p,Guid i,bool persistContext)
     {
@@ -232,6 +561,11 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
                 m.Classification)).ToArray()
             : BuildFallbackModulesFromObservations(report);
 
+        var qUpdates=new Dictionary<string,SavedQuestionMetadata>(StringComparer.Ordinal);
+        if(bp?.ClarifyingQuestions is {Length:>0})
+            foreach(var q in bp.ClarifyingQuestions)
+                qUpdates["ai:"+q.Id]=new SavedQuestionMetadata(q.Question,q.WhyNeeded,q.SourceReference,report.ModelVersion);
+
         var draftText=BuildEditableDesignDraft(report);
         preparation.Edit(s,p,i,new PreparationEdit("apply-ai-draft",DesignText:draftText){
             SeedModules=seedModules,
@@ -241,7 +575,8 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             AiArtifactKey=artifactKey,
             AiAnalysisCurrent=true,
             HasVisualFlowchart=bp?.Flowchart.HasVisualInput ?? false,
-            FlowchartVisualStatus=bp?.Flowchart.VisualStatus ?? "Analyzed"
+            FlowchartVisualStatus=bp?.Flowchart.VisualStatus ?? "Analyzed",
+            QuestionCatalogUpdates=qUpdates
         });
     }
 
@@ -293,10 +628,12 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         design.AddProposal(s,p,i,responsibility,contract,reason,reuse,noSplit,classification);Bump(s,p,i,c[1]!,expected);
         Event(s,p,i,"ModuleProposed",Contract.Hash(responsibility,contract,reason,reuse,noSplit,classification));s.Commit();
     }
-    public PreparationState Preparation(Guid p,Guid i){using var s=sessions.Open(authorization.Require(actor,WorkspaceAction.Read));var c=Case(s,p,i);return preparation.Read(s,p,i) with{Step=int.Parse(c[3]!),Next=WizardNext(int.Parse(c[3]!),c[1]!)};}
+    public PreparationState Preparation(Guid p,Guid i){using var s=sessions.Open(authorization.Require(actor,WorkspaceAction.Read));var c=Case(s,p,i);var prep=preparation.Read(s,p,i);return prep with{Step=int.Parse(c[3]!),Next=WizardNext(int.Parse(c[3]!),c[1]!),QuestionCatalog=ResolveQuestionCatalog(s,p,i,prep)};}
 
     public PreparationState PrepareStep(Guid p,Guid i,long expected,PreparationEdit edit){
         authorization.Require(actor,WorkspaceAction.AuthorDraft);using var s=sessions.Open(actor.Subject);var c=Mutable(s,p,i,expected);
+        if(edit.Action=="answers" && edit.QuestionCatalogUpdates is null)
+            edit=edit with{QuestionCatalogUpdates=ResolveQuestionCatalog(s,p,i,preparation.Read(s,p,i))};
         if(edit.Action!="navigate")preparation.Edit(s,p,i,edit);
         var state=preparation.Read(s,p,i);var step=edit.Step??(edit.Action switch{"read" or "answers"=>2,"draft" or "save" or "replace-proposal" or "apply-ai-draft"=>3,"confirm"=>4,_=>int.Parse(c[3]!)});
         if(step is <1 or >4 || step>=3 && state.DesignText.Length==0 || step==4 && !state.ReadCompleted)throw new ArgumentException("Complete the prior input/draft before this step.");
@@ -316,7 +653,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
                 if(!preparation.Read(s,p,i).ReadCompleted)
                     preparation.Edit(s,p,i,new("read"));
                 if(edit.Answers?.Count>0 || edit.DocumentNotes?.Count>0)
-                    preparation.Edit(s,p,i,edit with{Action="answers"});
+                    preparation.Edit(s,p,i,edit with{Action="answers",QuestionCatalogUpdates=ResolveQuestionCatalog(s,p,i,preparation.Read(s,p,i))});
 
                 var reqDigest=BuildDesignAiRequest(s,p,i,persistContext:true).InputDigest;
                 var aiRows=s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),RealDesignAiAuthor);
@@ -358,10 +695,39 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         3=>"\u6aa2\u8996\u4e26\u7de8\u4fee AI \u8a2d\u8a08\u8207\u6a21\u7d44\u5efa\u8b70\uff0c\u524d\u5f80\u7b2c 4 \u6b65\u78ba\u8a8d",
         _=>state=="EngineerConfirmed"?"\u4e0b\u8f09\u5df2\u78ba\u8a8d\u7684\u958b\u767c\u8a2d\u8a08\u6587\u4ef6\uff0c\u958b\u59cb\u958b\u767c":"\u78ba\u8a8d\u6b64\u7248\u8a2d\u8a08\u8207\u5f85\u78ba\u8a8d\u4e8b\u9805\uff1b\u958b\u767c\u524d\u7121\u9808\u7b49\u5f85\u7368\u7acb\u4eba\u5de5\u5be9\u6838"
     };
-    public Guid ConfirmEngineering(Guid p,Guid i,long expected,bool acknowledged){
+    public Guid ConfirmEngineering(Guid p,Guid i,long expected,bool acknowledged,bool acknowledgeReviewRisks=false){
         authorization.Require(actor,WorkspaceAction.AuthorDraft);using var s=sessions.Open(actor.Subject);var c=Mutable(s,p,i,expected);
         if(c[3]!="4")throw new ArgumentException("Open the design confirmation step first.");
-        preparation.Edit(s,p,i,new("ack-engineering",Confirm:acknowledged));var state=preparation.Read(s,p,i);
+
+        string? gateAckNote=null;
+        if(ai.Availability.Available && ai.Availability.IsRealModel)
+        {
+            var currentGateDigest=BuildDesignQualityGateRequest(s,p,i,persistInput:false).InputDigest;
+            var gateRows=s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),QualityGateAuthor);
+            var matchedGate=gateRows
+                .Select(r=>JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(r[0]!,r[1]!))!)
+                .Where(rep=>rep.InputDigest==currentGateDigest && rep.QualityGate is not null)
+                .OrderByDescending(rep=>rep.CapturedAt)
+                .FirstOrDefault();
+
+            if(matchedGate is null)
+                throw new InvalidOperationException("封存前須先於步驟 3 完成最新的「AI 設計品質 Gate 檢查」（修改需求、回答、設計或模組後舊檢查已失效，系統不允許跳過或沿用過期結果）。");
+
+            var qg=matchedGate.QualityGate!;
+            if(qg.Verdict=="NEEDS_REVISION")
+            {
+                var topReasons=qg.BlockingReasons.Length>0 ? string.Join("；",qg.BlockingReasons.Take(3)) : qg.VerdictSummary;
+                throw new InvalidOperationException($"設計品質 Gate 判定為 NEEDS_REVISION（存在影響開發的重大缺漏或矛盾），請先回步驟 3 修正並重新檢查：{topReasons}");
+            }
+            if(qg.Verdict=="REVIEW_REQUIRED")
+            {
+                if(!acknowledgeReviewRisks)
+                    throw new ArgumentException("設計品質 Gate 判定為 REVIEW_REQUIRED（存在可接受但需確認之風險）；請於步驟 4 明確勾選確認接受並追蹤風險，或回步驟 3 補充修正。");
+                gateAckNote=$"工程師於 {DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm} UTC 明確確認並接受 REVIEW_REQUIRED 風險項目（非公司獨立品質核准）。";
+            }
+        }
+
+        preparation.Edit(s,p,i,new("ack-engineering",Confirm:acknowledged){QualityGateDecisionNote=gateAckNote});var state=preparation.Read(s,p,i);
         var version=design.Prepare(s,p,i,state.ProposalIds);var id=Guid.NewGuid();var basis=design.FreezeEngineer(s,p,i,version,id,state);
         s.Query("UPDATE reviews.review_case SET state='EngineerConfirmed',wizard_step=4,row_version=row_version+1 WHERE project_id=$1::uuid AND id=$2::uuid",p.ToString(),c[0]);
         Event(s,p,i,"EngineerDesignConfirmed",basis.ConfirmationDigest);s.Commit();return id;

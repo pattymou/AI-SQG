@@ -812,6 +812,118 @@ checks.Add(("DGX AI adapter stops after bounded retry and reports Chinese format
     Assert((res.Message ?? "").Contains("格式不完整") && (res.Message ?? "").Contains("截斷"));
 }));
 
+checks.Add(("DGX AI DesignQualityGate parses overlaps, consolidation, answer consistency, spec gaps, and enforces NEEDS_REVISION over false PASS", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("建立自動化審核與報表歸檔流程。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] {
+            new { topic = "模組職責重複", conclusion = "審核紀錄模組與審核日誌儲存模組皆負責寫入審核結果。", severity = "High", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "selectedModules" } }, improvement = "合併為單一審核紀錄模組。" }
+        },
+        qualityGate = new {
+            verdict = "PASS",
+            verdictSummary = "模型試圖誤判為 PASS，但實質存在嚴重問題。",
+            moduleOverlaps = new[] {
+                new { severity = "High", involvedModules = new[] { "審核紀錄模組", "審核日誌儲存模組" }, overlapType = "Duplicate", reason = "兩模組寫入同一資料表且皆處理稽核狀態。", evidenceSource = "selectedModules", suggestedAction = "合併為審核紀錄與稽核模組" }
+            },
+            consolidationPlan = new {
+                keepModules = new[] { "表單送審控制模組" },
+                mergeSuggestions = new[] { new { sourceModules = new[] { "審核紀錄模組", "審核日誌儲存模組" }, targetModuleName = "審核紀錄與稽核模組", primaryResponsibility = "統一記錄審核歷程與狀態稽核", reason = "消除重複寫入與資料不一致風險" } },
+                splitSuggestions = Array.Empty<object>(),
+                unifiedResourceManagement = "由表單送審控制模組統一管理交易鎖定與重試配額。",
+                normalizedModules = new[] {
+                    new { name = "表單送審控制模組", uniqueResponsibility = "控管送審狀態機與簽核流轉", interfaceContract = "Submit(FormId) -> ApprovalState", dependencies = "審核紀錄與稽核模組", reuseVerificationStatus = "待人工查證：授權目錄未查得", splitRationale = "隔離狀態流轉與持久化", classification = "Internal" },
+                    new { name = "審核紀錄與稽核模組", uniqueResponsibility = "統一持久化審核紀錄與稽核軌跡", interfaceContract = "AppendAudit(DecisionRecord) -> AuditId", dependencies = "無（基礎資料層）", reuseVerificationStatus = "待人工查證：授權目錄未查得", splitRationale = "合併原兩重複日誌模組", classification = "Internal" }
+                }
+            },
+            answerConsistencyFindings = new[] {
+                new { questionKey = "ai:q_abc12345", questionText = "逾時未簽核時是否自動升級通知？", engineerAnswer = "API v1", findingType = "OffTopic", severity = "High", explanation = "問題詢問簽核逾時處理，回答僅寫 API v1 未回應原問題。", conflictingSources = new[] { "問題：逾時升級", "回答：API v1" }, suggestedResolution = "請工程師重新明確回答逾時處理規則。" },
+                new { questionKey = "ai:q_def67890", questionText = "串接介面版本為何？", engineerAnswer = "API v1", findingType = "VersionConflict", severity = "High", explanation = "流程圖標註 API v2，但回答填寫 API v1，版本衝突不可由 AI 猜測。", conflictingSources = new[] { "流程圖：API v2", "工程師回答：API v1" }, suggestedResolution = "請工程師確認正式版本並統一更新。" }
+            },
+            specGaps = new[] {
+                new { category = "ErrorAndRetry", severity = "High", title = "缺少簽核逾時重試與回滾條件", blockingReason = "未定義重試次數上限與失敗補償策略。", concreteFix = "補齊重試上限、退避策略與回滾動作。", evidenceSource = "流程圖與設計說明", isBlocking = true }
+            },
+            reuseVerificationAssessment = "授權目錄中未找到任何模組，因此全部需新開發。",
+            blockingReasons = new[] { "存在高風險模組重複與版本衝突" },
+            engineerNextActions = new[] { "採納合併建議並補齊規格" }
+        }
+    });
+    var handler = new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = qgJson }
+    }));
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, handler);
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed && res.Artifacts.Length == 1);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    Assert(rep.QualityGate is not null);
+    Assert(rep.QualityGate!.Verdict == "NEEDS_REVISION");
+    Assert(rep.QualityGate.ModuleOverlaps.Length == 1 && rep.QualityGate.ConsolidationPlan.NormalizedModules.Length == 2);
+    Assert(rep.QualityGate.AnswerConsistencyFindings.Any(a => a.FindingType == "OffTopic") && rep.QualityGate.AnswerConsistencyFindings.Any(a => a.FindingType == "VersionConflict"));
+    Assert(rep.QualityGate.SpecGaps.Any(g => g.IsBlocking));
+    Assert(rep.QualityGate.ReuseVerificationAssessment.Contains("不等於公司不存在") && rep.QualityGate.ReuseVerificationAssessment.Contains("人工查證"));
+}));
+
+checks.Add(("DGX AI DesignQualityGate fails visibly without masquerading as PASS on AI error", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("品質審查連線失敗測試");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.ServiceUnavailable, "{\"error\":\"model busy\"}"));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Failed && res.Artifacts.IsEmpty && res.OutputDigest is null);
+}));
+
+checks.Add(("DGX AI ClarifyingQuestions hashes generic sequential IDs q1/q2/q3 to prevent cross-run collisions while keeping semantic IDs", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("驗證動態問題穩定識別碼");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var okJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] {
+            new { topic = "問題 ID 穩定性", conclusion = "OK", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "無" }
+        },
+        designBlueprint = new {
+            requirementSummary = "摘要",
+            userScenarios = "情境",
+            clarifyingQuestions = new[] {
+                new { id = "q1", question = "第一題：模式切換條件為何？", whyNeeded = "決定流程分支", sourceReference = "流程圖節點 A" },
+                new { id = "q2", question = "第二題：輸出報表格式為何？", whyNeeded = "決定資料契約", sourceReference = "流程圖節點 B" },
+                new { id = "retry_policy", question = "第三題：重試次數上限？", whyNeeded = "決定錯誤處理", sourceReference = "流程圖節點 C" }
+            }
+        }
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = okJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var qs = rep.DesignBlueprint!.ClarifyingQuestions;
+    Assert(qs.Length == 3);
+    Assert(qs[0].Id.StartsWith("q_") && qs[0].Id != "q1");
+    Assert(qs[1].Id.StartsWith("q_") && qs[1].Id != "q2" && qs[1].Id != qs[0].Id);
+    Assert(qs[2].Id == "retry_policy");
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {
