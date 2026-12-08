@@ -272,6 +272,7 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             AppendBulletSection(sb,"流程節點與名稱",fc.Nodes);
             AppendBulletSection(sb,"箭頭與執行順序",fc.ExecutionSequence);
             AppendBulletSection(sb,"判斷條件與分支",fc.DecisionBranches);
+            AppendBulletSection(sb,"既有失敗恢復與回圈路徑（原圖已定義）",fc.RecoveryAndLoopPaths);
             AppendBulletSection(sb,"輸入與輸出",fc.InputsAndOutputs);
             AppendBulletSection(sb,"外部系統交互",fc.ExternalInteractions);
             AppendBulletSection(sb,"異常與缺漏流程",fc.MissingOrExceptionPaths);
@@ -419,11 +420,13 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
         if(bp?.OpenQuestionsAndRisks.Length>0) risks.AddRange(bp.OpenQuestionsAndRisks);
         if(qg is not null) {
             foreach(var gap in qg.SpecGaps) {
-                var item=$"[{gap.Severity}/{gap.Category}] {gap.Title}：{gap.BlockingReason}（建議修正：{gap.ConcreteFix}；來源：{gap.EvidenceSource}）";
+                var tierLabel=gap.IsBlocking?"必須修正":(gap.EvidenceBasis=="UnresolvedRequirement"?"待確認":"建議改善");
+                var item=$"[{tierLabel}/{gap.EvidenceBasis}/{gap.Category}] {gap.Title}：{gap.BlockingReason}（建議：{gap.ConcreteFix}；來源：{gap.EvidenceSource}）";
                 if(!risks.Any(x=>x.Equals(item,StringComparison.Ordinal))) risks.Add(item);
             }
             foreach(var ac in qg.AnswerConsistencyFindings.Where(x=>x.FindingType!="Consistent")) {
-                var item=$"[回答檢查/{ac.FindingType}] {ac.QuestionText} — {ac.Explanation}（建議：{ac.SuggestedResolution}）";
+                var ftLabel=ac.FindingType switch{"OffTopic"=>"答非所問","Conflict" or "VersionConflict" or "Contradiction"=>"來源衝突","Unresolved" or "Ambiguous"=>"待確認",_=>ac.FindingType};
+                var item=$"[問答審查/{ftLabel}] {ac.QuestionText}（回答：{ac.EngineerAnswer}）— {ac.Explanation}（建議：{ac.SuggestedResolution}）";
                 if(!risks.Any(x=>x.Equals(item,StringComparison.Ordinal))) risks.Add(item);
             }
         }

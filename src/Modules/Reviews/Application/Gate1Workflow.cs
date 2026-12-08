@@ -171,7 +171,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
     }
 
     private static readonly Regex GenericVersionPattern=new(
-        @"(?<![A-Za-z0-9])(?<name>[A-Za-z][A-Za-z_-]{2,24})(?:\s*(?:v|ver\.?|version|版本|，[^0-9\r\n]{0,12}?版本)\s*|\s+v?|\s*)(?<ver>\d+(?:\.\d+)*(?:\s*[/、]\s*\d+(?:\.\d+)*)*)(?![A-Za-z0-9])",
+        @"(?<![A-Za-z0-9])(?<name>[A-Za-z][A-Za-z_-]{2,24})(?:\s*(?:v|ver\.?|version|版本|[,，][^0-9\r\n]{0,16}?版本)\s*|\s+v?|\s*)(?<ver>\d+(?:\.\d+)*(?:\s*[/、]\s*\d+(?:\.\d+)*)*)(?![A-Za-z0-9])",
         RegexOptions.Compiled|RegexOptions.IgnoreCase);
     private static readonly Regex DeprecationPrefixPattern=new(
         @"(停用|淘汰|棄用|不使用|取代|廢除|而非|不是|不採用|舊版|deprecat|replace|not\s+use)[^。\r\n]{0,12}$",
@@ -194,7 +194,10 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             foreach(var node in flowchart.Nodes) refSources.Add(("流程圖節點",node));
             foreach(var seq in flowchart.ExecutionSequence) refSources.Add(("流程圖執行順序",seq));
             foreach(var br in flowchart.DecisionBranches) refSources.Add(("流程圖分支條件",br));
+            foreach(var rec in flowchart.RecoveryAndLoopPaths) refSources.Add(("流程圖失敗恢復回圈",rec));
+            foreach(var io in flowchart.InputsAndOutputs) refSources.Add(("流程圖輸入輸出",io));
             foreach(var ext in flowchart.ExternalInteractions) refSources.Add(("流程圖外部互動",ext));
+            foreach(var uc in flowchart.UnclearItems) refSources.Add(("流程圖待核對項目",uc));
         }
         foreach(var doc in userDocs)
         {

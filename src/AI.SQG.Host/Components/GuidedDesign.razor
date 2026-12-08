@@ -283,6 +283,10 @@
                             {
                                 <p class="m-0"><strong>判斷分支：</strong>@string.Join("；", s2fc.DecisionBranches)</p>
                             }
+                            @if (s2fc.RecoveryAndLoopPaths.Length > 0)
+                            {
+                                <p class="m-0"><strong>既有失敗恢復回圈：</strong>@string.Join("；", s2fc.RecoveryAndLoopPaths)</p>
+                            }
                         </div>
                     }
 
@@ -574,6 +578,13 @@
                                         <ul class="bullet-list">@foreach (var x in fc.DecisionBranches) { <li>@x</li> }</ul>
                                     </div>
                                 }
+                                @if (fc.RecoveryAndLoopPaths.Length > 0)
+                                {
+                                    <div>
+                                        <strong>既有失敗恢復與回圈路徑（原圖已定義）</strong>
+                                        <ul class="bullet-list">@foreach (var x in fc.RecoveryAndLoopPaths) { <li>@x</li> }</ul>
+                                    </div>
+                                }
                                 @if (fc.InputsAndOutputs.Length > 0)
                                 {
                                     <div>
@@ -732,46 +743,161 @@
 
                     @if (qg is not null)
                     {
+                        var blockingOverlaps = qg.ModuleOverlaps.Where(o => o.Severity is "High" or "Critical" && o.OverlapType is "Duplicate" or "Overlap" or "BoundaryCrossover" or "CircularDependency").ToArray();
+                        var advisoryOverlaps = qg.ModuleOverlaps.Where(o => !blockingOverlaps.Contains(o)).ToArray();
+                        var blockingAnswers = qg.AnswerConsistencyFindings.Where(a => a.FindingType is "OffTopic" or "Conflict" or "VersionConflict" or "Contradiction").ToArray();
+                        var unresolvedAnswers = qg.AnswerConsistencyFindings.Where(a => a.FindingType is "Unresolved" or "Ambiguous").ToArray();
+                        var blockingGaps = qg.SpecGaps.Where(g => g.IsBlocking).ToArray();
+                        var pendingGaps = qg.SpecGaps.Where(g => !g.IsBlocking && g.EvidenceBasis == "UnresolvedRequirement").ToArray();
+                        var advisoryGaps = qg.SpecGaps.Where(g => !g.IsBlocking && g.EvidenceBasis != "UnresolvedRequirement").ToArray();
+                        var mustFixCount = blockingOverlaps.Length + blockingAnswers.Length + blockingGaps.Length;
+                        var pendingCount = unresolvedAnswers.Length + pendingGaps.Length;
+                        var advisoryCount = advisoryOverlaps.Length + advisoryGaps.Length;
+
                         <div class="banner @verdictTone mb-14">
-                            <strong>判定摘要（@qg.Verdict）</strong>
-                            <p>@qg.VerdictSummary</p>
-                            @if (qg.BlockingReasons.Length > 0)
-                            {
-                                <ul class="bullet-list mt-6">
-                                    @foreach (var br in qg.BlockingReasons)
-                                    {
-                                        <li>@br</li>
-                                    }
-                                </ul>
-                            }
+                            <strong>判定摘要（@qg.Verdict）· 必須修正 @mustFixCount 項 · 待確認 @pendingCount 項 · 建議改善 @advisoryCount 項</strong>
+                            <p class="mb-0">@qg.VerdictSummary</p>
                         </div>
 
-                        @if (qg.ModuleOverlaps.Length > 0)
+                        @if (mustFixCount > 0)
                         {
-                            <h3>① 模組重複、重疊與邊界衝突（@qg.ModuleOverlaps.Length 項）</h3>
-                            @foreach (var ov in qg.ModuleOverlaps)
+                            <h3>① 必須修正（阻擋封存，共 @mustFixCount 項）</h3>
+                            @foreach (var ov in blockingOverlaps)
                             {
                                 <article class="finding-card @WorkbenchLabels.SeverityTone(ov.Severity)">
                                     <div class="finding-head">
-                                        <h4>[@ov.OverlapType] @string.Join(" ／ ", ov.InvolvedModules)</h4>
-                                        <span class="badge @WorkbenchLabels.SeverityTone(ov.Severity)">@WorkbenchLabels.Severity(ov.Severity)</span>
+                                        <h4>[模組化／@ov.OverlapType] @string.Join(" ／ ", ov.InvolvedModules)</h4>
+                                        <div class="finding-badges">
+                                            <span class="badge danger">必須修正</span>
+                                            <span class="badge @WorkbenchLabels.SeverityTone(ov.Severity)">@WorkbenchLabels.Severity(ov.Severity)</span>
+                                        </div>
                                     </div>
                                     <div class="finding-grid">
                                         <p class="m-0">@ov.Reason</p>
                                         <span class="finding-loc">依據來源：@ov.EvidenceSource</span>
-                                        <div class="finding-fix"><strong>建議處理：</strong>@ov.SuggestedAction</div>
+                                        <div class="finding-fix"><strong>具體修正方式：</strong>@ov.SuggestedAction</div>
+                                    </div>
+                                </article>
+                            }
+                            @foreach (var ac in blockingAnswers)
+                            {
+                                <article class="finding-card @WorkbenchLabels.SeverityTone(ac.Severity)">
+                                    <div class="finding-head">
+                                        <h4>[問答／@(ac.FindingType == "OffTopic" ? "答非所問 OffTopic" : "來源衝突 Conflict")] @ac.QuestionText</h4>
+                                        <div class="finding-badges">
+                                            <span class="badge danger">必須修正</span>
+                                            <span class="badge @WorkbenchLabels.SeverityTone(ac.Severity)">@WorkbenchLabels.Severity(ac.Severity)</span>
+                                        </div>
+                                    </div>
+                                    <div class="finding-grid">
+                                        <p class="m-0"><strong>工程師原回答：</strong>@ac.EngineerAnswer</p>
+                                        <p class="m-0"><strong>審查說明：</strong>@ac.Explanation</p>
+                                        @if (ac.ConflictingSources.Length > 0)
+                                        {
+                                            <span class="finding-loc">引註來源：@string.Join(" vs. ", ac.ConflictingSources)</span>
+                                        }
+                                        <div class="finding-fix"><strong>具體修正方式（AI 不猜測版本）：</strong>@ac.SuggestedResolution</div>
+                                    </div>
+                                </article>
+                            }
+                            @foreach (var gap in blockingGaps)
+                            {
+                                <article class="finding-card @WorkbenchLabels.SeverityTone(gap.Severity)">
+                                    <div class="finding-head">
+                                        <h4>[必要規格／@gap.Category] @gap.Title</h4>
+                                        <div class="finding-badges">
+                                            <span class="badge danger">必須修正</span>
+                                            <span class="badge @WorkbenchLabels.SeverityTone(gap.Severity)">@WorkbenchLabels.Severity(gap.Severity)</span>
+                                        </div>
+                                    </div>
+                                    <div class="finding-grid">
+                                        <p class="m-0">@gap.BlockingReason</p>
+                                        <span class="finding-loc">證據來源（@gap.EvidenceBasis）：@gap.EvidenceSource</span>
+                                        <div class="finding-fix"><strong>具體修正方式：</strong>@gap.ConcreteFix</div>
                                     </div>
                                 </article>
                             }
                         }
 
+                        @if (pendingCount > 0)
+                        {
+                            <h3 class="mt-14">② 待確認（未決定需求，共 @pendingCount 項 · 非阻擋，依影響追蹤）</h3>
+                            @foreach (var ac in unresolvedAnswers)
+                            {
+                                <article class="finding-card amber">
+                                    <div class="finding-head">
+                                        <h4>[未決定 Unresolved] @ac.QuestionText</h4>
+                                        <span class="badge amber">待確認</span>
+                                    </div>
+                                    <div class="finding-grid">
+                                        <p class="m-0"><strong>工程師原回答：</strong>@ac.EngineerAnswer</p>
+                                        <p class="m-0">@ac.Explanation</p>
+                                        @if (ac.ConflictingSources.Length > 0)
+                                        {
+                                            <span class="finding-loc">來源：@string.Join(" · ", ac.ConflictingSources)</span>
+                                        }
+                                        <div class="finding-fix"><strong>後續確認方式：</strong>@ac.SuggestedResolution</div>
+                                    </div>
+                                </article>
+                            }
+                            @foreach (var gap in pendingGaps)
+                            {
+                                <article class="finding-card amber">
+                                    <div class="finding-head">
+                                        <h4>[待確認需求／@gap.Category] @gap.Title</h4>
+                                        <span class="badge amber">待確認</span>
+                                    </div>
+                                    <div class="finding-grid">
+                                        <p class="m-0">@gap.BlockingReason</p>
+                                        <span class="finding-loc">來源：@gap.EvidenceSource</span>
+                                        <div class="finding-fix"><strong>建議確認方式：</strong>@gap.ConcreteFix</div>
+                                    </div>
+                                </article>
+                            }
+                        }
+
+                        @if (advisoryCount > 0)
+                        {
+                            <details class="drawer mt-12">
+                                <summary>③ 建議改善（非阻擋，共 @advisoryCount 項 · 含 AI 風險假設與優化建議）</summary>
+                                @foreach (var ov in advisoryOverlaps)
+                                {
+                                    <article class="finding-card info mt-10">
+                                        <div class="finding-head">
+                                            <h4>[模組建議／@ov.OverlapType] @string.Join(" ／ ", ov.InvolvedModules)</h4>
+                                            <span class="badge info">建議改善</span>
+                                        </div>
+                                        <div class="finding-grid">
+                                            <p class="m-0">@ov.Reason</p>
+                                            <span class="finding-loc">依據來源：@ov.EvidenceSource</span>
+                                            <div class="finding-fix"><strong>改善建議：</strong>@ov.SuggestedAction</div>
+                                        </div>
+                                    </article>
+                                }
+                                @foreach (var gap in advisoryGaps)
+                                {
+                                    <article class="finding-card info mt-10">
+                                        <div class="finding-head">
+                                            <h4>[@(gap.EvidenceBasis == "AiHypothesisOrRisk" ? "AI 風險假設" : "改善建議")／@gap.Category] @gap.Title</h4>
+                                            <span class="badge info">建議改善（非阻擋）</span>
+                                        </div>
+                                        <div class="finding-grid">
+                                            <p class="m-0">@gap.BlockingReason</p>
+                                            <span class="finding-loc">來源：@gap.EvidenceSource</span>
+                                            <div class="finding-fix"><strong>建議方式：</strong>@gap.ConcreteFix</div>
+                                        </div>
+                                    </article>
+                                }
+                            </details>
+                        }
+
                         @if (qg.ConsolidationPlan.MergeSuggestions.Length > 0 || qg.ConsolidationPlan.SplitSuggestions.Length > 0 || qg.ConsolidationPlan.NormalizedModules.Length > 0)
                         {
-                            <details class="drawer mt-12" open="@(qg.ModuleOverlaps.Length > 0)">
-                                <summary>② AI 建議模組合併與正規化方案（建議保留 @qg.ConsolidationPlan.KeepModules.Length · 合併 @qg.ConsolidationPlan.MergeSuggestions.Length · 正規化清單 @qg.ConsolidationPlan.NormalizedModules.Length 個）</summary>
+                            <details class="drawer mt-12" open="@(blockingOverlaps.Length > 0)">
+                                <summary>④ 模組化正規化方案（保留 @qg.ConsolidationPlan.KeepModules.Length · 合併 @qg.ConsolidationPlan.MergeSuggestions.Length · 拆分 @qg.ConsolidationPlan.SplitSuggestions.Length · 最終清單 @qg.ConsolidationPlan.NormalizedModules.Length 個）</summary>
                                 @if (!string.IsNullOrWhiteSpace(qg.ConsolidationPlan.UnifiedResourceManagement))
                                 {
-                                    <p class="mt-6"><strong>統一設備／資源控制邊界：</strong>@qg.ConsolidationPlan.UnifiedResourceManagement</p>
+                                    <p class="mt-6"><strong>設備／共享資源管理邊界：</strong>@qg.ConsolidationPlan.UnifiedResourceManagement</p>
                                 }
                                 @if (qg.ConsolidationPlan.MergeSuggestions.Length > 0)
                                 {
@@ -795,7 +921,7 @@
                                 }
                                 @if (qg.ConsolidationPlan.NormalizedModules.Length > 0)
                                 {
-                                    <strong>正規化模組建議（點擊上方「採納 AI 建議模組合併方案」可一鍵套用並自由編修）</strong>
+                                    <strong>正規化模組清單（點擊上方「採納 AI 建議模組合併方案」可一鍵套用並自由編修）</strong>
                                     <ul class="bullet-list">
                                         @foreach (var nm in qg.ConsolidationPlan.NormalizedModules)
                                         {
@@ -803,53 +929,17 @@
                                         }
                                     </ul>
                                 }
-                            </details>
-                        }
-
-                        var answerIssues = qg.AnswerConsistencyFindings.Where(x => x.FindingType != "Consistent").ToArray();
-                        @if (answerIssues.Length > 0)
-                        {
-                            <h3 class="mt-14">③ 需求／流程圖／回答矛盾與答非所問檢查（@answerIssues.Length 項問題）</h3>
-                            @foreach (var ac in answerIssues)
-                            {
-                                <article class="finding-card @WorkbenchLabels.SeverityTone(ac.Severity)">
-                                    <div class="finding-head">
-                                        <h4>[@ac.FindingType] @ac.QuestionText</h4>
-                                        <span class="badge @WorkbenchLabels.SeverityTone(ac.Severity)">@WorkbenchLabels.Severity(ac.Severity)</span>
-                                    </div>
-                                    <div class="finding-grid">
-                                        <p class="m-0"><strong>工程師回答：</strong>@ac.EngineerAnswer</p>
-                                        <p class="m-0"><strong>審查說明：</strong>@ac.Explanation</p>
-                                        @if (ac.ConflictingSources.Length > 0)
+                                @if (qg.ConsolidationPlan.ConsistencyNotes.Length > 0)
+                                {
+                                    <strong>模組方案自我一致性檢查紀錄</strong>
+                                    <ul class="bullet-list">
+                                        @foreach (var cn in qg.ConsolidationPlan.ConsistencyNotes)
                                         {
-                                            <span class="finding-loc">衝突雙方來源：@string.Join(" vs. ", ac.ConflictingSources)</span>
+                                            <li>@cn</li>
                                         }
-                                        <div class="finding-fix"><strong>請工程師處理（AI 不自行猜測版本）：</strong>@ac.SuggestedResolution</div>
-                                    </div>
-                                </article>
-                            }
-                        }
-
-                        @if (qg.SpecGaps.Length > 0)
-                        {
-                            <h3 class="mt-14">④ 關鍵與待補開發規格檢查（共 @qg.SpecGaps.Length 項 · 阻擋級 @qg.SpecGaps.Count(x => x.IsBlocking) 項）</h3>
-                            @foreach (var gap in qg.SpecGaps)
-                            {
-                                <article class="finding-card @WorkbenchLabels.SeverityTone(gap.Severity)">
-                                    <div class="finding-head">
-                                        <h4>[@gap.Category] @gap.Title</h4>
-                                        <div class="finding-badges">
-                                            <span class="badge @(gap.IsBlocking ? "danger" : "amber")">@(gap.IsBlocking ? "重大阻擋" : "待確認風險")</span>
-                                            <span class="badge @WorkbenchLabels.SeverityTone(gap.Severity)">@WorkbenchLabels.Severity(gap.Severity)</span>
-                                        </div>
-                                    </div>
-                                    <div class="finding-grid">
-                                        <p class="m-0">@gap.BlockingReason</p>
-                                        <span class="finding-loc">引用來源：@gap.EvidenceSource</span>
-                                        <div class="finding-fix"><strong>具體修正方式：</strong>@gap.ConcreteFix</div>
-                                    </div>
-                                </article>
-                            }
+                                    </ul>
+                                }
+                            </details>
                         }
 
                         <div class="banner info mt-14 mb-0">

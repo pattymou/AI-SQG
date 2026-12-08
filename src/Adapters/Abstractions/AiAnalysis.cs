@@ -63,7 +63,10 @@ public sealed record AiFlowchartAnalysis(
     string[] ExternalInteractions,
     string[] MissingOrExceptionPaths,
     string[] SimplificationOpportunities,
-    string[] UnclearItems);
+    string[] UnclearItems)
+{
+    public string[] RecoveryAndLoopPaths {get;init;}=[];
+}
 
 public sealed record AiSuggestedModule(
     string Name,
@@ -130,7 +133,10 @@ public sealed record AiModuleConsolidationPlan(
     AiModuleMergeSuggestion[] MergeSuggestions,
     AiModuleSplitSuggestion[] SplitSuggestions,
     AiNormalizedModuleSpec[] NormalizedModules,
-    string UnifiedResourceManagement);
+    string UnifiedResourceManagement)
+{
+    public string[] ConsistencyNotes {get;init;}=[];
+}
 
 public sealed record AiAnswerConsistencyFinding(
     string QuestionKey,
@@ -149,7 +155,11 @@ public sealed record AiSpecGapFinding(
     string BlockingReason,
     string ConcreteFix,
     string EvidenceSource,
-    bool IsBlocking);
+    bool IsBlocking)
+{
+    // DefinedFact | AiHypothesisOrRisk | UnresolvedRequirement | MissingMandatorySpec
+    public string EvidenceBasis {get;init;}="MissingMandatorySpec";
+}
 
 public sealed record AiDesignQualityReport(
     string Verdict,

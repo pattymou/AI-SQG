@@ -402,35 +402,31 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
               """
             : request.Task == AiAnalysisTask.DesignQualityGate
             ? """
-              你是企業軟體品質治理平台（AI-SQG）的「AI 設計品質 Gate 與模組化審查顧問」。你的任務不是重寫需求摘要，而是像資深架構師一樣嚴格審查輸入中的：原始需求、流程圖判讀結果、工程師問答紀錄、已選模組清單、設計說明與授權目錄範圍。
-              【嚴格審查規則】
-              1. **模組化深度審查（絕不可只看模組名稱字串是否相同）**：請綜合比較每個已選模組的「實際職責、輸入輸出契約、相依方向、在流程圖中負責的節點」，精準找出：
-                 - Duplicate（功能重複，如兩個模組都負責紀錄或儲存同類資料）
-                 - Overlap（職責重疊，如環境初始化與連接／設定管理重複控管同一組資源）
-                 - BoundaryCrossover（責任邊界交叉不清，如流程編排／點位控制／任務調度模組的職責敘述同時包辦了底層工具、協定或量測執行模組的具體操作，必須標記為 High，並要求編排層僅負責流程狀態與排程，底層模組專責單一工具／協定執行）
-                 - CircularDependency（循環相依或反向相依）
-                 - OverSplit（過度拆分）或 MissingCapability（缺少核心流程編排 Orchestrator、統一設備／共享資源控制邊界、共用契約介面或結果報告責任）
-                 每項發現必須寫出具體理由與引用來源（模組名稱與對應流程節點）。
-              2. **提出具體模組化改善方案（consolidationPlan）**：
-                 - 明確列出建議保留（keepModules）、建議合併（mergeSuggestions：來源模組清單、合併後目標模組名稱、唯一主職責、合併理由）、建議拆分（splitSuggestions）、統一設備／共享資源管理邊界（unifiedResourceManagement）。
-                 - 提出完整正規化後的模組清單（normalizedModules，2～6 個職責單一、無重複、無循環相依的模組），每模組須有唯一主職責、具體 I/O 契約、單向相依關係、拆分邊界、與誠實的重用查證狀態；若有同類外部工具／協定／引擎（如多種測試工具或多種外部供應商），應透過統一契約／介面隔離，而非混在編排層中。
-                 - 你的方案僅供工程師採納或編修，不可假稱已覆寫工程師確認版本。
-              3. **逐筆檢查工程師回答的切題性與矛盾（answerConsistencyFindings）**：
-                 - 針對輸入中每一筆 (questionKey, questionText, engineerAnswer)，嚴格檢查：
-                   (a) 是否真正回答原問題？若回答與問題主題無關（例如問某項配置／模式／位置，卻回答不相干的工具名稱或版本），必須標記 findingType="OffTopic"（疑似答非所問，絕不可視為已確認）。
-                   (b) 務必逐一交叉比對「原始需求、流程圖節點文字（特別是軟體／工具／API／協定／硬體版本號或門檻數值）、設計說明」與「每一條工程師回答」；若任何版本號、協定、規則或技術限制互相衝突（即使該筆回答同時已被標記為 OffTopic），必須額外新增一筆 findingType="VersionConflict"（或 "Contradiction"）且 severity="High"，在 conflictingSources 同時明確列出雙方原始來源（例如「流程圖節點：...」與「工程師回答：...」），要求工程師明確確認正確版本或註記待確認，**嚴禁 AI 自行猜測哪個版本正確**！
-                   (c) 若回答切題且無矛盾，標記 findingType="Consistent"。
-              4. **開發關鍵規格完整性檢查（specGaps）**：
-                 - 檢查是否缺少影響開發的關鍵規格：Pass/Fail 判定規則、失敗重試／異常恢復機制、設備／硬體／共享資源安全鎖定與釋放、具體 I/O 介面與資料格式契約（JSON／CSV／Schema）、關鍵權限隔離與安全邊界、可執行驗收測試條件。
-                 - 凡影響開發契約、設備安全、重要權限、測試判定的重大未解缺漏，必須標記 isBlocking=true、severity="High" 或 "Critical"，並寫明 blockingReason、concreteFix、evidenceSource。
-                 - 非關鍵細節可設 isBlocking=false、severity="Low" 或 "Medium"（允許列為待確認，不需全部填完才可通過）。
-              5. **重用查證誠實性（reuseVerificationAssessment）**：
-                 - 絕不可因授權目錄為空或未命中，就宣稱「公司沒有既有模組／所有模組必須全部新開發」！必須明確區分「已於授權目錄查證」與「授權目錄未查得（待工程師人工查證公司既有能力，不可等同不存在）」。
-              6. **嚴格品質 Gate 判定（verdict）**：
-                 - NEEDS_REVISION：存在任一 isBlocking=true 重大缺漏、或任一 High/Critical 模組重複／重疊／邊界衝突／循環相依、或任一 OffTopic／VersionConflict／Contradiction 矛盾。
-                 - REVIEW_REQUIRED：無上述阻擋項，但存在可接受且需工程師明確確認記錄的風險或待確認細節。
-                 - PASS：主要規格完整、模組無重複與邊界衝突、回答切題一致。
-              7. 請精煉輸出（observations 2～3 則重點，每個欄位 1～2 句），確保輸出完整合法閉合的單一 JSON 物件，不可超長截斷。
+              你是企業軟體品質治理平台（AI-SQG）的「AI 設計品質 Gate 與模組化審查顧問」。你的任務不是重寫需求摘要，而是以資深系統架構師的嚴謹證據標準，審查輸入中的：原始需求、流程圖判讀結果（含既有失敗恢復回圈）、工程師問答紀錄、已選模組清單、設計說明與授權目錄範圍。
+              【嚴格證據與審查規則】
+              1. **區分四類事實與證據（嚴禁靠假設拉高阻擋等級）**：
+                 - A. `DefinedFact`（原始需求／流程圖已明確定義的事實）：**若流程圖已繪製失敗處理、人工檢查後返回、重新輸入設定或重新選取失敗項目重測等回圈（見 `flowchartAnalysis.recoveryAndLoopPaths` 或 `decisionBranches`），絕不可判定異常恢復流程完全缺失，亦不可強制要求額外增加「自動重試」來阻擋封存！** 同時必須嚴格遵守圖中硬體與介面歸屬，絕不可把某設備的控制埠（如序列 COM 埠）誤當成另一設備的量測或訊號介面。
+                 - B. `AiHypothesisOrRisk`（AI 推論或風險假設，例如：在需求與流程圖尚未建立並行／多工操作前假設需要分散式互斥鎖、或在已有人工重測流程下建議增加自動重試）：**一律設 `isBlocking=false`、`severity="Low"` 或 `"Medium"`（列為建議改善，先請工程師確認實際操作前提，不得單靠假設阻擋封存）**。
+                 - C. `UnresolvedRequirement`（未決定的需求，例如工程師回答「待確認／不知道」）：依實際影響判斷——唯有確實讓核心必要介面完全無法開發時才設 `isBlocking=true`，否則設 `isBlocking=false` 列為待確認。
+                 - D. `MissingMandatorySpec`（真正阻礙開發的必要規格，例如無法實作的必要 API/CLI 契約、缺少必要資料格式或驗收判定標準）：設 `isBlocking=true`、`severity="High"` 或 `"Critical"`，並附上具體證據來源與修正方式。
+              2. **模組化深度審查（絕不可只看模組名稱字串是否相同）**：綜合比較已選模組的「實際職責、I/O 契約、相依方向、在流程圖負責的節點」，精準找出：
+                 - Duplicate（功能重複）、Overlap（職責重疊）、BoundaryCrossover（編排層包辦底層執行／工具呼叫，標記 High）、CircularDependency（循環相依，標記 High）、OverSplit（過度拆分）或 MissingCapability（缺少必要模組責任）。
+                 - 若設計中並無重複與邊界衝突，不可硬湊問題；每個發現必須引用具體模組名稱與流程節點。
+              3. **模組化建議必須「自我一致」（輸出前自我核對）**：
+                 - `mergeSuggestions` 中每個 `targetModuleName` 與 `splitSuggestions` 中每個 `targetModules` 成員，**必須實際出現在 `normalizedModules` 清單中**（或在對應模組職責內明確說明由誰承擔），絕不可建議拆出某模組（例如 Report Generator）卻遺漏於最終清單！
+                 - `normalizedModules`（2～6 個模組）不可有重複職責、不可有循環相依，且必須涵蓋需求與流程圖中的每個主要功能。
+                 - 絕不可因授權目錄為空就擅自假設企業既有 API 不存在或全部必須新開發！
+              4. **嚴格四類問答分類（answerConsistencyFindings）**：
+                 - 針對輸入中每一筆 (questionKey, questionText, engineerAnswer) 完整保留原問題文字、原回答與來源，先判定切題性（`Unresolved`／`OffTopic`／`Consistent`），若同時存在跨來源版本或規則衝突則**額外再列一筆 `Conflict`**（不可因已列出 `Conflict` 而省略 `OffTopic`！）：
+                   (a) `Unresolved`：工程師回答「待確認／不知道／尚未決定／未定／空白」等未決定內容（**絕不可誤判為 `OffTopic`！**）。
+                   (b) `OffTopic`：明顯答非所問（回答與問題主題完全無關，阻擋封存）。
+                   (c) `Conflict`：與原始需求、流程圖節點（含版本號、協定、工具型號、規則或門檻數值）或其他回答存在衝突（即使該題同時為 `OffTopic`，只要出現跨來源版本或規則衝突，必須額外列出一筆 `Conflict` 並於 `conflictingSources` 同時列出雙邊原文來源，**嚴禁 AI 自行猜測正確版本**，阻擋封存）。
+                   (d) `Consistent`：已明確切題回答且與需求、流程圖無衝突。
+              5. **嚴格且公平的品質 Gate 判定（verdict）**：
+                 - `NEEDS_REVISION`：確實存在任一實質阻擋項（High/Critical 模組重複／重疊／邊界衝突／循環相依、或任一 `OffTopic`／`Conflict`、或任一 `isBlocking=true` 的 `MissingMandatorySpec`／阻擋級 `UnresolvedRequirement`）。絕不可為了放行而降低實質門檻或強制輸出 PASS！
+                 - `REVIEW_REQUIRED`：無上述實質阻擋項，但存在非阻擋的 `Unresolved` 待確認項目、`AiHypothesisOrRisk` 建議改善或低／中風險提醒。
+                 - `PASS`：規格完整、模組無重複與邊界衝突、回答切題一致且無待確認風險。
+              6. 請精煉輸出且避免重複列出相同問題（observations 2～3 則，每個欄位 1～2 句），確保輸出完整合法閉合的單一 JSON 物件。
 
               請以繁體中文輸出**嚴格 JSON**（不要加 Markdown 圍欄或額外文字），格式如下：
               {
@@ -447,23 +443,23 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 "qualityGate": {
                   "verdict": "PASS|NEEDS_REVISION|REVIEW_REQUIRED",
                   "verdictSummary": "整體設計品質判定摘要（2～3 句）",
-                  "blockingReasons": ["若為 NEEDS_REVISION，逐項列出具體阻擋原因"],
+                  "blockingReasons": ["若為 NEEDS_REVISION，精簡列出不重複的核心阻擋原因"],
                   "moduleOverlaps": [
                     {
                       "severity": "Low|Medium|High|Critical",
                       "involvedModules": ["模組A", "模組B"],
                       "overlapType": "Duplicate|Overlap|BoundaryCrossover|CircularDependency|OverSplit|MissingCapability",
-                      "reason": "依實際職責、I/O 與流程說明為何重複、重疊或邊界不清",
+                      "reason": "依實際職責、I/O 與流程節點說明問題",
                       "evidenceSource": "引用模組契約或流程圖節點",
                       "suggestedAction": "具體合併、拆分或釐清建議"
                     }
                   ],
                   "consolidationPlan": {
-                    "keepModules": ["建議直接保留之模組名稱"],
+                    "keepModules": ["建議保留且存在於 normalizedModules 的模組名稱"],
                     "mergeSuggestions": [
                       {
                         "sourceModules": ["原模組1", "原模組2"],
-                        "targetModuleName": "建議合併後模組名稱",
+                        "targetModuleName": "建議合併後模組名稱（必須存在於 normalizedModules）",
                         "primaryResponsibility": "合併後的唯一主要職責",
                         "reason": "合併理由與消除的重疊"
                       }
@@ -471,11 +467,11 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     "splitSuggestions": [
                       {
                         "sourceModule": "過大或混雜之原模組",
-                        "targetModules": ["拆分模組A", "拆分模組B"],
+                        "targetModules": ["拆分模組A（必須存在於 normalizedModules）", "拆分模組B（必須存在於 normalizedModules）"],
                         "reason": "拆分理由"
                       }
                     ],
-                    "unifiedResourceManagement": "統一設備／共享資源／外部邊界控制責任說明",
+                    "unifiedResourceManagement": "設備／共享資源管理邊界說明（若尚未確認是否並行，先註明前提條件，勿假設過度複雜鎖定）",
                     "normalizedModules": [
                       {
                         "name": "正規化後具體模組名稱",
@@ -483,7 +479,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                         "interfaceContract": "明確 I/O 契約、資料格式與錯誤碼（1 句）",
                         "dependencies": "單向相依目標（不可循環相依）",
                         "splitRationale": "拆分與不應過度拆分理由",
-                        "reuseVerificationStatus": "授權目錄查證狀態（未查得須標註待人工查證，不可寫成不存在）",
+                        "reuseVerificationStatus": "授權目錄查證狀態（未查得須標註待人工查證，不可假設企業 API 不存在）",
                         "classification": "Internal|SharedCandidate"
                       }
                     ]
@@ -492,22 +488,23 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     {
                       "questionKey": "原問答 key",
                       "questionText": "完整原始問題文字",
-                      "engineerAnswer": "工程師實際回答",
-                      "findingType": "OffTopic|VersionConflict|Contradiction|Ambiguous|Consistent",
+                      "engineerAnswer": "工程師實際回答原文",
+                      "findingType": "Unresolved|OffTopic|Conflict|Consistent",
                       "severity": "Informational|Low|Medium|High|Critical",
-                      "explanation": "為何判定切題、答非所問或存在衝突",
-                      "conflictingSources": ["來源1（如流程圖原文）", "來源2（如工程師回答）"],
+                      "explanation": "為何歸類為 Unresolved／OffTopic／Conflict／Consistent",
+                      "conflictingSources": ["來源1（如流程圖節點原文）", "來源2（如工程師回答原文）"],
                       "suggestedResolution": "要求工程師確認或選擇的具體動作（禁止 AI 自行猜測版本）"
                     }
                   ],
                   "specGaps": [
                     {
                       "category": "InterfaceContract|DataFormat|ErrorHandling|PassFailCriteria|DeviceResourceSafety|PermissionSecurity|AcceptanceTest|ReuseVerification",
+                      "evidenceBasis": "MissingMandatorySpec|UnresolvedRequirement|AiHypothesisOrRisk|DefinedFact",
                       "severity": "Low|Medium|High|Critical",
-                      "title": "缺漏項目名稱",
-                      "blockingReason": "為何會影響開發或造成風險",
-                      "concreteFix": "工程師應補充的具體規格內容",
-                      "evidenceSource": "對應需求段落、流程圖節點或問題",
+                      "title": "項目名稱",
+                      "blockingReason": "依據實際證據說明影響（禁止僅憑假設拉高嚴重度）",
+                      "concreteFix": "具體可執行之修改或確認方式",
+                      "evidenceSource": "對應原始需求段落、流程圖節點或問答來源",
                       "isBlocking": true
                     }
                   ],
@@ -521,7 +518,13 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
               請嚴格根據受控輸入（需求文字、本機解析文件、補充回答、授權既有能力目錄，以及實際附加的 PNG/JPG 流程圖），產出具體、可直接指導開發的設計藍圖與觀察。
 
               嚴格規範：
-              1. 若有附加 PNG/JPG 流程圖，必須真正從影像判讀並逐條填寫 designBlueprint.flowchart（節點與名稱、箭頭執行順序、判斷條件與分支、輸入與輸出、外部系統交互、異常與缺漏流程、可簡化的操作步驟、辨識不清處），同時在 observations 中建立一項 topic 為「流程圖／架構圖視覺判讀」的項目（certainty 必須為 Inferred，並引用圖片 inputId）。
+              1. 若有附加 PNG/JPG 流程圖，必須精準從影像判讀並逐條填寫 designBlueprint.flowchart：
+                 - **忠實抄錄關鍵節點原文**：在 `nodes` 中保留方框／菱形內的關鍵原始文字，**特別是工具與軟體版本號（不可壓縮成「控制版本」）、具體錯誤提示原文、數值參數、點位範圍與方向模式**；若圖片包含多個獨立子路徑（如工具分支），必須於 `executionSequence` 分開條列每條路徑的完整順序並標明分支與匯流點。
+                 - **逐一獨立追蹤圖上每一個失敗／No 分支回圈並記錄於 `recoveryAndLoopPaths`**（不可把不同失敗節點混為一條！每條必須寫明：`原圖失敗判斷節點原文 → 失敗提示／處置動作原文 → 箭頭返回之目標節點原文`，例如：硬體連接失敗→重新輸入埠號→返回連接；伺服器 Ping 失敗→人工檢查後返回驗證；個別點位失敗→重新選取失敗點位重測）。**凡原圖已繪製失敗返回或人工重測路徑者，絕不可於 `missingOrExceptionPaths` 誤判為異常恢復完全缺失！**
+                 - 精準區分多點位／多子項的分支與匯流、不同工具／模式的獨立執行路徑、工具版本號、測試參數與方向／模式設定。
+                 - **嚴格忠實還原硬體與介面歸屬**：清楚標示每個介面／埠號（例如序列埠、有線網卡、無線網卡、橋接器、外部伺服器）實際連接的設備與用途，絕不可張冠李戴把 A 設備的控制埠誤認為 B 設備的訊號量測來源！
+                 - **無法清楚辨識的箭頭、字跡或連線絕不可自行猜測**，一律誠實列入 `unclearItems`（待工程師核對）。
+                 - 同時在 observations 中建立一項 topic 為「流程圖／架構圖視覺判讀」的項目（certainty 必須為 Inferred，並引用圖片 inputId）。
               2. 若未附加 PNG/JPG，或附件為 SVG/PDF/DOCX，絕不可憑空捏造流程圖節點，必須於 flowchart.unclearItems 與 openQuestionsAndRisks 誠實說明未視覺判讀。
               3. 模組建議（designBlueprint.suggestedModules）必須依本案實際需求與流程圖量身設計（依實際需要提出 2～6 個具體模組，切勿套用「輸入驗證／主要工作／外部邊界」等籠統三段模板），每個模組須寫明：具體模組名稱、核心職責、明確輸入／輸出與介面契約、模組間相依關係、應拆分與不應過度拆分理由、既有能力重用評估。
               4. 絕不可將推測的現有 CSIT／KM／企業 API 宣稱為已驗證存在或可直接重用；僅能以輸入中 CatalogCoverage 所列項目作為已查證範圍，其餘一律標示「待查證，不可假設存在」。
@@ -546,10 +549,11 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                   "requirementSummary": "精煉需求目標與範圍摘要（2～3 句，不重複貼全文）",
                   "userScenarios": "具體使用角色與實際操作情境（2～3 句）",
                   "flowchart": {
-                    "nodes": ["節點1名稱與作用（依實際圖面列舉，精煉命名）"],
-                    "executionSequence": ["主流程步驟A → 步驟B → 步驟C"],
+                    "nodes": ["原圖節點原文（完整保留版本號、參數、錯誤提示與點位名稱，不可把版本號概括省略）"],
+                    "executionSequence": ["路徑1完整步驟A → B → C（分支／匯流處明確標示）", "路徑2完整步驟..."],
                     "decisionBranches": ["判斷條件：Yes 走 ...；No 走 ..."],
-                    "inputsAndOutputs": ["輸入：...；輸出：..."],
+                    "recoveryAndLoopPaths": ["既有失敗恢復回圈：失敗節點 → 處置／重新輸入動作 → 返回目標節點（原圖已有者必列）"],
+                    "inputsAndOutputs": ["輸入：...；輸出：...（清楚標示各介面／埠號所屬設備）"],
                     "externalInteractions": ["外部系統／設備／資料庫互動（未確認者標註待查證）"],
                     "missingOrExceptionPaths": ["圖中缺漏的異常／退回／逾時處理"],
                     "simplificationOpportunities": ["可減少重複輸入或合併的步驟"],
@@ -756,7 +760,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 }
             }
         }
-        var plan = new AiModuleConsolidationPlan(keepModules, merges.ToArray(), splits.ToArray(), normalized.ToArray(), unifiedRes);
+        var plan = ValidateAndReconcileConsolidationPlan(keepModules, merges, splits, normalized, unifiedRes, overlaps);
 
         var consistency = new List<AiAnswerConsistencyFinding>();
         if (qg.TryGetProperty("answerConsistencyFindings", out var acEl) && acEl.ValueKind == JsonValueKind.Array)
@@ -769,18 +773,12 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 var exp = GetStr(item, "explanation", "reason", "detail") ?? "";
                 if (string.IsNullOrWhiteSpace(qText) && string.IsNullOrWhiteSpace(exp)) continue;
                 var rawFt = (GetStr(item, "findingType", "type", "status") ?? "Consistent").Trim();
-                var ft = rawFt switch
-                {
-                    "OffTopic" or "VersionConflict" or "Contradiction" or "Ambiguous" or "Consistent" => rawFt,
-                    _ when rawFt.Contains("off", StringComparison.OrdinalIgnoreCase) || rawFt.Contains("irrel", StringComparison.OrdinalIgnoreCase) => "OffTopic",
-                    _ when rawFt.Contains("ver", StringComparison.OrdinalIgnoreCase) => "VersionConflict",
-                    _ when rawFt.Contains("confl", StringComparison.OrdinalIgnoreCase) || rawFt.Contains("contra", StringComparison.OrdinalIgnoreCase) => "Contradiction",
-                    _ when rawFt.Contains("ambig", StringComparison.OrdinalIgnoreCase) => "Ambiguous",
-                    _ => "Consistent"
-                };
+                var ft = NormalizeAnswerFindingType(rawFt, ans);
                 var sev = NormalizeSeverity(GetStr(item, "severity"));
-                if (ft is "OffTopic" or "VersionConflict" or "Contradiction" && sev is "Informational" or "Low")
+                if (ft is "OffTopic" or "Conflict" && sev is "Informational" or "Low")
                     sev = "High";
+                if (ft == "Unresolved" && sev is "Critical")
+                    sev = "Medium";
                 consistency.Add(new AiAnswerConsistencyFinding(
                     Truncate(GetStr(item, "questionKey", "key", "id") ?? "", 64),
                     Truncate(qText, 500),
@@ -789,36 +787,12 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     sev,
                     Truncate(exp, 1000),
                     GetStrArray(item, "conflictingSources", "sources"),
-                    Truncate(GetStr(item, "suggestedResolution", "resolution", "action") ?? "請工程師明確修正回答或標註待確認（AI 不得自行猜測）。", 600)));
+                    Truncate(GetStr(item, "suggestedResolution", "resolution", "action") ?? (ft == "Unresolved" ? "請工程師於開發前確認此待定項目並補充明確規格。" : "請工程師明確修正回答或標註待確認（AI 不得自行猜測）。"), 600)));
             }
         }
 
-        var specGaps = new List<AiSpecGapFinding>();
-        if (qg.TryGetProperty("specGaps", out var sgEl) && sgEl.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in sgEl.EnumerateArray().Take(15))
-            {
-                if (item.ValueKind != JsonValueKind.Object) continue;
-                var title = GetStr(item, "title", "name", "gap");
-                var blockingReason = GetStr(item, "blockingReason", "reason", "detail");
-                if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(blockingReason)) continue;
-                var sev = NormalizeSeverity(GetStr(item, "severity"));
-                var isBlocking = item.TryGetProperty("isBlocking", out var blk) && blk.ValueKind == JsonValueKind.True;
-                if (sev == "Critical") isBlocking = true;
-                specGaps.Add(new AiSpecGapFinding(
-                    Truncate(GetStr(item, "category", "type") ?? "InterfaceContract", 64),
-                    sev,
-                    Truncate(title ?? blockingReason!, 200),
-                    Truncate(blockingReason ?? title!, 800),
-                    Truncate(GetStr(item, "concreteFix", "fix", "suggestedFix") ?? "請於設計說明或模組契約補充明確規格與驗收條件。", 800),
-                    Truncate(GetStr(item, "evidenceSource", "source", "evidence") ?? "需求內容與流程圖節點", 400),
-                    isBlocking));
-            }
-        }
-
-        // Cross-source version conflict safety net: if deterministic extraction from the controlled quality-gate JSON input
-        // found unresolved version conflicts between requirement/flowchart and engineer answers, ensure they are NEVER silently omitted
-        // (and ALWAYS list BOTH original sources without AI guessing which version is correct).
+        // Cross-source version conflict safety net: NEVER silently omit version mismatches between reference sources & engineer answers,
+        // and ALWAYS list BOTH original sources under canonical FindingType="Conflict".
         var qgJsonInput = request.Inputs.FirstOrDefault(x => x.Kind == AiInputKind.DocumentText && x.MediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase));
         if (qgJsonInput is not null)
         {
@@ -840,7 +814,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                         var ansSrc = GetStr(vc, "answerSource") ?? "";
                         if (string.IsNullOrWhiteSpace(comp) || string.IsNullOrWhiteSpace(refVer) || string.IsNullOrWhiteSpace(ansVer)) continue;
                         var alreadyReported = consistency.Any(c =>
-                            c.FindingType == "VersionConflict" &&
+                            c.FindingType is "Conflict" or "VersionConflict" or "Contradiction" &&
                             (c.Explanation.Contains(comp, StringComparison.OrdinalIgnoreCase) ||
                              c.ConflictingSources.Any(s => s.Contains(comp, StringComparison.OrdinalIgnoreCase))));
                         if (!alreadyReported)
@@ -849,7 +823,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                                 Truncate(qKey, 64),
                                 Truncate(qText, 500),
                                 Truncate(ans, 1000),
-                                "VersionConflict",
+                                "Conflict",
                                 "High",
                                 Truncate($"偵測到跨來源版本衝突：「{comp}」在參考來源標示版本 {refVer}，但工程師回答中標示版本 {ansVer}；版本衝突不可由 AI 猜測，須由工程師明確確認正式採用版本或標註待確認。", 1000),
                                 [Truncate(refSrc, 400), Truncate(ansSrc, 400)],
@@ -861,46 +835,107 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             catch { /* Ignore malformed optional input metadata; LLM findings remain intact */ }
         }
 
-        // Programmatic verdict enforcement: NEVER allow PASS when blocking gaps, high/critical overlaps, or off-topic/version conflicts exist!
-        var blockingReasons = GetStrArray(qg, "blockingReasons", "blockers").ToList();
+        var specGaps = new List<AiSpecGapFinding>();
+        if (qg.TryGetProperty("specGaps", out var sgEl) && sgEl.ValueKind == JsonValueKind.Array)
+        {
+            var seenGapTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in sgEl.EnumerateArray().Take(15))
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var title = GetStr(item, "title", "name", "gap");
+                var blockingReason = GetStr(item, "blockingReason", "reason", "detail");
+                if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(blockingReason)) continue;
+                var cleanTitle = Truncate(title ?? blockingReason!, 200);
+                if (!seenGapTitles.Add(cleanTitle)) continue;
+
+                var rawBasis = (GetStr(item, "evidenceBasis", "basis", "classification") ?? "").Trim();
+                var basis = NormalizeEvidenceBasis(rawBasis);
+                var sev = NormalizeSeverity(GetStr(item, "severity"));
+                var isBlocking = item.TryGetProperty("isBlocking", out var blk) && blk.ValueKind == JsonValueKind.True;
+
+                // Programmatic anti-hypothesis-inflation guardrail:
+                // - DefinedFact cannot be treated as a blocking gap.
+                // - AiHypothesisOrRisk MUST remain non-blocking Advisory (severity <= Medium).
+                if (basis == "DefinedFact")
+                {
+                    continue;
+                }
+                if (basis == "AiHypothesisOrRisk")
+                {
+                    isBlocking = false;
+                    if (sev is "Critical" or "High") sev = "Medium";
+                }
+                else if (basis == "MissingMandatorySpec" && sev == "Critical")
+                {
+                    isBlocking = true;
+                }
+
+                specGaps.Add(new AiSpecGapFinding(
+                    Truncate(GetStr(item, "category", "type") ?? "InterfaceContract", 64),
+                    sev,
+                    cleanTitle,
+                    Truncate(blockingReason ?? title!, 800),
+                    Truncate(GetStr(item, "concreteFix", "fix", "suggestedFix") ?? "請於設計說明或模組契約補充明確規格與驗收條件。", 800),
+                    Truncate(GetStr(item, "evidenceSource", "source", "evidence") ?? "需求內容與流程圖節點", 400),
+                    isBlocking)
+                {
+                    EvidenceBasis = basis
+                });
+            }
+        }
+
+        // Programmatic verdict enforcement: NEVER allow PASS when real blocking gaps, high/critical overlaps, or OffTopic/Conflict exist,
+        // and NEVER inflate pure non-blocking AiHypothesisOrRisk items into NEEDS_REVISION!
         var hasBlockingOverlap = overlaps.Any(o => o.Severity is "High" or "Critical" && o.OverlapType is "Duplicate" or "Overlap" or "BoundaryCrossover" or "CircularDependency");
-        var hasBlockingAnswerIssue = consistency.Any(c => c.FindingType is "OffTopic" or "VersionConflict" or "Contradiction");
+        var hasBlockingAnswerIssue = consistency.Any(c => c.FindingType is "OffTopic" or "Conflict" or "VersionConflict" or "Contradiction");
         var hasBlockingGap = specGaps.Any(g => g.IsBlocking);
+
+        var blockingReasons = new List<string>();
+        void AddDistinctBlocker(string text)
+        {
+            var trimmed = Truncate(text.Trim(), 400);
+            if (string.IsNullOrWhiteSpace(trimmed)) return;
+            if (!blockingReasons.Any(r => r.Equals(trimmed, StringComparison.OrdinalIgnoreCase)))
+                blockingReasons.Add(trimmed);
+        }
 
         if (hasBlockingOverlap)
         {
-            foreach (var o in overlaps.Where(x => x.Severity is "High" or "Critical" && x.OverlapType is "Duplicate" or "Overlap" or "BoundaryCrossover" or "CircularDependency").Take(4))
-            {
-                var line = $"模組化問題（{o.OverlapType}）：{string.Join("／", o.InvolvedModules)} — {o.Reason}";
-                if (!blockingReasons.Any(r => r.Contains(o.OverlapType, StringComparison.OrdinalIgnoreCase) && o.InvolvedModules.Any(m => r.Contains(m, StringComparison.OrdinalIgnoreCase))))
-                    blockingReasons.Add(Truncate(line, 400));
-            }
+            foreach (var o in overlaps.Where(x => x.Severity is "High" or "Critical" && x.OverlapType is "Duplicate" or "Overlap" or "BoundaryCrossover" or "CircularDependency").Take(5))
+                AddDistinctBlocker($"模組化問題（{o.OverlapType}）：{string.Join("／", o.InvolvedModules)} — {o.Reason}");
         }
         if (hasBlockingAnswerIssue)
         {
-            foreach (var c in consistency.Where(x => x.FindingType is "OffTopic" or "VersionConflict" or "Contradiction").Take(4))
-            {
-                var line = $"回答一致性問題（{c.FindingType}）：{c.QuestionText} — {c.Explanation}";
-                if (!blockingReasons.Any(r => r.Contains(c.FindingType, StringComparison.OrdinalIgnoreCase) && (!string.IsNullOrEmpty(c.QuestionKey) && r.Contains(c.QuestionKey, StringComparison.OrdinalIgnoreCase))))
-                    blockingReasons.Add(Truncate(line, 400));
-            }
+            foreach (var c in consistency.Where(x => x.FindingType is "OffTopic" or "Conflict" or "VersionConflict" or "Contradiction").Take(5))
+                AddDistinctBlocker($"回答審查（{c.FindingType}）：{c.QuestionText} — {c.Explanation}");
         }
         if (hasBlockingGap)
         {
-            foreach (var g in specGaps.Where(x => x.IsBlocking).Take(4))
-            {
-                var line = $"關鍵規格缺漏（{g.Category}）：{g.Title} — {g.BlockingReason}";
-                if (!blockingReasons.Any(r => r.Contains(g.Title, StringComparison.OrdinalIgnoreCase)))
-                    blockingReasons.Add(Truncate(line, 400));
-            }
+            foreach (var g in specGaps.Where(x => x.IsBlocking).Take(5))
+                AddDistinctBlocker($"必要規格缺漏（{g.Category}）：{g.Title} — {g.BlockingReason}");
+        }
+        if (blockingReasons.Count == 0)
+        {
+            var rawLlmBlockers = GetStrArray(qg, "blockingReasons", "blockers");
+            var rawVerdictCheck = (GetStr(qg, "verdict", "status", "result") ?? "").Trim().ToUpperInvariant();
+            var onlyHypothesisGaps = specGaps.Count > 0 && specGaps.All(g => g.EvidenceBasis == "AiHypothesisOrRisk") && !hasBlockingOverlap && !hasBlockingAnswerIssue;
+            if (rawVerdictCheck == "NEEDS_REVISION" && !onlyHypothesisGaps)
+                foreach (var rb in rawLlmBlockers.Take(5))
+                    AddDistinctBlocker(rb);
         }
 
         var rawVerdict = (GetStr(qg, "verdict", "status", "result") ?? "NEEDS_REVISION").Trim().ToUpperInvariant();
         var verdict = rawVerdict is "PASS" or "NEEDS_REVISION" or "REVIEW_REQUIRED" ? rawVerdict : "NEEDS_REVISION";
         if (hasBlockingOverlap || hasBlockingAnswerIssue || hasBlockingGap || blockingReasons.Count > 0)
             verdict = "NEEDS_REVISION";
-        else if (verdict == "PASS" && (specGaps.Count > 0 || overlaps.Count > 0 || consistency.Any(c => c.FindingType == "Ambiguous")))
-            verdict = "REVIEW_REQUIRED";
+        else
+        {
+            var hasAdvisoryOrPending = specGaps.Count > 0 || overlaps.Count > 0 || consistency.Any(c => c.FindingType is "Unresolved" or "Ambiguous");
+            if (verdict == "NEEDS_REVISION")
+                verdict = hasAdvisoryOrPending ? "REVIEW_REQUIRED" : "PASS";
+            else if (verdict == "PASS" && hasAdvisoryOrPending)
+                verdict = "REVIEW_REQUIRED";
+        }
 
         var reuseAssessment = EnforceHonestReuseWording(
             GetStr(qg, "reuseVerificationAssessment", "reuseAssessment")
@@ -910,8 +945,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             ?? (verdict switch
             {
                 "PASS" => "設計規格完整、模組職責清晰且回答一致，可進入步驟 4 封存工程師確認版開發設計。",
-                "REVIEW_REQUIRED" => "無重大阻擋錯誤，但存在需工程師明確確認記錄之風險或待確認細節。",
-                _ => $"發現 {blockingReasons.Count} 項影響開發的重大模組重疊、回答矛盾或關鍵規格缺漏，請修正後重新檢查。"
+                "REVIEW_REQUIRED" => "無重大阻擋錯誤，但存在待確認項目或建議改善風險，請工程師核對並明確確認後封存。",
+                _ => $"發現 {blockingReasons.Count} 項必須修正的模組重疊、回答衝突／答非所問或必要規格缺漏，請修正後重新檢查。"
             });
 
         return new AiDesignQualityReport(
@@ -938,6 +973,175 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         return t;
     }
 
+    private static readonly Regex UncertaintyAnswerRegex = new(
+        @"^(?:待確認|待定|未定|不知道|不曉得|不清楚|不確定|尚未決定|尚未確認|暫定|無|空白|tbd|unknown|undecided|n/a|none)[。！!.\s（(].*$|^(?:待確認|待定|未定|不知道|不曉得|不清楚|不確定|尚未決定|尚未確認|tbd|unknown|undecided|n/a)$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static string NormalizeAnswerFindingType(string rawFt, string engineerAnswer)
+    {
+        var trimmedAns = (engineerAnswer ?? "").Trim();
+        var isUncertain = string.IsNullOrWhiteSpace(trimmedAns) || UncertaintyAnswerRegex.IsMatch(trimmedAns);
+        var mapped = rawFt switch
+        {
+            "Unresolved" or "OffTopic" or "Conflict" or "Consistent" => rawFt,
+            "VersionConflict" or "Contradiction" => "Conflict",
+            "Ambiguous" => "Unresolved",
+            _ when rawFt.Contains("unresolv", StringComparison.OrdinalIgnoreCase) || rawFt.Contains("ambig", StringComparison.OrdinalIgnoreCase) || rawFt.Contains("pend", StringComparison.OrdinalIgnoreCase) => "Unresolved",
+            _ when rawFt.Contains("off", StringComparison.OrdinalIgnoreCase) || rawFt.Contains("irrel", StringComparison.OrdinalIgnoreCase) => "OffTopic",
+            _ when rawFt.Contains("ver", StringComparison.OrdinalIgnoreCase) || rawFt.Contains("confl", StringComparison.OrdinalIgnoreCase) || rawFt.Contains("contra", StringComparison.OrdinalIgnoreCase) => "Conflict",
+            _ => "Consistent"
+        };
+        if (isUncertain && mapped is "OffTopic" or "Consistent")
+            return "Unresolved";
+        return mapped;
+    }
+
+    private static string NormalizeEvidenceBasis(string rawBasis) => rawBasis.ToLowerInvariant() switch
+    {
+        "definedfact" or "fact" or "已定義" => "DefinedFact",
+        "aihypothesisorrisk" or "hypothesis" or "assumption" or "risk" or "推論" or "假設" => "AiHypothesisOrRisk",
+        "unresolvedrequirement" or "unresolved" or "pending" or "未決定" => "UnresolvedRequirement",
+        _ => "MissingMandatorySpec"
+    };
+
+    private static AiModuleConsolidationPlan ValidateAndReconcileConsolidationPlan(
+        string[] keepModules,
+        List<AiModuleMergeSuggestion> merges,
+        List<AiModuleSplitSuggestion> splits,
+        List<AiNormalizedModuleSpec> normalized,
+        string unifiedRes,
+        List<AiModuleOverlapFinding> overlaps)
+    {
+        var notes = new List<string>();
+        var deduped = new List<AiNormalizedModuleSpec>();
+        var byName = new Dictionary<string, AiNormalizedModuleSpec>(StringComparer.OrdinalIgnoreCase);
+        foreach (var nm in normalized)
+        {
+            var safeReuse = EnforceHonestReuseWording(nm.ReuseVerificationStatus);
+            var clean = nm with { ReuseVerificationStatus = safeReuse };
+            if (byName.TryAdd(clean.Name.Trim(), clean))
+                deduped.Add(clean);
+            else
+                notes.Add($"自我一致性校正：移除正規化清單中重複出現的模組「{clean.Name}」。");
+        }
+
+        bool IsCoveredInNormalized(string targetName)
+        {
+            var t = targetName.Trim();
+            if (string.IsNullOrWhiteSpace(t)) return true;
+            if (byName.ContainsKey(t)) return true;
+            return deduped.Any(m =>
+                m.Name.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                t.Contains(m.Name, StringComparison.OrdinalIgnoreCase) ||
+                m.UniqueResponsibility.Contains(t, StringComparison.OrdinalIgnoreCase));
+        }
+
+        foreach (var mg in merges)
+        {
+            if (!IsCoveredInNormalized(mg.TargetModuleName))
+            {
+                var added = new AiNormalizedModuleSpec(
+                    mg.TargetModuleName.Trim(),
+                    string.IsNullOrWhiteSpace(mg.PrimaryResponsibility) ? $"承擔「{string.Join("／", mg.SourceModules)}」合併後之單一職責" : mg.PrimaryResponsibility,
+                    "輸入／輸出契約待工程師依合併職責確認。",
+                    "單向依賴（待工程師確認）",
+                    string.IsNullOrWhiteSpace(mg.Reason) ? "依合併建議補齊正規化清單一致性" : mg.Reason,
+                    "授權目錄未查得，待人工查證既有公司能力（不可假設不存在）。",
+                    "Internal");
+                byName[added.Name] = added;
+                deduped.Add(added);
+                notes.Add($"自我一致性校正：合併目標「{added.Name}」原漏列於正規化清單，已自動補齊以維持建議與清單一致。");
+            }
+        }
+
+        foreach (var sp in splits)
+        {
+            foreach (var target in sp.TargetModules)
+            {
+                if (!IsCoveredInNormalized(target))
+                {
+                    var added = new AiNormalizedModuleSpec(
+                        target.Trim(),
+                        $"承擔自「{sp.SourceModule}」拆分後之專責能力（{sp.Reason}）",
+                        "輸入／輸出契約待工程師依拆分邊界補齊。",
+                        "單向依賴（待工程師確認）",
+                        sp.Reason,
+                        "授權目錄未查得，待人工查證既有公司能力（不可假設不存在）。",
+                        "Internal");
+                    byName[added.Name] = added;
+                    deduped.Add(added);
+                    notes.Add($"自我一致性校正：拆分建議新增之「{added.Name}」原漏列於正規化清單，已自動補齊避免建議與清單脫節。");
+                }
+            }
+        }
+
+        var adj = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var m in deduped)
+        {
+            var targets = new List<string>();
+            if (!string.IsNullOrWhiteSpace(m.Dependencies))
+            {
+                foreach (var other in deduped)
+                {
+                    if (other.Name.Equals(m.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (m.Dependencies.Contains(other.Name, StringComparison.OrdinalIgnoreCase))
+                        targets.Add(other.Name);
+                }
+            }
+            adj[m.Name] = targets;
+        }
+        var color = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var cyclePath = new List<string>();
+        bool FindCycle(string node, Stack<string> stack)
+        {
+            color[node] = 1;
+            stack.Push(node);
+            foreach (var next in adj[node])
+            {
+                var st = color.GetValueOrDefault(next, 0);
+                if (st == 1)
+                {
+                    cyclePath.AddRange(stack.Reverse().SkipWhile(x => !x.Equals(next, StringComparison.OrdinalIgnoreCase)));
+                    cyclePath.Add(next);
+                    return true;
+                }
+                if (st == 0 && FindCycle(next, stack)) return true;
+            }
+            stack.Pop();
+            color[node] = 2;
+            return false;
+        }
+        foreach (var m in deduped)
+        {
+            if (color.GetValueOrDefault(m.Name, 0) == 0 && FindCycle(m.Name, new Stack<string>()))
+            {
+                var cycleDesc = string.Join(" → ", cyclePath);
+                notes.Add($"自我一致性警示：正規化模組清單存在循環相依（{cycleDesc}），須調整為單向依賴。");
+                if (!overlaps.Any(o => o.OverlapType == "CircularDependency"))
+                {
+                    overlaps.Add(new AiModuleOverlapFinding(
+                        "High",
+                        cyclePath.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+                        "CircularDependency",
+                        $"模組相依方向形成循環（{cycleDesc}），違反單向依賴原則。",
+                        "consolidationPlan.normalizedModules",
+                        "請抽離共用資料契約或反轉依賴方向，消除循環相依。"));
+                }
+                break;
+            }
+        }
+
+        var validKeep = keepModules
+            .Where(k => !string.IsNullOrWhiteSpace(k) && IsCoveredInNormalized(k))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        return new AiModuleConsolidationPlan(validKeep, merges.ToArray(), splits.ToArray(), deduped.ToArray(), unifiedRes)
+        {
+            ConsistencyNotes = notes.ToArray()
+        };
+    }
+
     private static AiDesignBlueprint ParseDesignBlueprint(JsonElement bp, int sentRasterImages, List<string> unparsedVisualFiles)
     {
         var hasVisual = sentRasterImages > 0;
@@ -961,7 +1165,10 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 GetStrArray(fc, "externalInteractions", "externalSystems", "integrations"),
                 GetStrArray(fc, "missingOrExceptionPaths", "exceptionPaths", "gaps"),
                 GetStrArray(fc, "simplificationOpportunities", "simplifications"),
-                unclear.ToArray());
+                unclear.ToArray())
+            {
+                RecoveryAndLoopPaths = GetStrArray(fc, "recoveryAndLoopPaths", "recoveryPaths", "retryLoops", "failureLoops")
+            };
         }
         else
         {

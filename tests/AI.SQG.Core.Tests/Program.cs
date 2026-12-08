@@ -865,7 +865,7 @@ checks.Add(("DGX AI DesignQualityGate parses overlaps, consolidation, answer con
     Assert(rep.QualityGate is not null);
     Assert(rep.QualityGate!.Verdict == "NEEDS_REVISION");
     Assert(rep.QualityGate.ModuleOverlaps.Length == 1 && rep.QualityGate.ConsolidationPlan.NormalizedModules.Length == 2);
-    Assert(rep.QualityGate.AnswerConsistencyFindings.Any(a => a.FindingType == "OffTopic") && rep.QualityGate.AnswerConsistencyFindings.Any(a => a.FindingType == "VersionConflict"));
+    Assert(rep.QualityGate.AnswerConsistencyFindings.Any(a => a.FindingType == "OffTopic") && rep.QualityGate.AnswerConsistencyFindings.Any(a => a.FindingType == "Conflict"));
     Assert(rep.QualityGate.SpecGaps.Any(g => g.IsBlocking));
     Assert(rep.QualityGate.ReuseVerificationAssessment.Contains("不等於公司不存在") && rep.QualityGate.ReuseVerificationAssessment.Contains("人工查證"));
 }));
@@ -994,6 +994,145 @@ checks.Add(("Fail-closed Quality Gate allows reusing valid matching PASS or ackn
         acknowledgeReviewRisks: true);
     Assert(validReviewOffline.Allowed && validReviewOffline.RequiresRiskAcknowledgement);
     return Task.CompletedTask;
+}));
+
+checks.Add(("DGX AI DesignBlueprint parses existing failure recoveryAndLoopPaths without dropping recovery flows", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("硬體量測與伺服器檢核流程");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var pngBytes = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D };
+    var imgId = Guid.NewGuid();
+    var imgKey = store.Put(pid.Value, iid, imgId, ".png", pngBytes);
+    var imgDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(pngBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        new(pid, imgId, AiInputKind.Image, new("phase1-dev", imgKey), imgDig, "image/png", "NeedsHuman")
+    ]);
+    var okJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] {
+            new { topic = "流程圖／架構圖視覺判讀", conclusion = "辨識設備連線與伺服器檢查回圈。", severity = "Informational", certainty = "Inferred", citations = new[] { new { inputId = imgId.ToString("D"), locator = "流程圖" } }, improvement = "核對回圈條件。" }
+        },
+        designBlueprint = new {
+            requirementSummary = "系統摘要",
+            userScenarios = "操作情境",
+            flowchart = new {
+                nodes = new[] { "連接設備", "伺服器連線檢查", "執行測試" },
+                executionSequence = new[] { "連接設備 → 伺服器連線檢查 → 執行測試" },
+                decisionBranches = new[] { "連線檢查：Yes 繼續；No 失敗返回" },
+                recoveryAndLoopPaths = new[] { "設備連線失敗 → 重新輸入埠號 → 返回連接設備", "伺服器檢查失敗 → 人工檢修後返回檢查" },
+                inputsAndOutputs = new[] { "輸入：埠號；輸出：報表" },
+                externalInteractions = new[] { "外部伺服器" },
+                missingOrExceptionPaths = Array.Empty<string>(),
+                simplificationOpportunities = Array.Empty<string>(),
+                unclearItems = new[] { "部分細小連線箭頭需人工核對" }
+            }
+        }
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = okJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    Assert(rep.DesignBlueprint!.Flowchart.RecoveryAndLoopPaths.Length == 2);
+    Assert(rep.DesignBlueprint.Flowchart.RecoveryAndLoopPaths[0].Contains("返回連接設備"));
+}));
+
+checks.Add(("DGX AI QualityGate classifies 待確認/不知道 as Unresolved (never OffTopic) and prevents AiHypothesisOrRisk from blocking", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("單機依序執行測試流程，已有人工重測路徑。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] {
+            new { topic = "風險與待確認分類", conclusion = "檢核假設風險與待確認問答。", severity = "Low", certainty = "Inferred", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "待確認項依影響追蹤。" }
+        },
+        qualityGate = new {
+            verdict = "NEEDS_REVISION",
+            verdictSummary = "模型誤把假設風險與待確認當成阻擋。",
+            blockingReasons = new[] { "假設需要分散式鎖定" },
+            moduleOverlaps = Array.Empty<object>(),
+            consolidationPlan = new { keepModules = new[] { "核心模組" }, mergeSuggestions = Array.Empty<object>(), splitSuggestions = Array.Empty<object>(), unifiedResourceManagement = "單機依序操作", normalizedModules = new[] { new { name = "核心模組", uniqueResponsibility = "執行核心流程", interfaceContract = "Run() -> Result", dependencies = "無", splitRationale = "單一職責", reuseVerificationStatus = "待人工查證", classification = "Internal" } } },
+            answerConsistencyFindings = new[] {
+                new { questionKey = "ai:q_x1", questionText = "是否需支援並行測試？", engineerAnswer = "待確認", findingType = "OffTopic", severity = "High", explanation = "誤將待確認判為 OffTopic", conflictingSources = Array.Empty<string>(), suggestedResolution = "開發前確認" },
+                new { questionKey = "ai:q_x2", questionText = "報表輸出格式？", engineerAnswer = "CSV 固定欄位", findingType = "Consistent", severity = "Informational", explanation = "明確切題", conflictingSources = Array.Empty<string>(), suggestedResolution = "無" }
+            },
+            specGaps = new[] {
+                new { category = "DeviceResourceSafety", evidenceBasis = "AiHypothesisOrRisk", severity = "Critical", title = "假設並行操作需分散式互斥鎖", blockingReason = "未確認是否並行即假設需要互斥鎖", concreteFix = "先確認是否並行操作再決定", evidenceSource = "AI 假設", isBlocking = true },
+                new { category = "ErrorHandling", evidenceBasis = "DefinedFact", severity = "High", title = "原圖已有人工重測流程", blockingReason = "不應判缺失", concreteFix = "無", evidenceSource = "流程圖", isBlocking = true }
+            },
+            reuseVerificationAssessment = "授權目錄未查得，待人工查證。",
+            engineerNextActions = new[] { "確認是否並行" }
+        }
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = qgJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var qg = rep.QualityGate!;
+    Assert(qg.AnswerConsistencyFindings[0].FindingType == "Unresolved");
+    Assert(qg.SpecGaps.Length == 1 && !qg.SpecGaps[0].IsBlocking && qg.SpecGaps[0].Severity == "Medium" && qg.SpecGaps[0].EvidenceBasis == "AiHypothesisOrRisk");
+    Assert(qg.Verdict == "REVIEW_REQUIRED");
+}));
+
+checks.Add(("DGX AI QualityGate ConsolidationPlan self-consistency validator reconciles missing split targets and detects circular dependencies", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("驗證模組方案自我一致性與循環相依偵測。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] {
+            new { topic = "模組一致性", conclusion = "檢查拆分與相依方向。", severity = "Medium", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "selectedModules" } }, improvement = "補齊遺漏模組並消除循環。" }
+        },
+        qualityGate = new {
+            verdict = "PASS",
+            verdictSummary = "模型漏列拆分出的 Report Generator 且存在 A<->B 循環相依。",
+            moduleOverlaps = Array.Empty<object>(),
+            consolidationPlan = new {
+                keepModules = new[] { "ModuleA" },
+                mergeSuggestions = Array.Empty<object>(),
+                splitSuggestions = new[] { new { sourceModule = "Monolith", targetModules = new[] { "ModuleA", "Report Generator" }, reason = "分離報表產出責任" } },
+                unifiedResourceManagement = "由 ModuleA 管理",
+                normalizedModules = new[] {
+                    new { name = "ModuleA", uniqueResponsibility = "流程編排", interfaceContract = "Run() -> Ok", dependencies = "依賴 ModuleB", splitRationale = "編排", reuseVerificationStatus = "待人工查證", classification = "Internal" },
+                    new { name = "ModuleB", uniqueResponsibility = "執行工作", interfaceContract = "Exec() -> Ok", dependencies = "反向依賴 ModuleA", splitRationale = "執行", reuseVerificationStatus = "待人工查證", classification = "Internal" }
+                }
+            },
+            answerConsistencyFindings = Array.Empty<object>(),
+            specGaps = Array.Empty<object>(),
+            reuseVerificationAssessment = "待人工查證。",
+            engineerNextActions = Array.Empty<string>()
+        }
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = qgJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var qg = rep.QualityGate!;
+    Assert(qg.ConsolidationPlan.NormalizedModules.Any(m => m.Name == "Report Generator"));
+    Assert(qg.ModuleOverlaps.Any(o => o.OverlapType == "CircularDependency"));
+    Assert(qg.ConsolidationPlan.ConsistencyNotes.Length >= 2);
+    Assert(qg.Verdict == "NEEDS_REVISION");
 }));
 
 var failed = 0;
