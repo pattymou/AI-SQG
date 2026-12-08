@@ -317,6 +317,21 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
         // 4. 系統架構與資料流
         sb.AppendLine("## 4. 系統架構與資料流");
         sb.AppendLine();
+        if(bp?.ResolvedTechnicalItems is {Length:>0}) {
+            sb.AppendLine("### AI 自行解決之技術事項（不轉嫁使用者回答）");
+            foreach(var rt in bp.ResolvedTechnicalItems)
+                sb.AppendLine($"- **{rt.Topic}**：{rt.Explanation}｜採用作法：{rt.AppliedApproach}（來源：{rt.SourceReference}）");
+            sb.AppendLine();
+        }
+        if(bp?.RecommendedDesigns is {Length:>0}) {
+            sb.AppendLine("### AI 推薦架構與方案比較（提案性質，業務假設須由工程師核對，非正式核准）");
+            foreach(var rd in bp.RecommendedDesigns) {
+                var alts=rd.Alternatives.Length>0 ? $"｜替代方案：{string.Join("；",rd.Alternatives)}" : "";
+                var assump=rd.BusinessAssumptions.Length>0 ? $"｜待核對業務假設：{string.Join("；",rd.BusinessAssumptions)}" : "";
+                sb.AppendLine($"- **{rd.Topic}**：推薦「{rd.RecommendedOption}」（理由：{rd.Rationale}{alts}{assump}）");
+            }
+            sb.AppendLine();
+        }
         var aiArch=bp?.SystemArchitectureAndDataFlow?.Trim() ?? "";
         var engDesign=preparation?.DesignText?.Trim() ?? "";
         if(!string.IsNullOrWhiteSpace(aiArch) && !engDesign.Contains(aiArch,StringComparison.Ordinal)) {

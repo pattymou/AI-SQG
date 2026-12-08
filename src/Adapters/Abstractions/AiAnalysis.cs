@@ -77,12 +77,42 @@ public sealed record AiSuggestedModule(
     string ReuseAssessment,
     string Classification);
 
+public sealed record AiKnownFact(
+    string Topic,
+    string Fact,
+    string SourceReference);
+
+public sealed record AiResolvedTechnicalItem(
+    string Topic,
+    string Explanation,
+    string AppliedApproach,
+    string SourceReference);
+
+public sealed record AiRecommendedDesignOption(
+    string Topic,
+    string RecommendedOption,
+    string[] Alternatives,
+    string Rationale,
+    string[] BusinessAssumptions);
+
+public sealed record AiUnresolvedRiskItem(
+    string Topic,
+    string ImpactAnalysis,
+    bool EscalatedToUserDecision,
+    string SourceReference);
+
 public sealed record AiClarifyingQuestion(
     string Id,
     string Question,
     string WhyNeeded,
     string SourceReference,
-    string? SuggestedPlaceholder = null);
+    string? SuggestedPlaceholder = null)
+{
+    public string Category {get;init;}="UserDecisionRequired";
+    public string[] Options {get;init;}=[];
+    public string? AiSuggestedOption {get;init;}
+    public bool BlocksConfirmation {get;init;}=true;
+}
 
 public sealed record AiDesignBlueprint(
     string RequirementSummary,
@@ -98,6 +128,11 @@ public sealed record AiDesignBlueprint(
     string[] OpenQuestionsAndRisks)
 {
     public AiClarifyingQuestion[] ClarifyingQuestions {get;init;}=[];
+    public AiKnownFact[] KnownFacts {get;init;}=[];
+    public AiResolvedTechnicalItem[] ResolvedTechnicalItems {get;init;}=[];
+    public AiRecommendedDesignOption[] RecommendedDesigns {get;init;}=[];
+    public AiUnresolvedRiskItem[] UnresolvedItems {get;init;}=[];
+    public string QuestionDecisionSummary {get;init;}="";
 }
 
 public sealed record AiModuleOverlapFinding(

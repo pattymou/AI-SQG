@@ -153,6 +153,8 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
                 humanSummary=d.HumanSummary
             }).ToArray(),
             flowchartAnalysis=latestDesignAi?.DesignBlueprint?.Flowchart,
+            resolvedTechnicalItems=latestDesignAi?.DesignBlueprint?.ResolvedTechnicalItems ?? [],
+            recommendedDesigns=latestDesignAi?.DesignBlueprint?.RecommendedDesigns ?? [],
             latestAiDesignModel=latestDesignAi?.ModelVersion,
             latestAiDesignInputDigest=latestDesignAi?.InputDigest,
             qaRecords,

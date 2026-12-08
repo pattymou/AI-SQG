@@ -337,7 +337,7 @@ app.MapPost("/work-actions/{operation}",async(string operation,HttpContext c,Dev
         case "new-design-version":gate.StartNewDesignRevision(p,i,expected);break;
         case "withdraw-design":gate.WithdrawLegacy(p,i,expected);break;
         case "prepare":
-            var answers=f.Keys.Where(k=>k.StartsWith("answer.",StringComparison.Ordinal)).ToDictionary(k=>k[7..],V);
+            var answers=MergeFormAnswers(f,V);
             var notes=f.Keys.Where(k=>k.StartsWith("document.",StringComparison.Ordinal)).ToDictionary(k=>k[9..],V);
             var stepAct=Yes("viewDraft")?"draft":V("stepAction");
             var prepEdit=new PreparationEdit(stepAct,answers,notes,V("designText"),f["selected"].Select(x=>Guid.Parse(x!)).ToArray(),Yes("confirmed"),int.TryParse(V("wizardTarget"),out var target)?target:null,f.Keys.Where(k=>k.StartsWith("reviewed.",StringComparison.Ordinal)&&Yes(k)).Select(k=>k[9..]).ToArray()){
@@ -355,7 +355,7 @@ app.MapPost("/work-actions/{operation}",async(string operation,HttpContext c,Dev
         case "analyze":await gate.Analyze(p,i,expected,c.RequestAborted);break;
         case "ai-design":
             c.Items["AiActionFailed"]=true;
-            var inlineAnswers=f.Keys.Where(k=>k.StartsWith("answer.",StringComparison.Ordinal)).ToDictionary(k=>k[7..],V);
+            var inlineAnswers=MergeFormAnswers(f,V);
             var inlineNotes=f.Keys.Where(k=>k.StartsWith("document.",StringComparison.Ordinal)).ToDictionary(k=>k[9..],V);
             PreparationEdit? pendingEdit=inlineAnswers.Count>0 || inlineNotes.Count>0 ? new PreparationEdit("answers",inlineAnswers,inlineNotes) : null;
             await gate.RunAiDesignAnalysisAsync(p,i,c.RequestAborted,applyToDraft:!Yes("keepDraft"),stayOnStep2:Yes("stayStep2"),pendingAnswers:pendingEdit);
@@ -386,6 +386,25 @@ app.MapPost("/work-actions/{operation}",async(string operation,HttpContext c,Dev
     }return Results.Redirect(redirect);
 }).RequireAuthorization();
 app.MapRazorComponents<AI.SQG.Host.Components.App>();app.Run();
+
+static Dictionary<string,string> MergeFormAnswers(IFormCollection f,Func<string,string> V)
+    {
+        var map=new Dictionary<string,string>(StringComparer.Ordinal);
+        foreach(var k in f.Keys.Where(k=>k.StartsWith("choice.",StringComparison.Ordinal)))
+        {
+            var key=k[7..];var ch=V(k).Trim();
+            if(!string.IsNullOrEmpty(ch)) map[key]=ch;
+        }
+        foreach(var k in f.Keys.Where(k=>k.StartsWith("answer.",StringComparison.Ordinal)))
+        {
+            var key=k[7..];var txt=V(k).Trim();
+            if(map.TryGetValue(key,out var ch))
+                map[key]=string.IsNullOrEmpty(txt) ? ch : (txt.StartsWith(ch,StringComparison.Ordinal) ? txt : $"{ch}（補充：{txt}）");
+            else
+                map[key]=txt;
+        }
+        return map;
+    }
 
 namespace AI.SQG.Host{
     public sealed class HttpActor(IHttpContextAccessor accessor):ICurrentActor{public ClaimsPrincipal Principal=>accessor.HttpContext?.User??new ClaimsPrincipal();public string Subject=>Principal.FindFirst(ClaimTypes.NameIdentifier)?.Value??"";}

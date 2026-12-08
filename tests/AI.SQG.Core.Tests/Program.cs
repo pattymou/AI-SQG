@@ -1364,6 +1364,152 @@ checks.Add(("DGX AI QualityGate does NOT false-positive when all core capabiliti
     Assert(rep.QualityGate!.Verdict == "PASS" && rep.QualityGate.SpecGaps.Length == 0 && rep.QualityGate.CapabilityCoverageFindings.Length == 1);
 }));
 
+checks.Add(("DGX AI DesignBlueprint parses 5-category guidance (KnownFacts, ResolvedTechnicalItems, RecommendedDesigns, UnresolvedItems) and allows 0 clarifyingQuestions", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("訂單開立 API：稅率固定 5%，逾時 30 秒，JWT 驗證，PostgreSQL 交易。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var okJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "需求已完整", conclusion = "業務規則已明確，無須額外提問。", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求全文" } }, improvement = "直接進入模組確認。" } },
+        designBlueprint = new {
+            requirementSummary = "訂單與電子發票開立 API。",
+            userScenarios = "後端服務呼叫開立發票。",
+            questionDecisionSummary = "原始需求已包含全部業務規則，AI 自行解決 JWT 與 DB 交易細節，無須提問（0 題）。",
+            knownFacts = new[] { new { topic = "稅率與逾時", fact = "稅率固定 5%，外部逾時 30 秒", sourceReference = "原始需求" } },
+            resolvedTechnicalItems = new[] { new { topic = "JWT 驗證與資料庫交易", explanation = "屬標準後端技術實作", appliedApproach = "中介層驗簽與 ACID 交易", sourceReference = "通用工程知識" } },
+            recommendedDesigns = new[] { new { topic = "外部呼叫重試策略", recommendedOption = "指數退避重試 3 次", alternatives = new[] { "固定間隔重試", "佇列非同步重試" }, rationale = "兼顧穩定與即時回應", businessAssumptions = new[] { "開票 API 支援冪等鍵" } } },
+            unresolvedItems = Array.Empty<object>(),
+            clarifyingQuestions = Array.Empty<object>()
+        }
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = okJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var bp = rep.DesignBlueprint!;
+    Assert(bp.ClarifyingQuestions.Length == 0);
+    Assert(bp.KnownFacts.Length == 1 && bp.ResolvedTechnicalItems.Length == 1 && bp.RecommendedDesigns.Length == 1);
+    Assert(bp.QuestionDecisionSummary.Contains("0 題"));
+}));
+
+checks.Add(("DGX AI DesignBlueprint filters out misplaced TechnicalKnowledge/RecommendedDesign and suppresses concretely answered questions", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("多作業點量測流程，未說明執行順序。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var ctxBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new {
+        schemaVersion = "ai-design-context/1.1",
+        answeredQuestions = new[] {
+            new { key = "ai:report_fmt", question = "報表匯出格式為何？", answer = "固定輸出 CSV 與摘要 Markdown" },
+            new { key = "ai:exec_mode", question = "多個作業點如何執行？", answer = "待確認" }
+        }
+    });
+    var ctxId = Guid.NewGuid();
+    var ctxKey = store.Put(pid.Value, iid, ctxId, ".json", ctxBytes);
+    var ctxDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(ctxBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        new(pid, ctxId, AiInputKind.DocumentText, new("phase1-dev", ctxKey), ctxDig, "application/json", "ReadSuccess")
+    ]);
+    var okJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "執行模式歧義", conclusion = "需由使用者決定執行順序。", severity = "Medium", certainty = "Inferred", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "提供白話選項。" } },
+        designBlueprint = new {
+            requirementSummary = "多點位作業系統。",
+            userScenarios = "操作員執行作業。",
+            clarifyingQuestions = new[] {
+                new { id = "tech_quiz", category = "TechnicalKnowledge", question = "請說明多執行緒鎖定語法？", whyNeeded = "不應考使用者", sourceReference = "技術細節", options = Array.Empty<string>(), aiSuggestedOption = "使用標準 SemaphoreSlim", blocksConfirmation = false },
+                new { id = "arch_quiz", category = "RecommendedDesign", question = "請自行設計錯誤處理架構？", whyNeeded = "應由 AI 推薦", sourceReference = "架構設計", options = new[] { "分層例外處理" }, aiSuggestedOption = "統一中介層處理", blocksConfirmation = false },
+                new { id = "report_fmt", category = "UserDecisionRequired", question = "報表匯出格式為何？", whyNeeded = "已回答過不應重問", sourceReference = "既有回答", options = new[] { "CSV", "PDF" }, aiSuggestedOption = "CSV", blocksConfirmation = false },
+                new { id = "exec_mode", category = "UserDecisionRequired", question = "多個作業點需要依序執行、同時執行，還是由使用者自行選擇？", whyNeeded = "決定流程控制與資源配置", sourceReference = "流程多點位分支", options = new[] { "依序逐點執行", "同時並行執行", "由操作員執行前自由選擇" }, aiSuggestedOption = "預設依序逐點執行，並保留單點重跑", blocksConfirmation = true }
+            }
+        }
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = okJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var bp = rep.DesignBlueprint!;
+    Assert(bp.ClarifyingQuestions.Length == 1 && bp.ClarifyingQuestions[0].Id == "exec_mode" && bp.ClarifyingQuestions[0].Options.Length == 3);
+    Assert(bp.ResolvedTechnicalItems.Length == 1 && bp.RecommendedDesigns.Length == 1);
+    Assert(bp.KnownFacts.Any(k => k.Fact.Contains("CSV")));
+}));
+
+checks.Add(("DGX AI QualityGate never blocks on AiResolvedTechnical/AiRecommendedPendingAdoption, treats 由 AI 建議 as Unresolved assumption, and still blocks on UserDecisionRequired", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("測試 AI 技術解題不阻擋、由 AI 建議不視為已確認、關鍵業務決策仍阻擋。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var qgAdvisoryJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "技術已解與假設揭露", conclusion = "無實質阻擋，但有 AI 建議假設待確認。", severity = "Low", certainty = "Inferred", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "核對假設。" } },
+        qualityGate = new {
+            verdict = "PASS",
+            verdictSummary = "測試防呆。",
+            blockingReasons = Array.Empty<string>(),
+            moduleOverlaps = Array.Empty<object>(),
+            consolidationPlan = new { keepModules = new[] { "主模組" }, mergeSuggestions = Array.Empty<object>(), splitSuggestions = Array.Empty<object>(), handoffMappings = Array.Empty<object>(), unifiedResourceManagement = "無", normalizedModules = new[] { new { name = "主模組", uniqueResponsibility = "主流程", interfaceContract = "Run() -> Ok", dependencies = "無", splitRationale = "單一職責", reuseVerificationStatus = "待人工查證", classification = "Internal" } } },
+            answerConsistencyFindings = new[] {
+                new { questionKey = "ai:q_mode", questionText = "執行模式？", engineerAnswer = "由 AI 建議：依序執行", findingType = "Consistent", severity = "Informational", explanation = "模型誤把由 AI 建議直接算已確認", conflictingSources = Array.Empty<string>(), suggestedResolution = "核對假設" }
+            },
+            specGaps = new[] {
+                new { category = "InterfaceContract", evidenceBasis = "AiResolvedTechnical", severity = "High", title = "標準分頁參數語法", blockingReason = "AI 技術問題不應阻擋", concreteFix = "AI 已提供實作", evidenceSource = "技術知識", isBlocking = true },
+                new { category = "ErrorHandling", evidenceBasis = "AiRecommendedPendingAdoption", severity = "High", title = "建議採用指數退避重試", blockingReason = "AI 建議方案不應阻擋", concreteFix = "工程師視需要採納", evidenceSource = "AI 推薦", isBlocking = true }
+            },
+            reuseVerificationAssessment = "待人工查證。",
+            engineerNextActions = Array.Empty<string>()
+        }
+    });
+    var adapterA = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = qgAdvisoryJson }
+    })));
+    var resA = await adapterA.AnalyzeAsync(req, CancellationToken.None);
+    var repA = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(resA.Artifacts[0].Location.ObjectKey, resA.Artifacts[0].Digest))!;
+    Assert(repA.QualityGate!.AnswerConsistencyFindings[0].FindingType == "Unresolved");
+    Assert(repA.QualityGate.SpecGaps.All(g => !g.IsBlocking));
+    Assert(repA.QualityGate.Verdict == "REVIEW_REQUIRED");
+
+    var qgBlockJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "關鍵業務未決", conclusion = "核心驗收門檻未定阻擋開發。", severity = "High", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "決定核心規則。" } },
+        qualityGate = new {
+            verdict = "PASS",
+            verdictSummary = "模型誤判 PASS。",
+            blockingReasons = Array.Empty<string>(),
+            moduleOverlaps = Array.Empty<object>(),
+            consolidationPlan = new { keepModules = new[] { "主模組" }, mergeSuggestions = Array.Empty<object>(), splitSuggestions = Array.Empty<object>(), handoffMappings = Array.Empty<object>(), unifiedResourceManagement = "無", normalizedModules = new[] { new { name = "主模組", uniqueResponsibility = "主流程", interfaceContract = "Run() -> Ok", dependencies = "無", splitRationale = "單一職責", reuseVerificationStatus = "待人工查證", classification = "Internal" } } },
+            answerConsistencyFindings = Array.Empty<object>(),
+            specGaps = new[] {
+                new { category = "PassFailCriteria", evidenceBasis = "UserDecisionRequired", severity = "High", title = "缺少必要業務結算規則", blockingReason = "無法決定核心帳務計算邏輯", concreteFix = "請使用者從具體選項確認規則", evidenceSource = "需求", isBlocking = true }
+            },
+            reuseVerificationAssessment = "待人工查證。",
+            engineerNextActions = Array.Empty<string>()
+        }
+    });
+    var adapterB = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = qgBlockJson }
+    })));
+    var resB = await adapterB.AnalyzeAsync(req, CancellationToken.None);
+    var repB = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(resB.Artifacts[0].Location.ObjectKey, resB.Artifacts[0].Digest))!;
+    Assert(repB.QualityGate!.Verdict == "NEEDS_REVISION" && repB.QualityGate.BlockingReasons.Length >= 1);
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {

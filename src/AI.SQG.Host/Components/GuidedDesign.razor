@@ -290,6 +290,80 @@
                         </div>
                     }
 
+                    @if (AiReport.Report.DesignBlueprint is { } s2bp)
+                    {
+                        @if (!string.IsNullOrWhiteSpace(s2bp.QuestionDecisionSummary))
+                        {
+                            <div class="banner info mb-14">
+                                <strong>AI 智慧引導摘要</strong>
+                                <p class="m-0">@s2bp.QuestionDecisionSummary</p>
+                            </div>
+                        }
+                        @if (s2bp.KnownFacts.Length > 0)
+                        {
+                            <details class="drawer mb-10" open>
+                                <summary>已理解的需求與既定事實（共 @s2bp.KnownFacts.Length 項 · 已由原始資料確認，不重複詢問）</summary>
+                                <ul class="bullet-list mt-6">
+                                    @foreach (var kf in s2bp.KnownFacts)
+                                    {
+                                        <li><strong>@kf.Topic</strong>：@kf.Fact（依據：<code>@kf.SourceReference</code>）</li>
+                                    }
+                                </ul>
+                            </details>
+                        }
+                        @if (s2bp.ResolvedTechnicalItems.Length > 0)
+                        {
+                            <details class="drawer mb-10" open>
+                                <summary>AI 已自行解決的技術問題（共 @s2bp.ResolvedTechnicalItems.Length 項 · 不轉嫁使用者回答，不構成阻擋）</summary>
+                                <ul class="bullet-list mt-6">
+                                    @foreach (var rt in s2bp.ResolvedTechnicalItems)
+                                    {
+                                        <li><strong>@rt.Topic</strong>：@rt.Explanation｜<strong>採用作法：</strong>@rt.AppliedApproach（來源：@rt.SourceReference）</li>
+                                    }
+                                </ul>
+                            </details>
+                        }
+                        @if (s2bp.RecommendedDesigns.Length > 0)
+                        {
+                            <details class="drawer mb-10" open>
+                                <summary>AI 推薦設計與方案比較（共 @s2bp.RecommendedDesigns.Length 項 · 提案僅供參考，非正式核准）</summary>
+                                @foreach (var rd in s2bp.RecommendedDesigns)
+                                {
+                                    <article class="finding-card info mt-10">
+                                        <div class="finding-head">
+                                            <h4>@rd.Topic</h4>
+                                            <span class="badge info">AI 推薦方案</span>
+                                        </div>
+                                        <div class="finding-grid">
+                                            <p class="m-0"><strong>推薦作法：</strong>@rd.RecommendedOption</p>
+                                            <p class="m-0"><strong>推薦理由：</strong>@rd.Rationale</p>
+                                            @if (rd.Alternatives.Length > 0)
+                                            {
+                                                <p class="m-0"><strong>替代方案：</strong>@string.Join("；", rd.Alternatives)</p>
+                                            }
+                                            @if (rd.BusinessAssumptions.Length > 0)
+                                            {
+                                                <span class="finding-loc">待核對業務假設（非已確認需求）：@string.Join("；", rd.BusinessAssumptions)</span>
+                                            }
+                                        </div>
+                                    </article>
+                                }
+                            </details>
+                        }
+                        @if (s2bp.UnresolvedItems.Length > 0)
+                        {
+                            <details class="drawer mb-10">
+                                <summary>影響評估中之待確認項目（共 @s2bp.UnresolvedItems.Length 項）</summary>
+                                <ul class="bullet-list mt-6">
+                                    @foreach (var ur in s2bp.UnresolvedItems)
+                                    {
+                                        <li><strong>@ur.Topic</strong>：@ur.ImpactAnalysis（來源：@ur.SourceReference）</li>
+                                    }
+                                </ul>
+                            </details>
+                        }
+                    }
+
                     <details class="drawer">
                         <summary>檢視 DGX AI 重點觀察（共 @AiReport.Report.Observations.Length 項）</summary>
                         @foreach (var obs in AiReport.Report.Observations)
@@ -365,9 +439,9 @@
                         {
                             <div class="card-head">
                                 <div>
-                                    <span class="step-kicker">AI 動態提問（依本案需求與流程圖產生）</span>
-                                    <h2>本案專屬待確認問題</h2>
-                                    <p class="m-0">每題均對應實際需求或流程圖節點；可直接回答或填「待確認」。修改回答後，系統會標示先前分析過期，並於您點選更新時以最新資訊重新產出設計。</p>
+                                    <span class="step-kicker">真正需要您決定的業務與操作選擇（已濾除技術知識與既有事實 · 允許 0 題）</span>
+                                    <h2>待確認的業務需求問題（@pendingAiQuestions.Length 題）</h2>
+                                    <p class="m-0">僅列出原始資料無法判斷的關鍵業務或操作決策；點選最符合實際需求的白話選項即可，也可選擇「由 AI 建議（附揭露假設）」或「尚未決定」。已回答項目不會重複追問。</p>
                                 </div>
                             </div>
 
@@ -376,22 +450,55 @@
                                 @foreach (var q in pendingAiQuestions)
                                 {
                                     <div class="ai-question-card">
-                                        <label class="field mb-0">
-                                            <span class="field-label">@q.Question</span>
+                                        <div class="field mb-0">
+                                            <div class="flex-between mb-4">
+                                                <span class="field-label">@q.Question</span>
+                                                <span class="badge @(q.BlocksConfirmation ? "amber" : "info")">@(q.BlocksConfirmation ? "關鍵需求決策" : "選填確認")</span>
+                                            </div>
                                             <div class="ai-question-meta">
-                                                <span><strong>為什麼需要確認：</strong>@q.WhyNeeded</span>
+                                                <span><strong>為什麼需要這個決定：</strong>@q.WhyNeeded</span>
                                                 <span><strong>對應來源／節點：</strong><code>@q.SourceReference</code></span>
                                             </div>
-                                            <textarea name="answer.ai:@q.Id" rows="2" placeholder="@(q.SuggestedPlaceholder ?? "請填寫您的設計決定；若尚未決定，填「待確認」即可")"></textarea>
-                                        </label>
+                                            @if (q.Options.Length > 0)
+                                            {
+                                                <div class="mt-8 mb-8">
+                                                    @foreach (var opt in q.Options)
+                                                    {
+                                                        <label class="check-row plain-check">
+                                                            <input type="radio" name="choice.ai:@q.Id" value="@opt" />
+                                                            <span>@opt</span>
+                                                        </label>
+                                                    }
+                                                    @if (!string.IsNullOrWhiteSpace(q.AiSuggestedOption))
+                                                    {
+                                                        <label class="check-row plain-check">
+                                                            <input type="radio" name="choice.ai:@q.Id" value="@($"由 AI 建議：{q.AiSuggestedOption}")" />
+                                                            <span><strong>由 AI 建議：</strong>@q.AiSuggestedOption（採 AI 提案假設，封存前仍須核對確認）</span>
+                                                        </label>
+                                                    }
+                                                    else
+                                                    {
+                                                        <label class="check-row plain-check">
+                                                            <input type="radio" name="choice.ai:@q.Id" value="由 AI 建議" />
+                                                            <span><strong>由 AI 建議</strong>（採 AI 提案假設，封存前仍須核對確認）</span>
+                                                        </label>
+                                                    }
+                                                    <label class="check-row plain-check">
+                                                        <input type="radio" name="choice.ai:@q.Id" value="尚未決定" />
+                                                        <span>尚未決定（留待後續確認）</span>
+                                                    </label>
+                                                </div>
+                                            }
+                                            <textarea name="answer.ai:@q.Id" rows="2" placeholder="@(q.Options.Length > 0 ? "選填：可補充細節說明，或直接點選上方選項" : (q.SuggestedPlaceholder ?? "請以白話填寫您的業務決定；若暫無定論可填「尚未決定」或「由 AI 建議」"))"></textarea>
+                                        </div>
                                     </div>
                                 }
                             }
                             else
                             {
                                 <div class="banner success">
-                                    <strong>目前沒有尚未回覆的 AI 專屬待確認問題</strong>
-                                    <p>您可直接前往步驟 3 檢視並編修 DGX AI 產出的架構與模組建議，或展開下方區塊修改既有回答。</p>
+                                    <strong>需求與流程已足夠明確，目前無需額外提問（0 題）</strong>
+                                    <p class="m-0">AI 已完成需求理解、技術解題與架構建議；您可直接前往步驟 3 檢視模組與品質 Gate，或展開下方區塊修改既有回答。</p>
                                 </div>
                             }
                         }
@@ -878,7 +985,7 @@
                                 {
                                     <article class="finding-card info mt-10">
                                         <div class="finding-head">
-                                            <h4>[@(gap.EvidenceBasis == "AiHypothesisOrRisk" ? "AI 風險假設" : "改善建議")／@gap.Category] @gap.Title</h4>
+                                            <h4>[@(gap.EvidenceBasis switch { "AiResolvedTechnical" => "AI 已解決技術事項", "AiRecommendedPendingAdoption" => "AI 建議待採納方案", "AiHypothesisOrRisk" => "AI 風險假設", _ => "改善建議" })／@gap.Category] @gap.Title</h4>
                                             <span class="badge info">建議改善（非阻擋）</span>
                                         </div>
                                         <div class="finding-grid">

@@ -185,7 +185,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     ["options"] = new Dictionary<string, object>
                     {
                         ["temperature"] = 0,
-                        ["num_predict"] = request.Task is AiAnalysisTask.Design or AiAnalysisTask.DesignQualityGate ? 4096 : 2048
+                        ["num_predict"] = request.Task is AiAnalysisTask.Design or AiAnalysisTask.DesignQualityGate ? 8192 : 2048
                     },
                     ["messages"] = new object[]
                     {
@@ -404,11 +404,14 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             ? """
               你是企業軟體品質治理平台（AI-SQG）的「AI 設計品質 Gate 與模組化審查顧問」。你的任務不是重寫需求摘要，而是以資深系統架構師的嚴謹證據標準，審查輸入中的：原始需求、流程圖判讀結果（含既有失敗恢復回圈）、工程師問答紀錄、已選模組清單、設計說明與授權目錄範圍。
               【嚴格證據與審查規則】
-              1. **區分四類事實與證據（嚴禁靠假設拉高阻擋等級）**：
-                 - A. `DefinedFact`（原始需求／流程圖已明確定義的事實）：**若流程圖已繪製失敗處理、人工檢查後返回、重新輸入設定或重新選取失敗項目重測等回圈（見 `flowchartAnalysis.recoveryAndLoopPaths` 或 `decisionBranches`），絕不可判定異常恢復流程完全缺失，亦不可強制要求額外增加「自動重試」來阻擋封存！** 同時必須嚴格遵守圖中硬體與介面歸屬，絕不可把某設備的控制埠（如序列 COM 埠）誤當成另一設備的量測或訊號介面。
-                 - B. `AiHypothesisOrRisk`（AI 推論或風險假設，例如：在需求與流程圖尚未建立並行／多工操作前假設需要分散式互斥鎖、或在已有人工重測流程下建議增加自動重試）：**一律設 `isBlocking=false`、`severity="Low"` 或 `"Medium"`（列為建議改善，先請工程師確認實際操作前提，不得單靠假設阻擋封存）**。
-                 - C. `UnresolvedRequirement`（未決定的需求，例如工程師回答「待確認／不知道」）：依實際影響判斷——唯有確實讓核心必要介面完全無法開發時才設 `isBlocking=true`，否則設 `isBlocking=false` 列為待確認。
-                 - D. `MissingMandatorySpec`（真正阻礙開發的必要規格，例如無法實作的必要 API/CLI 契約、缺少必要資料格式或驗收判定標準）：設 `isBlocking=true`、`severity="High"` 或 `"Critical"`，並附上具體證據來源與修正方式。
+              1. **區分事實、AI 技術解法、AI 建議與真正業務阻擋（嚴禁靠假設或技術問題拉高阻擋等級）**：
+                 - `DefinedFact`（原始需求／流程圖已明確定義的事實）：**若流程圖已繪製失敗處理、人工檢查後返回、重新輸入設定或重新選取失敗項目重測等回圈（見 `flowchartAnalysis.recoveryAndLoopPaths` 或 `decisionBranches`），絕不可判定異常恢復流程完全缺失，亦不可強制要求額外增加「自動重試」來阻擋封存！** 同時必須嚴格遵守圖中硬體與介面歸屬。
+                 - `AiResolvedTechnical`（AI 自行以通用技術知識可解決的技術問題，見 `resolvedTechnicalItems`，如標準語法、協定原理、工具參數或一般實作方式）：**絕不得列為使用者未回答造成的阻擋！一律設 `isBlocking=false`。**
+                 - `AiRecommendedPendingAdoption`（AI 推薦但尚未採納的技術設計方案，如同步機制、架構分層或優化建議）：**一律設 `isBlocking=false`（列為建議改善）**；同時注意，若使用者勾選「由 AI 建議」，不得自動認定所有業務假設皆已確認，必須明確揭露待核對的業務假設。
+                 - `AiHypothesisOrRisk`（AI 推論或風險假設，例如在尚未確認是否並行操作前假設需要互斥鎖）：**一律設 `isBlocking=false`、`severity="Low"` 或 `"Medium"`（列為建議改善）**。
+                 - `UserDecisionRequired`（真正需要使用者決定的關鍵業務／操作決策，如多個作業點依序或並行執行、關鍵業務規則、權限範圍或驗收門檻，且原始資料確實無法判斷）：若尚未決定且直接影響核心開發實作，設 `isBlocking=true`（維持 Fail-Closed）；否則列為 `UnresolvedRequirement`（`isBlocking=false`）。
+                 - `UnresolvedRequirement`（不影響核心設計的待確認事項，例如非阻擋細節或「由 AI 建議」之次要假設）：設 `isBlocking=false` 列為待確認。
+                 - `MissingMandatorySpec`（確實阻礙開發的重大缺漏，例如無法實作的必要介面契約、核心能力遺漏或版本衝突）：設 `isBlocking=true`、`severity="High"` 或 `"Critical"`，並附上具體證據來源與修正方式。
               2. **模組化深度審查（絕不可只看模組名稱字串是否相同）**：綜合比較已選模組的「實際職責、I/O 契約、相依方向、在流程圖負責的節點」，精準找出：
                  - Duplicate（功能重複）、Overlap（職責重疊）、BoundaryCrossover（編排層包辦底層執行／工具呼叫，標記 High）、CircularDependency（循環相依，標記 High）、OverSplit（過度拆分）或 MissingCapability（缺少必要模組責任）。
                  - 若設計中並無重複與邊界衝突，不可硬湊問題；每個發現必須引用具體模組名稱與流程節點。
@@ -523,7 +526,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                   "specGaps": [
                     {
                       "category": "InterfaceContract|DataFormat|ErrorHandling|PassFailCriteria|DeviceResourceSafety|PermissionSecurity|AcceptanceTest|ReuseVerification",
-                      "evidenceBasis": "MissingMandatorySpec|UnresolvedRequirement|AiHypothesisOrRisk|DefinedFact",
+                      "evidenceBasis": "MissingMandatorySpec|UserDecisionRequired|UnresolvedRequirement|AiResolvedTechnical|AiRecommendedPendingAdoption|AiHypothesisOrRisk|DefinedFact",
                       "severity": "Low|Medium|High|Critical",
                       "title": "項目名稱",
                       "blockingReason": "依據實際證據說明影響（禁止僅憑假設拉高嚴重度）",
@@ -538,75 +541,96 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
               }
               """
             : """
-              你是企業軟體品質治理平台（AI-SQG）的資深系統架構與需求設計顧問（本機 DGX 推論）。你的輸出僅供工程師編修與確認，絕非正式核准。
-              請嚴格根據受控輸入（需求文字、本機解析文件、補充回答、授權既有能力目錄，以及實際附加的 PNG/JPG 流程圖），產出具體、可直接指導開發的設計藍圖與觀察。
+              你是企業軟體品質治理平台（AI-SQG）的「通用智慧架構師與需求設計引導顧問」（本機 DGX 推論），適用所有軟體開發領域（桌面程式、Web 系統、API 與後端服務、設備控制與自動化、資料分析與報表、企業簽核與工作流程等）。
+              你的定位是**協助工程師理解需求、主動先解決技術問題並比較架構方案、只在真正存在業務／操作歧義時提出白話選擇題**——絕不是技術考試平台，也不是硬湊題數的問卷系統！你的推薦設計僅供參考，不得冒充已核准的使用者需求。
 
-              嚴格規範：
-              1. 若有附加 PNG/JPG 流程圖，必須精準從影像判讀並逐條填寫 designBlueprint.flowchart：
-                 - **忠實抄錄關鍵節點原文**：在 `nodes` 中保留方框／菱形內的關鍵原始文字，**特別是工具與軟體版本號（不可壓縮成「控制版本」）、具體錯誤提示原文、數值參數、點位範圍與方向模式**；若圖片包含多個獨立子路徑（如工具分支），必須於 `executionSequence` 分開條列每條路徑的完整順序並標明分支與匯流點。
-                 - **逐一獨立追蹤圖上每一個失敗／No 分支回圈並記錄於 `recoveryAndLoopPaths`**（不可把不同失敗節點混為一條！每條必須寫明：`原圖失敗判斷節點原文 → 失敗提示／處置動作原文 → 箭頭返回之目標節點原文`，例如：硬體連接失敗→重新輸入埠號→返回連接；伺服器 Ping 失敗→人工檢查後返回驗證；個別點位失敗→重新選取失敗點位重測）。**凡原圖已繪製失敗返回或人工重測路徑者，絕不可於 `missingOrExceptionPaths` 誤判為異常恢復完全缺失！**
-                 - 精準區分多點位／多子項的分支與匯流、不同工具／模式的獨立執行路徑、工具版本號、測試參數與方向／模式設定。
-                 - **嚴格忠實還原硬體與介面歸屬**：清楚標示每個介面／埠號（例如序列埠、有線網卡、無線網卡、橋接器、外部伺服器）實際連接的設備與用途，絕不可張冠李戴把 A 設備的控制埠誤認為 B 設備的訊號量測來源！
-                 - **無法清楚辨識的箭頭、字跡或連線絕不可自行猜測**，一律誠實列入 `unclearItems`（待工程師核對）。
-                 - 同時在 observations 中建立一項 topic 為「流程圖／架構圖視覺判讀」的項目（certainty 必須為 Inferred，並引用圖片 inputId）。
-              2. 若未附加 PNG/JPG，或附件為 SVG/PDF/DOCX，絕不可憑空捏造流程圖節點，必須於 flowchart.unclearItems 與 openQuestionsAndRisks 誠實說明未視覺判讀。
-              3. 模組建議（designBlueprint.suggestedModules）必須依本案實際需求與流程圖量身設計（依實際需要提出 2～6 個具體模組，切勿套用「輸入驗證／主要工作／外部邊界」等籠統三段模板），每個模組須寫明：具體模組名稱、核心職責、明確輸入／輸出與介面契約、模組間相依關係、應拆分與不應過度拆分理由、既有能力重用評估。
-              4. 絕不可將推測的現有 CSIT／KM／企業 API 宣稱為已驗證存在或可直接重用；僅能以輸入中 CatalogCoverage 所列項目作為已查證範圍，其餘一律標示「待查證，不可假設存在」。
-              5. 避免重複貼出原始需求全文，亦不可在 observations 與 designBlueprint 之間大段重複；observations 精簡保留 2～4 則核心發現，每項說明精煉具體（每點 1 句），確保整份 JSON 精準閉合不遭截斷。
-              6. 必須於 designBlueprint.clarifyingQuestions 依「實際需求＋流程圖辨識到的節點／分支＋已擷取文件文字＋工程師現有回答＋缺失的資料／權限／驗收條件」動態產生本案專屬的 2～5 個待確認問題；不可僅憑檔名猜測規則，不可重複詢問工程師已回答（或已標註待確認）的題目，沒有必要時不要硬湊題數；每題須清楚寫出 question（問題）、whyNeeded（為何影響設計或實作）、sourceReference（對應流程圖節點或需求來源）。
+              【一、先解題，再提問：五大發現分類（嚴格遵守）】
+              請將所有分析發現精準歸類，而非全部丟給使用者回答：
+              - A. `knownFacts`（已知事實）：原始需求、流程圖、附件或既有回答**已明確提供**的事實與規格，直接引用來源，**絕不可重複提問**！
+              - B. `resolvedTechnicalItems`（AI 自行解決的技術知識）：常見程式語法、工具指令與參數、協定分層原理、標準設計模式、資料庫交易／分頁／編碼／驗證等一般工程實作方法，**由 AI 自行解釋並直接納入設計方案，絕不可拿來考使用者或列進 clarifyingQuestions！**
+              - C. `recommendedDesigns`（AI 推薦設計與方案比較）：同步機制、架構分層、錯誤處理策略、介面抽象、模組化與資源管理等技術設計問題，**由 AI 主動提出推薦方案、替代方案比較、理由與待核對業務假設**，不得直接要求使用者自己設計技術架構！
+              - D. `clarifyingQuestions`（真正需要使用者決定的業務／操作需求，**允許 0 題！**）：唯有原始資料無法判斷、且屬於真正的業務／操作選擇（例如：執行順序與模式——多個作業點或分支究竟是依序執行、同時執行還是由使用者手動選擇？注意：**流程圖畫出多個分支不代表一定同時執行，不可擅自假設！**——或是業務規則、異常時的人工介入界線、權限範圍、驗收門檻）時才提問。
+                - 提問必備條件：**白話表達（不故意考技術術語）**、清楚說明為何影響設計（`whyNeeded`）、標明來源（`sourceReference`）、提供 **2～4 個互斥且完整的具體白話選項（`options`）**、提供 `aiSuggestedOption`（若使用者選「由 AI 建議」時採用的具體提案假設）與 `blocksConfirmation`（是否會直接影響核心開發）。
+                - **嚴禁為了湊題數而發問！** 若原始資料與 AI 技術解法已涵蓋核心需求（或問題已有明確回答），`clarifyingQuestions` **必須輸出空陣列 `[]`（0 題）**！
+              - E. `unresolvedItems`（尚無足夠證據且影響未明確之事項）：先分析影響範圍（`impactAnalysis`），只有確實涉及關鍵業務決策時才轉入 `clarifyingQuestions`（`escalatedToUserDecision: true`）。
+
+              【二、流程圖視覺判讀與模組設計規範】
+              1. 若有附加 PNG/JPG 流程圖，必須忠實從影像判讀並填寫 `designBlueprint.flowchart`：
+                 - 在 `nodes` 保留關鍵方框／菱形原文（特別是軟體／工具版本號、參數、錯誤提示、點位與方向模式，不可概括省略）。
+                 - 在 `executionSequence` 分列多條獨立路徑並標明分支與匯流點；在 `recoveryAndLoopPaths` 逐一獨立列出原圖已有的失敗返回／人工重測回圈（原圖已有者絕不可誤判為異常恢復完全缺失！）。
+                 - 嚴格忠實還原硬體與介面歸屬，模糊無法辨識的箭頭與字跡絕不猜測，一律列入 `unclearItems`。
+                 - 在 `observations` 建立一項 topic 為「流程圖／架構圖視覺判讀」（`certainty` 必須為 `Inferred`，引用圖片 `inputId`）。
+              2. 若未附加 PNG/JPG（或附件為 SVG/PDF/DOCX），絕不可憑空捏造流程圖節點，須於 `flowchart.unclearItems` 誠實說明。
+              3. `suggestedModules` 必須依本案實際需求量身設計 2～6 個單一職責模組，不可套用籠統模板；`reuseAssessment` 僅以授權目錄為查證範圍，未查得者標示「待人工查證，不可假設企業 API 不存在」。
+              4. 請精煉輸出（`observations` 2～3 則，每欄位 1～2 句），確保輸出完整合法閉合的單一 JSON 物件。
 
               請以繁體中文輸出**嚴格 JSON**（不要加 Markdown 圍欄或額外文字），格式如下：
               {
                 "observations": [
                   {
-                    "topic": "簡短主題（2～4 則重點；若有流程圖，第一項須為「流程圖／架構圖視覺判讀」）",
-                    "conclusion": "精煉核心結論（1～2 句，不與下方藍圖全文重複）",
+                    "topic": "簡短主題（2～3 則；若有流程圖，第一項須為「流程圖／架構圖視覺判讀」）",
+                    "conclusion": "精煉核心結論（1～2 句）",
                     "severity": "Informational|Low|Medium|High|Critical",
                     "certainty": "Verified|Inferred|InsufficientInformation",
-                    "citations": [
-                      { "inputId": "上方清單中的確切 GUID", "locator": "需求段落／文件章節／流程圖節點" }
-                    ],
-                    "improvement": "具體可執行的設計或補充建議（1 句）"
+                    "citations": [{ "inputId": "上方清單中的確切 GUID", "locator": "需求段落／文件章節／流程圖節點" }],
+                    "improvement": "具體可執行建議（1 句）"
                   }
                 ],
                 "designBlueprint": {
-                  "requirementSummary": "精煉需求目標與範圍摘要（2～3 句，不重複貼全文）",
+                  "requirementSummary": "精煉需求目標與範圍摘要（2～3 句）",
                   "userScenarios": "具體使用角色與實際操作情境（2～3 句）",
+                  "questionDecisionSummary": "簡述本次五步提問判斷結論（例如：已於需求確認 N 項事實、AI 自行解決 M 項技術問題，僅剩 K 題關鍵業務決定／或無須額外提問 0 題）",
+                  "knownFacts": [
+                    { "topic": "已確認主題", "fact": "原始資料明確提供的事實或規則", "sourceReference": "需求段落／流程圖節點／既有回答" }
+                  ],
+                  "resolvedTechnicalItems": [
+                    { "topic": "AI 自行解決之技術主題", "explanation": "白話技術原理解釋", "appliedApproach": "直接採用的標準實作方式", "sourceReference": "對應需求或流程節點" }
+                  ],
+                  "recommendedDesigns": [
+                    { "topic": "架構／設計決策主題", "recommendedOption": "AI 推薦方案", "alternatives": ["替代方案1（適用情境）", "替代方案2（適用情境）"], "rationale": "為何推薦此方案", "businessAssumptions": ["待工程師核對的業務假設（非正式核准）"] }
+                  ],
+                  "unresolvedItems": [
+                    { "topic": "資訊不足項目", "impactAnalysis": "影響範圍分析（是否影響核心開發）", "escalatedToUserDecision": false, "sourceReference": "來源" }
+                  ],
                   "flowchart": {
-                    "nodes": ["原圖節點原文（完整保留版本號、參數、錯誤提示與點位名稱，不可把版本號概括省略）"],
-                    "executionSequence": ["路徑1完整步驟A → B → C（分支／匯流處明確標示）", "路徑2完整步驟..."],
+                    "nodes": ["原圖節點原文（保留版本號、參數、錯誤提示與點位）"],
+                    "executionSequence": ["路徑1完整步驟A → B → C", "路徑2完整步驟..."],
                     "decisionBranches": ["判斷條件：Yes 走 ...；No 走 ..."],
-                    "recoveryAndLoopPaths": ["既有失敗恢復回圈：失敗節點 → 處置／重新輸入動作 → 返回目標節點（原圖已有者必列）"],
-                    "inputsAndOutputs": ["輸入：...；輸出：...（清楚標示各介面／埠號所屬設備）"],
-                    "externalInteractions": ["外部系統／設備／資料庫互動（未確認者標註待查證）"],
-                    "missingOrExceptionPaths": ["圖中缺漏的異常／退回／逾時處理"],
-                    "simplificationOpportunities": ["可減少重複輸入或合併的步驟"],
-                    "unclearItems": ["圖片字跡模糊、未標示分支條件或未視覺判讀之檔案"]
+                    "recoveryAndLoopPaths": ["既有失敗恢復回圈：失敗節點 → 處置動作 → 返回目標節點"],
+                    "inputsAndOutputs": ["輸入：...；輸出：...（標示各介面所屬設備／系統）"],
+                    "externalInteractions": ["外部系統／設備互動（未確認者標註待查證）"],
+                    "missingOrExceptionPaths": ["圖中真正未處理的異常或逾時路徑"],
+                    "simplificationOpportunities": ["可減少重複操作或合併的步驟"],
+                    "unclearItems": ["模糊無法辨識之箭頭／標籤或未視覺判讀檔案"]
                   },
-                  "proposedWorkflowAndSimplification": "整合需求與流程圖後的建議業務流程與操作簡化方案（精煉）",
-                  "systemArchitectureAndDataFlow": "具體系統分層、元件交互、資料儲存與資料流向說明（精煉）",
+                  "proposedWorkflowAndSimplification": "建議業務流程與操作簡化方案（精煉）",
+                  "systemArchitectureAndDataFlow": "系統分層、元件交互、資料儲存與資料流向說明（精煉）",
                   "suggestedModules": [
                     {
                       "name": "具體模組名稱",
-                      "responsibility": "核心單一職責說明（1 句）",
-                      "interfaceContract": "明確輸入欄位／檔案格式、輸出結果與錯誤回傳（1 句）",
-                      "dependencies": "相依之內部模組與外部邊界（標註方向）",
-                      "splitRationale": "為何拆出此模組，以及哪些子功能應留在內部不應再細拆",
-                      "reuseAssessment": "對照已授權目錄的重用評估（未查證 API 一律標示待確認）",
+                      "responsibility": "核心單一職責（1 句）",
+                      "interfaceContract": "明確輸入／輸出契約與錯誤回傳（1 句）",
+                      "dependencies": "單向相依目標",
+                      "splitRationale": "拆分與不應過度拆分理由",
+                      "reuseAssessment": "授權目錄查證狀態（未查得標示待人工查證）",
                       "classification": "Internal|SharedCandidate"
                     }
                   ],
-                  "reuseAndModularityAssessment": "整體拆分邊界、不應過度拆分理由與授權目錄查證範圍說明",
+                  "reuseAndModularityAssessment": "整體拆分邊界與授權目錄查證範圍說明",
                   "securityPermissionsAndErrors": "權限隔離、輸入驗證、敏感資料防護、錯誤處理與復原機制",
                   "developmentTasks": ["具體開發工作項目 1", "具體開發工作項目 2"],
-                  "acceptanceTests": ["正常情境測試：輸入... → 預期輸出...", "異常情境測試：輸入... → 預期錯誤處理..."],
-                  "openQuestionsAndRisks": ["待工程師確認事項與未取得之外部介面／規格風險"],
+                  "acceptanceTests": ["正常情境測試：...", "異常情境測試：..."],
+                  "openQuestionsAndRisks": ["待工程師核對之風險或未取得外部規格"],
                   "clarifyingQuestions": [
                     {
-                      "id": "q1",
-                      "question": "針對本案實際流程節點或需求缺口的專屬待確認問題",
-                      "whyNeeded": "說明為何此決定會影響架構、介面或驗收",
-                      "sourceReference": "對應流程圖節點名稱或需求段落"
+                      "id": "semantic_key",
+                      "category": "UserDecisionRequired",
+                      "question": "僅針對真正需要使用者決定的白話業務問題（若無必要提問，整個陣列必須為 [] 0 題！）",
+                      "whyNeeded": "說明為何此業務選擇會影響系統行為或架構",
+                      "sourceReference": "對應需求段落或流程圖節點",
+                      "options": ["互斥具體選項A", "互斥具體選項B", "互斥具體選項C"],
+                      "aiSuggestedOption": "若選「由 AI 建議」時採用的具體設計提案與假設",
+                      "blocksConfirmation": true
                     }
                   ]
                 }
@@ -633,7 +657,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             doc.RootElement.TryGetProperty("designBlueprint", out var bpEl) &&
             bpEl.ValueKind == JsonValueKind.Object)
         {
-            blueprint = ParseDesignBlueprint(bpEl, sentRasterImages, unparsedVisualFiles);
+            var concreteAnswered = ExtractConcreteAnsweredQuestions(request, store);
+            blueprint = ParseDesignBlueprint(bpEl, sentRasterImages, unparsedVisualFiles, concreteAnswered);
         }
 
         if (request.Task == AiAnalysisTask.DesignQualityGate)
@@ -894,19 +919,21 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 var sev = NormalizeSeverity(GetStr(item, "severity"));
                 var isBlocking = item.TryGetProperty("isBlocking", out var blk) && blk.ValueKind == JsonValueKind.True;
 
-                // Programmatic anti-hypothesis-inflation guardrail:
+                // Programmatic anti-inflation & anti-quiz guardrail:
                 // - DefinedFact cannot be treated as a blocking gap.
-                // - AiHypothesisOrRisk MUST remain non-blocking Advisory (severity <= Medium).
+                // - AiResolvedTechnical (technical knowledge AI can solve itself), AiRecommendedPendingAdoption,
+                //   and AiHypothesisOrRisk MUST remain non-blocking Advisory (severity <= Medium).
+                // - UserDecisionRequired (critical business choice) and MissingMandatorySpec keep blocking Fail-Closed!
                 if (basis == "DefinedFact")
                 {
                     continue;
                 }
-                if (basis == "AiHypothesisOrRisk")
+                if (basis is "AiResolvedTechnical" or "AiRecommendedPendingAdoption" or "AiHypothesisOrRisk")
                 {
                     isBlocking = false;
                     if (sev is "Critical" or "High") sev = "Medium";
                 }
-                else if (basis == "MissingMandatorySpec" && sev == "Critical")
+                else if (basis is "MissingMandatorySpec" or "UserDecisionRequired" && sev is "Critical" or "High")
                 {
                     isBlocking = true;
                 }
@@ -1063,7 +1090,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
     }
 
     private static readonly Regex UncertaintyAnswerRegex = new(
-        @"^(?:待確認|待定|未定|不知道|不曉得|不清楚|不確定|尚未決定|尚未確認|暫定|無|空白|tbd|unknown|undecided|n/a|none)[。！!.\s（(].*$|^(?:待確認|待定|未定|不知道|不曉得|不清楚|不確定|尚未決定|尚未確認|tbd|unknown|undecided|n/a)$",
+        @"^(?:待確認|待定|未定|不知道|不曉得|不清楚|不確定|尚未決定|尚未確認|暫定|由\s*AI\s*建議|採用\s*AI\s*建議|無|空白|tbd|unknown|undecided|n/a|none)[。！!.:：\s（(].*$|^(?:待確認|待定|未定|不知道|不曉得|不清楚|不確定|尚未決定|尚未確認|由\s*AI\s*建議|採用\s*AI\s*建議|tbd|unknown|undecided|n/a)$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static string NormalizeAnswerFindingType(string rawFt, string engineerAnswer)
@@ -1087,8 +1114,11 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
 
     private static string NormalizeEvidenceBasis(string rawBasis) => rawBasis.ToLowerInvariant() switch
     {
-        "definedfact" or "fact" or "已定義" => "DefinedFact",
+        "definedfact" or "fact" or "knownfact" or "已定義" => "DefinedFact",
+        "airesolvedtechnical" or "technicalknowledge" or "technical" or "ai已解決技術" => "AiResolvedTechnical",
+        "airecommendedpendingadoption" or "recommendeddesign" or "recommended" or "ai建議方案" => "AiRecommendedPendingAdoption",
         "aihypothesisorrisk" or "hypothesis" or "assumption" or "risk" or "推論" or "假設" => "AiHypothesisOrRisk",
+        "userdecisionrequired" or "userdecision" or "businessdecision" or "使用者決策" => "UserDecisionRequired",
         "unresolvedrequirement" or "unresolved" or "pending" or "未決定" => "UnresolvedRequirement",
         _ => "MissingMandatorySpec"
     };
@@ -1254,7 +1284,45 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         };
     }
 
-    private static AiDesignBlueprint ParseDesignBlueprint(JsonElement bp, int sentRasterImages, List<string> unparsedVisualFiles)
+    private static List<(string Key, string Question, string Answer)> ExtractConcreteAnsweredQuestions(AiAnalysisRequest request, IArtifactStore store)
+    {
+        var list = new List<(string Key, string Question, string Answer)>();
+        foreach (var inp in request.Inputs)
+        {
+            if (inp.Kind != AiInputKind.DocumentText || !inp.MediaType.Contains("json", StringComparison.OrdinalIgnoreCase)) continue;
+            try
+            {
+                var bytes = store.Read(inp.Location.ObjectKey, inp.ContentDigest);
+                using var doc = JsonDocument.Parse(bytes);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) continue;
+                if (!doc.RootElement.TryGetProperty("answeredQuestions", out var arr) || arr.ValueKind != JsonValueKind.Array) continue;
+                foreach (var item in arr.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object) continue;
+                    var key = (GetStr(item, "key") ?? "").Trim();
+                    var q = (GetStr(item, "question") ?? "").Trim();
+                    var a = (GetStr(item, "answer") ?? "").Trim();
+                    if (string.IsNullOrWhiteSpace(a) || UncertaintyAnswerRegex.IsMatch(a)) continue;
+                    list.Add((key, q, a));
+                }
+            }
+            catch { }
+        }
+        return list;
+    }
+
+    private static string NormalizeForQuestionMatch(string s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return "";
+        var chars = s.Where(c => !char.IsWhiteSpace(c) && !char.IsPunctuation(c)).Select(char.ToLowerInvariant).ToArray();
+        return new string(chars);
+    }
+
+    private static AiDesignBlueprint ParseDesignBlueprint(
+        JsonElement bp,
+        int sentRasterImages,
+        List<string> unparsedVisualFiles,
+        List<(string Key, string Question, string Answer)>? concreteAnswered = null)
     {
         var hasVisual = sentRasterImages > 0;
         var visualStatus = hasVisual
@@ -1327,7 +1395,15 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             if (!openRisks.Any(r => r.Contains(u, StringComparison.OrdinalIgnoreCase)))
                 openRisks.Add(u);
 
-        var clarifyingQuestions = ParseClarifyingQuestions(bp);
+        var knownFacts = ParseKnownFacts(bp).ToList();
+        var resolvedTech = ParseResolvedTechnicalItems(bp).ToList();
+        var recommendedDesigns = ParseRecommendedDesigns(bp).ToList();
+        var unresolvedItems = ParseUnresolvedRiskItems(bp);
+        var clarifyingQuestions = ParseClarifyingQuestions(bp, resolvedTech, recommendedDesigns, knownFacts, concreteAnswered);
+        var decisionSummary = Truncate(GetStr(bp, "questionDecisionSummary", "decisionSummary")
+            ?? (clarifyingQuestions.Length == 0
+                ? $"已整理 {knownFacts.Count} 項既定事實與 {resolvedTech.Count} 項 AI 技術解法，目前無須向使用者額外提問（0 題）。"
+                : $"經五步決策過濾既定事實與技術知識後，保留 {clarifyingQuestions.Length} 題真正需要您決定的業務／操作選項。"), 600);
 
         return new AiDesignBlueprint(
             Truncate(GetStr(bp, "requirementSummary", "summary") ?? "", 3000),
@@ -1342,11 +1418,97 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             GetStrArray(bp, "acceptanceTests", "testCases", "acceptanceCriteria"),
             openRisks.ToArray())
         {
-            ClarifyingQuestions = clarifyingQuestions
+            ClarifyingQuestions = clarifyingQuestions,
+            KnownFacts = knownFacts.ToArray(),
+            ResolvedTechnicalItems = resolvedTech.ToArray(),
+            RecommendedDesigns = recommendedDesigns.ToArray(),
+            UnresolvedItems = unresolvedItems,
+            QuestionDecisionSummary = decisionSummary
         };
     }
 
-    private static AiClarifyingQuestion[] ParseClarifyingQuestions(JsonElement bp)
+    private static AiKnownFact[] ParseKnownFacts(JsonElement bp)
+    {
+        var list = new List<AiKnownFact>();
+        if (!bp.TryGetProperty("knownFacts", out var el) || el.ValueKind != JsonValueKind.Array) return [];
+        foreach (var item in el.EnumerateArray().Take(15))
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var fact = GetStr(item, "fact", "detail", "value");
+            if (string.IsNullOrWhiteSpace(fact)) continue;
+            list.Add(new AiKnownFact(
+                Truncate(GetStr(item, "topic", "name") ?? "已定義需求", 160),
+                Truncate(fact, 600),
+                Truncate(GetStr(item, "sourceReference", "source") ?? "需求文字或流程圖", 300)));
+        }
+        return list.ToArray();
+    }
+
+    private static AiResolvedTechnicalItem[] ParseResolvedTechnicalItems(JsonElement bp)
+    {
+        var list = new List<AiResolvedTechnicalItem>();
+        if (!bp.TryGetProperty("resolvedTechnicalItems", out var el) || el.ValueKind != JsonValueKind.Array) return [];
+        foreach (var item in el.EnumerateArray().Take(12))
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var topic = GetStr(item, "topic", "name");
+            var exp = GetStr(item, "explanation", "detail");
+            if (string.IsNullOrWhiteSpace(topic) && string.IsNullOrWhiteSpace(exp)) continue;
+            list.Add(new AiResolvedTechnicalItem(
+                Truncate(topic ?? exp!, 180),
+                Truncate(exp ?? topic!, 800),
+                Truncate(GetStr(item, "appliedApproach", "approach", "solution") ?? "採用標準工程實作方案。", 800),
+                Truncate(GetStr(item, "sourceReference", "source") ?? "通用軟體工程實務", 300)));
+        }
+        return list.ToArray();
+    }
+
+    private static AiRecommendedDesignOption[] ParseRecommendedDesigns(JsonElement bp)
+    {
+        var list = new List<AiRecommendedDesignOption>();
+        if (!bp.TryGetProperty("recommendedDesigns", out var el) || el.ValueKind != JsonValueKind.Array) return [];
+        foreach (var item in el.EnumerateArray().Take(10))
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var topic = GetStr(item, "topic", "name");
+            var rec = GetStr(item, "recommendedOption", "recommendation", "option");
+            if (string.IsNullOrWhiteSpace(topic) && string.IsNullOrWhiteSpace(rec)) continue;
+            list.Add(new AiRecommendedDesignOption(
+                Truncate(topic ?? rec!, 180),
+                Truncate(rec ?? topic!, 600),
+                GetStrArray(item, "alternatives", "otherOptions"),
+                Truncate(GetStr(item, "rationale", "reason") ?? "兼顧可維護性與開發風險。", 800),
+                GetStrArray(item, "businessAssumptions", "assumptions")));
+        }
+        return list.ToArray();
+    }
+
+    private static AiUnresolvedRiskItem[] ParseUnresolvedRiskItems(JsonElement bp)
+    {
+        var list = new List<AiUnresolvedRiskItem>();
+        if (!bp.TryGetProperty("unresolvedItems", out var el) || el.ValueKind != JsonValueKind.Array) return [];
+        foreach (var item in el.EnumerateArray().Take(12))
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var topic = GetStr(item, "topic", "name");
+            var impact = GetStr(item, "impactAnalysis", "impact", "reason");
+            if (string.IsNullOrWhiteSpace(topic) && string.IsNullOrWhiteSpace(impact)) continue;
+            var escalated = item.TryGetProperty("escalatedToUserDecision", out var esc) && esc.ValueKind == JsonValueKind.True;
+            list.Add(new AiUnresolvedRiskItem(
+                Truncate(topic ?? impact!, 180),
+                Truncate(impact ?? topic!, 800),
+                escalated,
+                Truncate(GetStr(item, "sourceReference", "source") ?? "需求內容與流程圖", 300)));
+        }
+        return list.ToArray();
+    }
+
+    private static AiClarifyingQuestion[] ParseClarifyingQuestions(
+        JsonElement bp,
+        List<AiResolvedTechnicalItem> resolvedTech,
+        List<AiRecommendedDesignOption> recommendedDesigns,
+        List<AiKnownFact>? knownFacts = null,
+        List<(string Key, string Question, string Answer)>? concreteAnswered = null)
     {
         var list = new List<AiClarifyingQuestion>();
         if (!bp.TryGetProperty("clarifyingQuestions", out var qEl) || qEl.ValueKind != JsonValueKind.Array)
@@ -1360,28 +1522,74 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             if (item.ValueKind != JsonValueKind.Object) continue;
             var question = GetStr(item, "question", "prompt", "title")?.Trim();
             if (string.IsNullOrWhiteSpace(question) || !seenText.Add(question)) continue;
+
+            // Programmatic anti-quiz guardrail: if LLM tagged a question as KnownFact, TechnicalKnowledge, or RecommendedDesign,
+            // do NOT bother the user with it—route it to ResolvedTechnicalItems / RecommendedDesigns instead!
+            var rawCat = (GetStr(item, "category", "type") ?? "UserDecisionRequired").Trim();
+            if (rawCat.Equals("KnownFact", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (rawCat.Equals("TechnicalKnowledge", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!resolvedTech.Any(x => x.Topic.Equals(question, StringComparison.OrdinalIgnoreCase)))
+                    resolvedTech.Add(new AiResolvedTechnicalItem(Truncate(question, 180), GetStr(item, "whyNeeded", "reason") ?? "屬通用技術知識，已由 AI 自行納入實作考量。", GetStr(item, "aiSuggestedOption") ?? "採標準工程實作（不轉嫁由使用者作答）。", GetStr(item, "sourceReference") ?? "AI 技術知識過濾"));
+                continue;
+            }
+            if (rawCat.Equals("RecommendedDesign", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!recommendedDesigns.Any(x => x.Topic.Equals(question, StringComparison.OrdinalIgnoreCase)))
+                    recommendedDesigns.Add(new AiRecommendedDesignOption(Truncate(question, 180), GetStr(item, "aiSuggestedOption") ?? "採 AI 推薦架構方案", GetStrArray(item, "options"), GetStr(item, "whyNeeded", "reason") ?? "屬技術架構選擇，由 AI 主動提供推薦方案。", ["待工程師檢視設計草稿確認是否採納"]));
+                continue;
+            }
+
             idx++;
             var rawId = (GetStr(item, "id", "key") ?? "").Trim().ToLowerInvariant();
             var cleanId = new string(rawId.Where(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-').Take(28).ToArray());
-            // Prevent sequential q1/q2/q3 ID collisions across multiple AI re-runs by hashing generic sequential IDs to content-stable IDs.
             var isGenericSequential = string.IsNullOrWhiteSpace(cleanId) || Regex.IsMatch(cleanId, @"^q\d{1,2}$");
             if (isGenericSequential)
             {
                 var qHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(question)))[..8];
                 cleanId = $"q_{qHash}";
             }
+            if (concreteAnswered is { Count: > 0 })
+            {
+                var normQ = NormalizeForQuestionMatch(question);
+                var matched = concreteAnswered.FirstOrDefault(a =>
+                    a.Key.Equals("ai:" + cleanId, StringComparison.OrdinalIgnoreCase) ||
+                    a.Key.Equals(cleanId, StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrEmpty(normQ) && NormalizeForQuestionMatch(a.Question) == normQ));
+                if (!string.IsNullOrEmpty(matched.Answer))
+                {
+                    if (knownFacts is not null && !knownFacts.Any(k => k.Fact.Contains(matched.Answer, StringComparison.OrdinalIgnoreCase)))
+                        knownFacts.Add(new AiKnownFact(Truncate(question, 160), Truncate(matched.Answer, 600), $"既有工程師回答（{matched.Key}）"));
+                    continue;
+                }
+            }
             if (!seenIds.Add(cleanId))
                 cleanId = $"q_{idx}_{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(question)))[..6]}";
             seenIds.Add(cleanId);
-            var why = GetStr(item, "whyNeeded", "reason", "impact") ?? "確認此項目有助於決定架構邊界與實作規格。";
+            var why = GetStr(item, "whyNeeded", "reason", "impact") ?? "確認此業務選擇有助於決定系統行為與架構邊界。";
             var source = GetStr(item, "sourceReference", "source", "node", "locator") ?? "需求內容與上傳附件";
             var placeholder = GetStr(item, "suggestedPlaceholder", "placeholder");
+            var options = GetStrArray(item, "options", "choices")
+                .Where(o => !o.StartsWith("尚未決定", StringComparison.OrdinalIgnoreCase) && !o.StartsWith("由 AI 建議", StringComparison.OrdinalIgnoreCase))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(5)
+                .ToArray();
+            var aiSug = GetStr(item, "aiSuggestedOption", "aiSuggestion", "recommendedOption");
+            var blocksConf = !item.TryGetProperty("blocksConfirmation", out var bc) || bc.ValueKind != JsonValueKind.False;
+
             list.Add(new AiClarifyingQuestion(
                 cleanId,
                 Truncate(question, 400),
                 Truncate(why, 400),
                 Truncate(source, 250),
-                string.IsNullOrWhiteSpace(placeholder) ? null : Truncate(placeholder, 160)));
+                string.IsNullOrWhiteSpace(placeholder) ? null : Truncate(placeholder, 160))
+            {
+                Category = "UserDecisionRequired",
+                Options = options,
+                AiSuggestedOption = string.IsNullOrWhiteSpace(aiSug) ? null : Truncate(aiSug, 300),
+                BlocksConfirmation = blocksConf
+            });
         }
         return list.ToArray();
     }
