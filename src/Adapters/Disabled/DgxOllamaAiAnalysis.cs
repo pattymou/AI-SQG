@@ -914,26 +914,21 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             foreach (var g in specGaps.Where(x => x.IsBlocking).Take(5))
                 AddDistinctBlocker($"必要規格缺漏（{g.Category}）：{g.Title} — {g.BlockingReason}");
         }
-        if (blockingReasons.Count == 0)
-        {
-            var rawLlmBlockers = GetStrArray(qg, "blockingReasons", "blockers");
-            var rawVerdictCheck = (GetStr(qg, "verdict", "status", "result") ?? "").Trim().ToUpperInvariant();
-            var onlyHypothesisGaps = specGaps.Count > 0 && specGaps.All(g => g.EvidenceBasis == "AiHypothesisOrRisk") && !hasBlockingOverlap && !hasBlockingAnswerIssue;
-            if (rawVerdictCheck == "NEEDS_REVISION" && !onlyHypothesisGaps)
-                foreach (var rb in rawLlmBlockers.Take(5))
-                    AddDistinctBlocker(rb);
-        }
+        // Final blockers MUST have traceable structured evidence (High/Critical module overlap or cycle,
+        // OffTopic/Conflict answer, or verified blocking SpecGap). NEVER block solely on unbacked raw LLM blockingReasons.
+        var hasVerifiedBlocker = hasBlockingOverlap || hasBlockingAnswerIssue || hasBlockingGap;
 
         var rawVerdict = (GetStr(qg, "verdict", "status", "result") ?? "NEEDS_REVISION").Trim().ToUpperInvariant();
-        var verdict = rawVerdict is "PASS" or "NEEDS_REVISION" or "REVIEW_REQUIRED" ? rawVerdict : "NEEDS_REVISION";
-        if (hasBlockingOverlap || hasBlockingAnswerIssue || hasBlockingGap || blockingReasons.Count > 0)
+        var verdict = rawVerdict is "PASS" or "NEEDS_REVISION" or "REVIEW_REQUIRED" ? rawVerdict : "REVIEW_REQUIRED";
+        if (hasVerifiedBlocker)
             verdict = "NEEDS_REVISION";
         else
         {
             var hasAdvisoryOrPending = specGaps.Count > 0 || overlaps.Count > 0 || consistency.Any(c => c.FindingType is "Unresolved" or "Ambiguous");
+            var hasUnbackedRawBlockers = GetStrArray(qg, "blockingReasons", "blockers").Length > 0;
             if (verdict == "NEEDS_REVISION")
-                verdict = hasAdvisoryOrPending ? "REVIEW_REQUIRED" : "PASS";
-            else if (verdict == "PASS" && hasAdvisoryOrPending)
+                verdict = (hasAdvisoryOrPending || hasUnbackedRawBlockers) ? "REVIEW_REQUIRED" : "PASS";
+            else if (verdict == "PASS" && (hasAdvisoryOrPending || hasUnbackedRawBlockers))
                 verdict = "REVIEW_REQUIRED";
         }
 

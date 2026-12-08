@@ -1135,6 +1135,142 @@ checks.Add(("DGX AI QualityGate ConsolidationPlan self-consistency validator rec
     Assert(qg.Verdict == "NEEDS_REVISION");
 }));
 
+checks.Add(("DGX AI QualityGate classifies mixed non-blocking AiHypothesisOrRisk + UnresolvedRequirement as REVIEW_REQUIRED and ignores unbacked raw blockingReasons", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("混合非阻擋假設與待確認需求測試。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] {
+            new { topic = "混合非阻擋檢查", conclusion = "存在假設風險與非阻擋待確認項。", severity = "Low", certainty = "Inferred", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "標註待確認並追蹤。" }
+        },
+        qualityGate = new {
+            verdict = "NEEDS_REVISION",
+            verdictSummary = "模型誤把混合非阻擋項目與純文字 blockingReasons 判為 NEEDS_REVISION。",
+            blockingReasons = new[] { "假設需要並行鎖定", "尚未確認報表欄位排序" },
+            moduleOverlaps = Array.Empty<object>(),
+            consolidationPlan = new {
+                keepModules = new[] { "主控模組" },
+                mergeSuggestions = Array.Empty<object>(),
+                splitSuggestions = Array.Empty<object>(),
+                unifiedResourceManagement = "單機依序執行",
+                normalizedModules = new[] { new { name = "主控模組", uniqueResponsibility = "控管核心流程", interfaceContract = "Run() -> Ok", dependencies = "無", splitRationale = "單一職責", reuseVerificationStatus = "待人工查證", classification = "Internal" } }
+            },
+            answerConsistencyFindings = new[] {
+                new { questionKey = "ai:q_opt1", questionText = "報表欄位排序偏好？", engineerAnswer = "待確認", findingType = "Unresolved", severity = "Low", explanation = "屬非阻擋待確認項目", conflictingSources = Array.Empty<string>(), suggestedResolution = "開發前確認" }
+            },
+            specGaps = new[] {
+                new { category = "DeviceResourceSafety", evidenceBasis = "AiHypothesisOrRisk", severity = "High", title = "未確認並行即假設需要互斥鎖", blockingReason = "屬 AI 推論假設", concreteFix = "先確認是否並行", evidenceSource = "AI 假設", isBlocking = true },
+                new { category = "DataFormat", evidenceBasis = "UnresolvedRequirement", severity = "Medium", title = "報表欄位排序待確認", blockingReason = "非核心實作阻擋項", concreteFix = "與使用者確認欄位順序", evidenceSource = "qaRecords", isBlocking = false }
+            },
+            reuseVerificationAssessment = "授權目錄未查得，待人工查證。",
+            engineerNextActions = new[] { "確認非阻擋事項" }
+        }
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = qgJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var qg = rep.QualityGate!;
+    Assert(qg.Verdict == "REVIEW_REQUIRED");
+    Assert(qg.BlockingReasons.Length == 0);
+    Assert(qg.SpecGaps.Length == 2 && qg.SpecGaps.All(g => !g.IsBlocking));
+}));
+
+checks.Add(("DGX AI QualityGate refuses blocking solely on unbacked raw LLM blockingReasons without structured findings (returns REVIEW_REQUIRED, never PASS)", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("無結構化阻擋項但模型給出純文字 blockingReasons 測試。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] {
+            new { topic = "無結構化佐證", conclusion = "未發現具體模組或規格缺漏。", severity = "Informational", certainty = "Inferred", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "無" }
+        },
+        qualityGate = new {
+            verdict = "NEEDS_REVISION",
+            verdictSummary = "模型僅輸出無佐證純文字阻擋理由。",
+            blockingReasons = new[] { "感覺整體架構還可以更好" },
+            moduleOverlaps = Array.Empty<object>(),
+            consolidationPlan = new { keepModules = new[] { "核心模組" }, mergeSuggestions = Array.Empty<object>(), splitSuggestions = Array.Empty<object>(), unifiedResourceManagement = "無", normalizedModules = new[] { new { name = "核心模組", uniqueResponsibility = "執行核心邏輯", interfaceContract = "Run() -> Ok", dependencies = "無", splitRationale = "單一職責", reuseVerificationStatus = "待人工查證", classification = "Internal" } } },
+            answerConsistencyFindings = Array.Empty<object>(),
+            specGaps = Array.Empty<object>(),
+            reuseVerificationAssessment = "待人工查證。",
+            engineerNextActions = Array.Empty<string>()
+        }
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = qgJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    Assert(rep.QualityGate!.Verdict == "REVIEW_REQUIRED" && rep.QualityGate.BlockingReasons.Length == 0);
+}));
+
+checks.Add(("DGX AI QualityGate still enforces NEEDS_REVISION when mixed non-blocking items also contain real Conflict, OffTopic, major module overlap, or MissingMandatorySpec", async () => {
+    async Task AssertRealBlockerForcesNeedsRevision(object[] overlaps, object[] answers, object[] gaps)
+    {
+        var store = new InMemoryArtifactStore();
+        var pid = new ProjectId(Guid.NewGuid());
+        var iid = Guid.NewGuid();
+        var reqBytes = System.Text.Encoding.UTF8.GetBytes("回歸驗證實質阻擋項必然維持 NEEDS_REVISION。");
+        var reqId = Guid.NewGuid();
+        var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+        var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+        var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+            new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+        ]);
+        var allGaps = new object[] {
+            new { category = "DeviceResourceSafety", evidenceBasis = "AiHypothesisOrRisk", severity = "Medium", title = "假設風險", blockingReason = "非阻擋", concreteFix = "先確認", evidenceSource = "AI", isBlocking = false },
+            new { category = "DataFormat", evidenceBasis = "UnresolvedRequirement", severity = "Low", title = "非阻擋待確認", blockingReason = "非阻擋", concreteFix = "追蹤", evidenceSource = "qa", isBlocking = false }
+        }.Concat(gaps).ToArray();
+        var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
+            observations = new[] { new { topic = "回歸測試", conclusion = "驗證實質阻擋。", severity = "High", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "修正阻擋項。" } },
+            qualityGate = new {
+                verdict = "PASS",
+                verdictSummary = "模型誤判為 PASS。",
+                blockingReasons = Array.Empty<string>(),
+                moduleOverlaps = overlaps,
+                consolidationPlan = new { keepModules = new[] { "核心模組" }, mergeSuggestions = Array.Empty<object>(), splitSuggestions = Array.Empty<object>(), unifiedResourceManagement = "無", normalizedModules = new[] { new { name = "核心模組", uniqueResponsibility = "核心邏輯", interfaceContract = "Run() -> Ok", dependencies = "無", splitRationale = "單一職責", reuseVerificationStatus = "待人工查證", classification = "Internal" } } },
+                answerConsistencyFindings = answers,
+                specGaps = allGaps,
+                reuseVerificationAssessment = "待人工查證。",
+                engineerNextActions = Array.Empty<string>()
+            }
+        });
+        var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+            model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = qgJson }
+        })));
+        var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+        Assert(res.Status == AdapterStatus.Completed);
+        var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+        Assert(rep.QualityGate!.Verdict == "NEEDS_REVISION" && rep.QualityGate.BlockingReasons.Length >= 1);
+    }
+
+    // 1) Real Conflict
+    await AssertRealBlockerForcesNeedsRevision([], [new { questionKey = "ai:q1", questionText = "API 版本？", engineerAnswer = "v1", findingType = "Conflict", severity = "High", explanation = "需求為 v2，回答為 v1", conflictingSources = new[] { "需求：v2", "回答：v1" }, suggestedResolution = "確認版本" }], []);
+    // 2) Real OffTopic
+    await AssertRealBlockerForcesNeedsRevision([], [new { questionKey = "ai:q2", questionText = "權限規則？", engineerAnswer = "CSV", findingType = "OffTopic", severity = "High", explanation = "答非所問", conflictingSources = Array.Empty<string>(), suggestedResolution = "重答" }], []);
+    // 3) Real major module overlap
+    await AssertRealBlockerForcesNeedsRevision([new { severity = "High", involvedModules = new[] { "模組A", "模組B" }, overlapType = "Duplicate", reason = "職責完全重複", evidenceSource = "selectedModules", suggestedAction = "合併" }], [], []);
+    // 4) Real MissingMandatorySpec
+    await AssertRealBlockerForcesNeedsRevision([], [], [new { category = "InterfaceContract", evidenceBasis = "MissingMandatorySpec", severity = "High", title = "缺少必要 API 契約", blockingReason = "無法開發外部呼叫", concreteFix = "補齊端點與欄位", evidenceSource = "需求", isBlocking = true }]);
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {
