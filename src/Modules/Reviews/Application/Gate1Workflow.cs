@@ -6,6 +6,7 @@ using AI.SQG.SharedKernel;
 using AI.SQG.Adapters.Abstractions;
 using AI.SQG.Design.Contracts;
 using AI.SQG.Governance.Contracts;
+using AI.SQG.Reviews.Domain;
 
 namespace AI.SQG.Reviews.Application;
 
@@ -699,32 +700,38 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         authorization.Require(actor,WorkspaceAction.AuthorDraft);using var s=sessions.Open(actor.Subject);var c=Mutable(s,p,i,expected);
         if(c[3]!="4")throw new ArgumentException("Open the design confirmation step first.");
 
+        // Fail-closed: unconditionally enforce a matching, valid Quality Gate report before sealing,
+        // regardless of whether DGX AI is currently online. If DGX is temporarily offline, an existing
+        // valid PASS or acknowledged REVIEW_REQUIRED report matching the exact current input digest may be reused.
+        var aiOnline=ai.Availability.Available && ai.Availability.IsRealModel;
+        var currentGateDigest=BuildDesignQualityGateRequest(s,p,i,persistInput:false).InputDigest;
+        var gateRows=s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),QualityGateAuthor);
+        var matchedGate=gateRows
+            .Select(r=>JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(r[0]!,r[1]!))!)
+            .Where(rep=>rep.InputDigest==currentGateDigest && rep.QualityGate is not null)
+            .OrderByDescending(rep=>rep.CapturedAt)
+            .FirstOrDefault();
+
+        var qg=matchedGate?.QualityGate;
+        var eval=DesignQualityGatePolicy.EvaluateForSeal(
+            aiOnline,
+            matchedGate is not null && qg is not null,
+            qg?.Verdict,
+            qg?.VerdictSummary,
+            qg?.BlockingReasons,
+            acknowledgeReviewRisks);
+        if(!eval.Allowed)
+            throw eval.IsArgumentError ? new ArgumentException(eval.ErrorMessage) : new InvalidOperationException(eval.ErrorMessage);
+
         string? gateAckNote=null;
-        if(ai.Availability.Available && ai.Availability.IsRealModel)
+        if(eval.RequiresRiskAcknowledgement)
         {
-            var currentGateDigest=BuildDesignQualityGateRequest(s,p,i,persistInput:false).InputDigest;
-            var gateRows=s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),QualityGateAuthor);
-            var matchedGate=gateRows
-                .Select(r=>JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(r[0]!,r[1]!))!)
-                .Where(rep=>rep.InputDigest==currentGateDigest && rep.QualityGate is not null)
-                .OrderByDescending(rep=>rep.CapturedAt)
-                .FirstOrDefault();
-
-            if(matchedGate is null)
-                throw new InvalidOperationException("封存前須先於步驟 3 完成最新的「AI 設計品質 Gate 檢查」（修改需求、回答、設計或模組後舊檢查已失效，系統不允許跳過或沿用過期結果）。");
-
-            var qg=matchedGate.QualityGate!;
-            if(qg.Verdict=="NEEDS_REVISION")
-            {
-                var topReasons=qg.BlockingReasons.Length>0 ? string.Join("；",qg.BlockingReasons.Take(3)) : qg.VerdictSummary;
-                throw new InvalidOperationException($"設計品質 Gate 判定為 NEEDS_REVISION（存在影響開發的重大缺漏或矛盾），請先回步驟 3 修正並重新檢查：{topReasons}");
-            }
-            if(qg.Verdict=="REVIEW_REQUIRED")
-            {
-                if(!acknowledgeReviewRisks)
-                    throw new ArgumentException("設計品質 Gate 判定為 REVIEW_REQUIRED（存在可接受但需確認之風險）；請於步驟 4 明確勾選確認接受並追蹤風險，或回步驟 3 補充修正。");
-                gateAckNote=$"工程師於 {DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm} UTC 明確確認並接受 REVIEW_REQUIRED 風險項目（非公司獨立品質核准）。";
-            }
+            var offlineSuffix=aiOnline ? "" : "（封存時 DGX 暫時離線，已驗證並沿用符合當前輸入之有效報告）";
+            gateAckNote=$"工程師於 {DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm} UTC 明確確認並接受 REVIEW_REQUIRED 風險項目（非公司獨立品質核准）{offlineSuffix}。";
+        }
+        else if(!aiOnline)
+        {
+            gateAckNote=$"封存時 DGX AI 暫時離線，系統已驗證並沿用完全符合當前輸入快照之有效 PASS 品質 Gate 報告（非跳過品質檢查）。";
         }
 
         preparation.Edit(s,p,i,new("ack-engineering",Confirm:acknowledged){QualityGateDecisionNote=gateAckNote});var state=preparation.Read(s,p,i);

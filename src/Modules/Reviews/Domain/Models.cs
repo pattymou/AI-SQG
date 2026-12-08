@@ -175,3 +175,50 @@ public sealed record AcceptanceStep(ProjectId ProjectId, Guid Id, Guid SessionId
     bool SafetyStepRequired = false, string? RecoveryObservation = null, string? PainPoint = null, Guid? EvidenceId = null);
 public sealed record CorrectionRecord(ProjectId ProjectId, Guid Id, Guid FindingId, Guid OriginalRevisionId,
     Guid CorrectedRevisionId, Guid? VerificationRunId, string Description, DateTimeOffset RecordedAt);
+
+public sealed record QualityGateSealEvaluation(bool Allowed, bool RequiresRiskAcknowledgement, string? ErrorMessage, bool IsArgumentError = false);
+
+// Fail-closed sealing policy for AI Design Quality Gate:
+// - Never bypasses the Quality Gate when AI is offline/unavailable.
+// - Allows reusing an existing valid PASS or acknowledged REVIEW_REQUIRED report matching the exact current input digest even when DGX is temporarily offline.
+// - Rejects missing, stale, NEEDS_REVISION, unacknowledged REVIEW_REQUIRED, or unrecognized verdicts unconditionally.
+public static class DesignQualityGatePolicy
+{
+    public static QualityGateSealEvaluation EvaluateForSeal(
+        bool aiCurrentlyAvailable,
+        bool hasMatchingCurrentReport,
+        string? reportVerdict,
+        string? verdictSummary,
+        string[]? blockingReasons,
+        bool acknowledgeReviewRisks)
+    {
+        if (!hasMatchingCurrentReport || string.IsNullOrWhiteSpace(reportVerdict))
+        {
+            var detail = !aiCurrentlyAvailable
+                ? "目前 DGX AI 不可用或暫時離線，系統採 Fail-Closed 原則，不會因 AI 離線而自動略過品質審查，本機非 AI 草稿亦不得冒充已通過 AI 品質 Gate；請待 DGX AI 恢復後完成檢查再封存。"
+                : "修改需求、回答、設計或模組後舊檢查已失效，系統不允許跳過或沿用過期結果。";
+            return new(false, false, $"封存前須先於步驟 3 完成符合當前輸入的「AI 設計品質 Gate 檢查」（{detail}）。");
+        }
+
+        var normalized = reportVerdict.Trim().ToUpperInvariant();
+        if (normalized == "NEEDS_REVISION")
+        {
+            var reasons = blockingReasons is { Length: > 0 }
+                ? string.Join("；", blockingReasons.Take(3))
+                : (string.IsNullOrWhiteSpace(verdictSummary) ? "存在重大缺漏或矛盾" : verdictSummary.Trim());
+            return new(false, false, $"設計品質 Gate 判定為 NEEDS_REVISION（存在影響開發的重大缺漏或矛盾），請先回步驟 3 修正並重新檢查：{reasons}");
+        }
+
+        if (normalized == "REVIEW_REQUIRED")
+        {
+            if (!acknowledgeReviewRisks)
+                return new(false, true, "設計品質 Gate 判定為 REVIEW_REQUIRED（存在可接受但需確認之風險）；請於步驟 4 明確勾選確認接受並追蹤風險，或回步驟 3 補充修正。", IsArgumentError: true);
+            return new(true, true, null);
+        }
+
+        if (normalized == "PASS")
+            return new(true, false, null);
+
+        return new(false, false, $"設計品質 Gate 判定值無效（{reportVerdict}），基於 Fail-Closed 原則拒絕封存，請重新執行品質 Gate 檢查。");
+    }
+}

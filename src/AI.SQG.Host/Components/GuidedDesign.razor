@@ -635,7 +635,7 @@
             {
                 <div class="banner amber">
                     <strong>本機草稿模式（尚未執行 DGX AI 分析）</strong>
-                    <p>目前下方為本機規則初稿，不含 DGX AI 流程圖與架構分析。@(Ai.Availability.IsRealModel ? $"建議點擊左側「← 上一步」或下方按鈕執行 DGX AI（{Ai.Availability.VisionModel}）。" : "目前環境尚未啟用 DGX AI。")</p>
+                    <p>目前下方為本機規則初稿，不含 DGX AI 流程圖與架構分析，<strong>亦不得冒充已通過 AI 設計品質審查</strong>。@(Ai.Availability.Available && Ai.Availability.IsRealModel ? $"建議點擊左側「← 上一步」或下方按鈕執行 DGX AI（{Ai.Availability.VisionModel}）。" : "目前 DGX AI 不可用或暫時離線；系統採 Fail-Closed 原則，取得符合當前輸入的有效品質 Gate 報告前不得於步驟 4 封存。")</p>
                     @if (Mutable && Ai.Availability.IsRealModel)
                     {
                         <form method="post" action="/work-actions/ai-design" class="mt-10" data-ai-loading="true">
@@ -660,8 +660,8 @@
                 </div>
             }
 
-            @if (Ai.Availability.IsRealModel)
             {
+                var aiOnlineStep3 = Ai.Availability.Available && Ai.Availability.IsRealModel;
                 var qg = QualityGate?.Report.QualityGate;
                 var qgCurrent = QualityGate?.IsCurrent == true && qg is not null;
                 var verdictTone = !qgCurrent ? "amber" : qg!.Verdict switch { "PASS" => "success", "REVIEW_REQUIRED" => "amber", _ => "danger" };
@@ -695,8 +695,10 @@
                             <form method="post" action="/work-actions/quality-gate" class="m-0" data-ai-loading="true" data-ai-title="DGX AI 正在執行設計品質 Gate 與模組化審查" data-ai-desc="正在檢查模組重複、回答一致性與關鍵規格完整性，完成後將顯示判定結果">
                                 <AntiforgeryToken />
                                 <ContextFields Case="View" />
-                                <button type="submit" class="ai-btn">
-                                    @(QualityGate is null ? $"執行 AI 設計品質 Gate 檢查（{Ai.Availability.TextModel}）" : $"以最新設計重新執行品質 Gate 檢查（{Ai.Availability.TextModel}）")
+                                <button type="submit" class="ai-btn" disabled="@(!aiOnlineStep3)">
+                                    @(!aiOnlineStep3
+                                        ? "DGX AI 目前離線（無法執行新檢查）"
+                                        : QualityGate is null ? $"執行 AI 設計品質 Gate 檢查（{Ai.Availability.TextModel}）" : $"以最新設計重新執行品質 Gate 檢查（{Ai.Availability.TextModel}）")
                                 </button>
                             </form>
                             @if (qgCurrent && qg!.ConsolidationPlan.NormalizedModules.Length > 0)
@@ -707,6 +709,16 @@
                                     <button type="submit" class="secondary">採納 AI 建議模組合併方案（@qg.ConsolidationPlan.NormalizedModules.Length 個正規化模組，不覆寫舊版）</button>
                                 </form>
                             }
+                        </div>
+                    }
+
+                    @if (!aiOnlineStep3)
+                    {
+                        <div class="banner @(qgCurrent && qg!.Verdict is ("PASS" or "REVIEW_REQUIRED") ? "amber" : "danger") mb-14">
+                            <strong>@(qgCurrent && qg!.Verdict is ("PASS" or "REVIEW_REQUIRED") ? "目前 DGX AI 暫時離線，但可沿用符合當前輸入的有效品質報告" : "目前 DGX AI 離線或未啟用 — 系統採 Fail-Closed 原則")</strong>
+                            <p>@(qgCurrent && qg!.Verdict is ("PASS" or "REVIEW_REQUIRED")
+                                ? $"既有品質 Gate 報告（{qg.Verdict}）與當前最新設計輸入快照完全一致，步驟 4 可直接沿用封存；若後續修改設計，須待 DGX 恢復後重檢。"
+                                : "不得因 AI 不可用而自動略過品質審查，本機非 AI 草稿亦不得冒充已通過 AI 品質審查。請待 DGX AI 恢復連線並完成品質 Gate 檢查後再封存。")</p>
                         </div>
                     }
 
@@ -1079,52 +1091,67 @@
                     }
 
                     @{
+                        var aiOnlineStep4 = Ai.Availability.Available && Ai.Availability.IsRealModel;
                         var step4Qg = QualityGate?.Report.QualityGate;
                         var step4QgCurrent = QualityGate?.IsCurrent == true && step4Qg is not null;
-                        var step4BlockedByGate = Ai.Availability.IsRealModel && (!step4QgCurrent || step4Qg!.Verdict == "NEEDS_REVISION");
-                        var step4NeedsRiskAck = Ai.Availability.IsRealModel && step4QgCurrent && step4Qg!.Verdict == "REVIEW_REQUIRED";
+                        var step4BlockedByGate = !step4QgCurrent || step4Qg!.Verdict is not ("PASS" or "REVIEW_REQUIRED");
+                        var step4NeedsRiskAck = step4QgCurrent && step4Qg!.Verdict == "REVIEW_REQUIRED";
                     }
 
-                    @if (Ai.Availability.IsRealModel)
+                    @if (!step4QgCurrent)
                     {
-                        if (!step4QgCurrent)
-                        {
-                            <div class="banner danger">
-                                <strong>封存前須完成最新的「AI 設計品質 Gate 檢查」</strong>
-                                <p>目前尚未執行品質 Gate 檢查，或設計／模組／回答已於檢查後變更。請先回步驟 3 執行最新檢查，系統不會略過或將 AI 失敗偽裝為 PASS。</p>
-                            </div>
-                        }
-                        else if (step4Qg!.Verdict == "NEEDS_REVISION")
-                        {
-                            <div class="banner danger">
-                                <strong>設計品質 Gate 判定為 NEEDS_REVISION — 已阻擋封存</strong>
-                                <p>@step4Qg.VerdictSummary</p>
-                                @if (step4Qg.BlockingReasons.Length > 0)
-                                {
-                                    <ul class="bullet-list mt-6">
-                                        @foreach (var br in step4Qg.BlockingReasons)
-                                        {
-                                            <li>@br</li>
-                                        }
-                                    </ul>
-                                }
-                                <p class="mt-6 mb-0">請回步驟 3 修正上述重大缺漏／矛盾並重新通過品質 Gate 檢查後，再執行封存。</p>
-                            </div>
-                        }
-                        else if (step4Qg.Verdict == "REVIEW_REQUIRED")
-                        {
-                            <div class="banner amber">
-                                <strong>設計品質 Gate 判定為 REVIEW_REQUIRED（存在可接受但須工程師確認之風險）</strong>
-                                <p>@step4Qg.VerdictSummary</p>
-                            </div>
-                        }
-                        else
-                        {
-                            <div class="banner success">
-                                <strong>設計品質 Gate 判定為 PASS（已對應最新設計快照）</strong>
-                                <p>@step4Qg.VerdictSummary</p>
-                            </div>
-                        }
+                        <div class="banner danger">
+                            <strong>封存前須完成符合當前輸入的「AI 設計品質 Gate 檢查」（Fail-Closed）</strong>
+                            <p>@(!aiOnlineStep4
+                                ? "目前 DGX AI 不可用或暫時離線，且查無符合當前設計輸入的有效品質報告。系統不會因 AI 離線而自動略過品質檢查，本機非 AI 草稿亦不得冒充已通過 AI 品質審查；請待 DGX 恢復後於步驟 3 完成檢查。"
+                                : "目前尚未執行品質 Gate 檢查，或設計／模組／回答已於檢查後變更。請先回步驟 3 執行最新檢查，系統不會略過或沿用過期結果。")</p>
+                        </div>
+                    }
+                    else if (step4Qg!.Verdict == "NEEDS_REVISION")
+                    {
+                        <div class="banner danger">
+                            <strong>設計品質 Gate 判定為 NEEDS_REVISION — 已阻擋封存</strong>
+                            <p>@step4Qg.VerdictSummary</p>
+                            @if (step4Qg.BlockingReasons.Length > 0)
+                            {
+                                <ul class="bullet-list mt-6">
+                                    @foreach (var br in step4Qg.BlockingReasons)
+                                    {
+                                        <li>@br</li>
+                                    }
+                                </ul>
+                            }
+                            <p class="mt-6 mb-0">請回步驟 3 修正上述重大缺漏／矛盾並重新通過品質 Gate 檢查後，再執行封存。</p>
+                        </div>
+                    }
+                    else if (step4Qg.Verdict == "REVIEW_REQUIRED")
+                    {
+                        <div class="banner amber">
+                            <strong>設計品質 Gate 判定為 REVIEW_REQUIRED（存在可接受但須工程師確認之風險）</strong>
+                            <p>@step4Qg.VerdictSummary</p>
+                            @if (!aiOnlineStep4)
+                            {
+                                <p class="mt-6 mb-0">目前 DGX AI 暫時離線，但此報告完全符合當前最新輸入快照，勾選下方風險確認後可安全沿用封存。</p>
+                            }
+                        </div>
+                    }
+                    else if (step4Qg.Verdict == "PASS")
+                    {
+                        <div class="banner success">
+                            <strong>設計品質 Gate 判定為 PASS（已對應最新設計快照）</strong>
+                            <p>@step4Qg.VerdictSummary</p>
+                            @if (!aiOnlineStep4)
+                            {
+                                <p class="mt-6 mb-0">目前 DGX AI 暫時離線，但此 PASS 報告完全符合當前最新輸入快照，可安全沿用封存。</p>
+                            }
+                        </div>
+                    }
+                    else
+                    {
+                        <div class="banner danger">
+                            <strong>設計品質 Gate 判定值無效（@step4Qg.Verdict）— 已依 Fail-Closed 阻擋封存</strong>
+                            <p>請回步驟 3 重新執行設計品質 Gate 檢查。</p>
+                        </div>
                     }
 
                     <div class="provenance-grid">

@@ -924,6 +924,78 @@ checks.Add(("DGX AI ClarifyingQuestions hashes generic sequential IDs q1/q2/q3 t
     Assert(qs[2].Id == "retry_policy");
 }));
 
+checks.Add(("Fail-closed Quality Gate blocks sealing when AI Availability=false and no report or stale report exists", () => {
+    var noReport = DesignQualityGatePolicy.EvaluateForSeal(
+        aiCurrentlyAvailable: false,
+        hasMatchingCurrentReport: false,
+        reportVerdict: null,
+        verdictSummary: null,
+        blockingReasons: null,
+        acknowledgeReviewRisks: true);
+    Assert(!noReport.Allowed && (noReport.ErrorMessage ?? "").Contains("Fail-Closed"));
+
+    var staleReport = DesignQualityGatePolicy.EvaluateForSeal(
+        aiCurrentlyAvailable: false,
+        hasMatchingCurrentReport: false,
+        reportVerdict: "PASS",
+        verdictSummary: "old pass",
+        blockingReasons: [],
+        acknowledgeReviewRisks: true);
+    Assert(!staleReport.Allowed && (staleReport.ErrorMessage ?? "").Contains("Fail-Closed"));
+    return Task.CompletedTask;
+}));
+
+checks.Add(("Fail-closed Quality Gate blocks NEEDS_REVISION, unacknowledged REVIEW_REQUIRED, and unknown verdicts even when AI Availability=false", () => {
+    var needsRev = DesignQualityGatePolicy.EvaluateForSeal(
+        aiCurrentlyAvailable: false,
+        hasMatchingCurrentReport: true,
+        reportVerdict: "NEEDS_REVISION",
+        verdictSummary: "重大缺漏",
+        blockingReasons: ["模組職責重複"],
+        acknowledgeReviewRisks: true);
+    Assert(!needsRev.Allowed && (needsRev.ErrorMessage ?? "").Contains("NEEDS_REVISION"));
+
+    var reviewUnack = DesignQualityGatePolicy.EvaluateForSeal(
+        aiCurrentlyAvailable: false,
+        hasMatchingCurrentReport: true,
+        reportVerdict: "REVIEW_REQUIRED",
+        verdictSummary: "存在可接受風險",
+        blockingReasons: [],
+        acknowledgeReviewRisks: false);
+    Assert(!reviewUnack.Allowed && reviewUnack.RequiresRiskAcknowledgement && reviewUnack.IsArgumentError);
+
+    var unknownVerdict = DesignQualityGatePolicy.EvaluateForSeal(
+        aiCurrentlyAvailable: false,
+        hasMatchingCurrentReport: true,
+        reportVerdict: "LOCAL_DRAFT_BYPASS",
+        verdictSummary: "本機草稿不得冒充通過",
+        blockingReasons: [],
+        acknowledgeReviewRisks: true);
+    Assert(!unknownVerdict.Allowed && (unknownVerdict.ErrorMessage ?? "").Contains("Fail-Closed"));
+    return Task.CompletedTask;
+}));
+
+checks.Add(("Fail-closed Quality Gate allows reusing valid matching PASS or acknowledged REVIEW_REQUIRED report while DGX is temporarily offline", () => {
+    var validPassOffline = DesignQualityGatePolicy.EvaluateForSeal(
+        aiCurrentlyAvailable: false,
+        hasMatchingCurrentReport: true,
+        reportVerdict: "PASS",
+        verdictSummary: "規格完整",
+        blockingReasons: [],
+        acknowledgeReviewRisks: false);
+    Assert(validPassOffline.Allowed && !validPassOffline.RequiresRiskAcknowledgement);
+
+    var validReviewOffline = DesignQualityGatePolicy.EvaluateForSeal(
+        aiCurrentlyAvailable: false,
+        hasMatchingCurrentReport: true,
+        reportVerdict: "REVIEW_REQUIRED",
+        verdictSummary: "存在風險已確認",
+        blockingReasons: [],
+        acknowledgeReviewRisks: true);
+    Assert(validReviewOffline.Allowed && validReviewOffline.RequiresRiskAcknowledgement);
+    return Task.CompletedTask;
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {
