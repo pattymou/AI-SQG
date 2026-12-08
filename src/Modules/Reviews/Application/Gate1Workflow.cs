@@ -153,6 +153,9 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
                 humanSummary=d.HumanSummary
             }).ToArray(),
             flowchartAnalysis=latestDesignAi?.DesignBlueprint?.Flowchart,
+            requiredCapabilities=latestDesignAi?.DesignBlueprint?.RequiredCapabilities ?? [],
+            sharedInterfaces=latestDesignAi?.DesignBlueprint?.SharedInterfaces ?? [],
+            capabilityMappings=latestDesignAi?.DesignBlueprint?.CapabilityMappings ?? [],
             resolvedTechnicalItems=latestDesignAi?.DesignBlueprint?.ResolvedTechnicalItems ?? [],
             recommendedDesigns=latestDesignAi?.DesignBlueprint?.RecommendedDesigns ?? [],
             latestAiDesignModel=latestDesignAi?.ModelVersion,
@@ -438,7 +441,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         var seed=norm.Select(m=>new ProposedModuleInput(
             m.Name,
             m.InterfaceContract,
-            $"{m.UniqueResponsibility}｜相依關係：{m.Dependencies}",
+            FormatModuleResponsibilityMetadata(m.UniqueResponsibility,m.Dependencies,m.ModuleRole,m.SharedInterface,m.Replaceability,m.CoveredCapabilities),
             m.ReuseVerificationStatus,
             m.SplitRationale,
             m.Classification)).ToArray();
@@ -635,7 +638,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             ? bp.SuggestedModules.Select(m=>new ProposedModuleInput(
                 m.Name,
                 m.InterfaceContract,
-                $"{m.Responsibility}｜相依關係：{m.Dependencies}",
+                FormatModuleResponsibilityMetadata(m.Responsibility,m.Dependencies,m.ModuleRole,m.SharedInterface,m.Replaceability,m.CoveredCapabilities),
                 m.ReuseAssessment,
                 m.SplitRationale,
                 m.Classification)).ToArray()
@@ -658,6 +661,17 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             FlowchartVisualStatus=bp?.Flowchart.VisualStatus ?? "Analyzed",
             QuestionCatalogUpdates=qUpdates
         });
+    }
+
+    private static string FormatModuleResponsibilityMetadata(string resp,string deps,string role,string sharedIf,string replaceability,string[] coveredCaps)
+    {
+        var parts=new List<string>{resp};
+        if(!string.IsNullOrWhiteSpace(role)) parts.Add($"角色：{role}");
+        if(!string.IsNullOrWhiteSpace(sharedIf)) parts.Add($"共用介面：{sharedIf}");
+        parts.Add($"相依關係：{deps}");
+        if(!string.IsNullOrWhiteSpace(replaceability)) parts.Add($"可替換性：{replaceability}");
+        if(coveredCaps.Length>0) parts.Add($"承接能力：{string.Join("、",coveredCaps)}");
+        return string.Join("｜",parts);
     }
 
     private static ProposedModuleInput[] BuildFallbackModulesFromObservations(AiAnalysisReport report)

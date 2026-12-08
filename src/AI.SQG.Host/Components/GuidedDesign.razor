@@ -350,6 +350,25 @@
                                 }
                             </details>
                         }
+                        @if (s2bp.RequiredCapabilities.Length > 0)
+                        {
+                            <details class="drawer mb-10" open>
+                                <summary>已盤點必要功能清單（共 @s2bp.RequiredCapabilities.Length 項 · 先盤點能力再設計模組 · @(s2bp.ArchitectureAnalysisMode == "TwoStage" ? "雙階段架構分析" : "單階段分析")）</summary>
+                                <ul class="bullet-list mt-6">
+                                    @foreach (var cap in s2bp.RequiredCapabilities)
+                                    {
+                                        <li>
+                                            <span class="badge @(cap.IsCore ? "amber" : "info")">@(cap.IsCore ? "核心能力" : "選用能力")</span>
+                                            <code>@cap.Id</code> <strong>@cap.Name</strong>
+                                            ｜I/O：@cap.InputsAndOutputs
+                                            ｜外部依賴：@cap.ExternalDependency
+                                            ｜錯誤恢復：@cap.ErrorAndRecoveryBehavior
+                                            （依據：<code>@cap.SourceEvidence</code>）
+                                        </li>
+                                    }
+                                </ul>
+                            </details>
+                        }
                         @if (s2bp.UnresolvedItems.Length > 0)
                         {
                             <details class="drawer mb-10">
@@ -1032,7 +1051,16 @@
                                     <ul class="bullet-list">
                                         @foreach (var nm in qg.ConsolidationPlan.NormalizedModules)
                                         {
-                                            <li><strong>@nm.Name</strong>：@nm.UniqueResponsibility｜契約：<code>@nm.InterfaceContract</code>｜相依：@nm.Dependencies｜重用：@nm.ReuseVerificationStatus</li>
+                                            <li>
+                                                <strong>@nm.Name</strong>
+                                                @if (!string.IsNullOrWhiteSpace(nm.ModuleRole)) { <span class="badge info">@nm.ModuleRole</span> }
+                                                ：@nm.UniqueResponsibility
+                                                @if (!string.IsNullOrWhiteSpace(nm.SharedInterface)) { <span>｜共用介面：<code>@nm.SharedInterface</code></span> }
+                                                ｜契約：<code>@nm.InterfaceContract</code>｜相依：@nm.Dependencies
+                                                @if (!string.IsNullOrWhiteSpace(nm.Replaceability)) { <span>｜可替換性：@nm.Replaceability</span> }
+                                                @if (nm.CoveredCapabilities.Length > 0) { <span>｜承接能力：@string.Join("、", nm.CoveredCapabilities)</span> }
+                                                ｜重用：@nm.ReuseVerificationStatus
+                                            </li>
                                         }
                                     </ul>
                                 }
@@ -1074,6 +1102,28 @@
                                             <strong>@cov.CapabilityName</strong>
                                             ｜負責模組：@(cov.CoveredByModules.Length > 0 ? string.Join("、", cov.CoveredByModules) : "尚未指派")
                                             ｜@cov.Reason（依據：@cov.SourceEvidence）
+                                        </li>
+                                    }
+                                </ul>
+                            </details>
+                        }
+
+                        @if (qg.ArchitectureChecks.Length > 0)
+                        {
+                            var blkChecks = qg.ArchitectureChecks.Count(x => x.Status == "Blocking");
+                            <details class="drawer mt-12" open="@(blkChecks > 0)">
+                                <summary>④.8 九大通用架構品質維度檢查（共 @qg.ArchitectureChecks.Length 項 · 阻擋 @blkChecks）</summary>
+                                <ul class="bullet-list mt-6">
+                                    @foreach (var ac in qg.ArchitectureChecks)
+                                    {
+                                        var acBadge = ac.Status == "Pass" ? "success" : (ac.Status == "Blocking" ? "danger" : "amber");
+                                        <li>
+                                            <span class="badge @acBadge">@ac.Status</span>
+                                            <strong>@ac.Dimension</strong>：@ac.Summary（依據：@ac.EvidenceSource）
+                                            @if (!string.IsNullOrWhiteSpace(ac.SuggestedFix))
+                                            {
+                                                <span>｜<strong>建議：</strong>@ac.SuggestedFix</span>
+                                            }
                                         </li>
                                     }
                                 </ul>
@@ -1139,6 +1189,55 @@
                                 <p class="mt-6 mb-0"><strong>尚有 @candidatePendingModules.Count 項候選待決模組未勾選：</strong>@string.Join("、", candidatePendingModules.Select(x => x.Mod.Responsibility))（請確認其核心能力是否已由採納模組實作，或直接勾選恢復）。</p>
                             }
                         </div>
+                    }
+
+                    @if (AiReport?.Report.DesignBlueprint is { } s3bp)
+                    {
+                        @if (s3bp.SharedInterfaces.Length > 0)
+                        {
+                            <details class="drawer mb-12" open>
+                                <summary>共用抽象介面與可替換 Adapter 邊界（共 @s3bp.SharedInterfaces.Length 組）</summary>
+                                @foreach (var sif in s3bp.SharedInterfaces)
+                                {
+                                    <article class="finding-card info mt-8">
+                                        <div class="finding-head">
+                                            <h4><code>@sif.InterfaceName</code> → @string.Join(" / ", sif.ConcreteAdapters)</h4>
+                                            <span class="badge info">共用介面／可替換邊界</span>
+                                        </div>
+                                        <div class="finding-grid">
+                                            <p class="m-0"><strong>業務目的：</strong>@sif.BusinessPurpose</p>
+                                            <p class="m-0"><strong>介面契約：</strong>@sif.ContractOperations</p>
+                                            <p class="m-0"><strong>可替換性：</strong>@sif.ReplaceabilityBoundary</p>
+                                            @if (sif.UnverifiedCapabilities.Length > 0)
+                                            {
+                                                <span class="finding-loc">待查證外部能力：@string.Join("；", sif.UnverifiedCapabilities)</span>
+                                            }
+                                        </div>
+                                    </article>
+                                }
+                            </details>
+                        }
+                        @if (s3bp.CapabilityMappings.Length > 0)
+                        {
+                            var missingMap = s3bp.CapabilityMappings.Count(x => x.CoverageStatus != "Covered");
+                            <details class="drawer mb-12" open="@(missingMap > 0)">
+                                <summary>原始必要功能 → 最終承接模組對照（共 @s3bp.CapabilityMappings.Length 項 · 已承接 @(s3bp.CapabilityMappings.Length - missingMap) · 待補齊 @missingMap）</summary>
+                                <ul class="bullet-list mt-6">
+                                    @foreach (var cm in s3bp.CapabilityMappings)
+                                    {
+                                        var cmBadge = cm.CoverageStatus == "Covered" ? "success" : (cm.CoverageStatus == "Missing" ? "danger" : "amber");
+                                        <li>
+                                            <span class="badge @cmBadge">@cm.CoverageStatus</span>
+                                            <code>@cm.CapabilityId</code> <strong>@cm.CapabilityName</strong>
+                                            → <strong>@(string.IsNullOrWhiteSpace(cm.PrimaryModule) ? "未指派" : cm.PrimaryModule)</strong>
+                                            @if (cm.CollaboratingModules.Length > 0) { <span>（協作：@string.Join("、", cm.CollaboratingModules)）</span> }
+                                            ｜契約：@cm.InterfaceContract｜驗收：@cm.AcceptanceTest
+                                            @if (!string.IsNullOrWhiteSpace(cm.RemediationProposal)) { <span>｜<strong>AI 補齊方案：</strong>@cm.RemediationProposal</span> }
+                                        </li>
+                                    }
+                                </ul>
+                            </details>
+                        }
                     }
 
                     <h3 class="mt-10">目前採納之有效模組（@activeModules.Length 項 · 會寫入最終開發設計文件）</h3>

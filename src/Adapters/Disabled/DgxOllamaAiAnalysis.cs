@@ -252,6 +252,27 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     $"DGX AI 輸出格式不完整：{lastFormatIssue ?? "未能取得合法結構化結果"}（未寫入假結論，請稍後重試）。");
             }
 
+            // Two-Stage Structured Architecture Analysis for AiAnalysisTask.Design:
+            // When Stage 1 extracted RequiredCapabilities and left SuggestedModules empty (or incomplete),
+            // run Stage 2 on the text model to perform 8-point module responsibility analysis, shared abstraction/adapter
+            // replaceability design (with NO 2-6 module cap), and complete capability-to-module traceability!
+            if (request.Task == AiAnalysisTask.Design && blueprint is not null &&
+                blueprint.RequiredCapabilities.Length > 0 && blueprint.SuggestedModules.Length == 0)
+            {
+                var (stage2Bp, stage2Err) = await RunArchitectureStage2Async(request, userPrompt, blueprint, cancellationToken);
+                if (stage2Err is not null || stage2Bp is null)
+                {
+                    return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
+                        config.Provider, usedModel, request.InputDigest, null,
+                        stage2Err ?? "DGX AI 第二階段模組架構分析失敗：未取得完整架構結果，系統未改用不完整 JSON，請重試。");
+                }
+                blueprint = stage2Bp;
+            }
+            else if (request.Task == AiAnalysisTask.Design && blueprint is not null && blueprint.RequiredCapabilities.Length > 0)
+            {
+                blueprint = ReconcileBlueprintTraceability(blueprint);
+            }
+
             var validated = new AiAnalysisOutput(request, request.InputDigest, config.Provider, usedModel, observations);
             var report = new AiAnalysisReport(
                 validated.SchemaVersion,
@@ -491,10 +512,14 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     ],
                     "normalizedModules": [
                       {
-                        "name": "正規化後具體模組名稱",
+                        "name": "正規化後具體模組名稱（數量依需求複雜度自然決定，不限 2～6 個，複雜需求可超過 6 個，小型需求可少於 2 個）",
+                        "moduleRole": "Orchestrator|SharedInterface|ExternalAdapter|CoreImplementation|SharedFoundation|DataProcessing",
                         "uniqueResponsibility": "唯一主要職責（1 句）",
                         "interfaceContract": "明確 I/O 契約、資料格式與錯誤碼（1 句）",
+                        "sharedInterface": "若實作或定義共用抽象介面請填介面名稱，無則空字串",
                         "dependencies": "單向相依目標（不可循環相依）",
+                        "replaceability": "可獨立升級／替換之邊界與條件（1 句）",
+                        "coveredCapabilities": ["對應承接的必要功能名稱"],
                         "splitRationale": "拆分與不應過度拆分理由",
                         "reuseVerificationStatus": "授權目錄查證狀態（未查得須標註待人工查證，不可假設企業 API 不存在）",
                         "classification": "Internal|SharedCandidate"
@@ -503,12 +528,21 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                   },
                   "capabilityCoverageFindings": [
                     {
-                      "capabilityName": "本案需求／流程圖之核心必要能力名稱",
-                      "sourceEvidence": "對應流程圖節點或原始需求段落",
+                      "capabilityName": "本案需求／流程圖／必要功能清單之核心能力名稱",
+                      "sourceEvidence": "對應流程圖節點、必要功能 ID 或原始需求段落",
                       "coverageStatus": "Covered|Partial|Missing",
-                      "coveredByModules": ["實際承接此能力的已採納模組名稱（Missing 時為空陣列）"],
-                      "reason": "說明已由哪個模組承接，或為何認定遺漏（調度不等於執行；若有未採納候選模組可提醒檢視）",
+                      "coveredByModules": ["實際承接此能力的已採納模組名稱（Missing 時為空陣列；編排層不等於具體外部執行）"],
+                      "reason": "說明已由哪個模組承接；若為 Missing 或 Partial，必須同時提出具體補齊模組／契約方案（不可丟給工程師自行設計）",
                       "isBlocking": false
+                    }
+                  ],
+                  "architectureChecks": [
+                    {
+                      "dimension": "ResponsibilityCoverage|ModuleCohesion|CouplingAndDependencies|InterfaceContractCompleteness|ExternalDependencyIsolation|Replaceability|ErrorRecoveryOwnership|Testability|FunctionalTraceability",
+                      "status": "Pass|Advisory|Blocking",
+                      "summary": "針對該架構維度之具體證據評估（推測風險、可選優化或風格偏好一律為 Advisory，不得設為 Blocking）",
+                      "evidenceSource": "對應模組契約、必要功能或流程圖節點",
+                      "suggestedFix": "具體改善或補齊作法（Pass 可為空字串）"
                     }
                   ],
                   "answerConsistencyFindings": [
@@ -561,7 +595,11 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                  - 嚴格忠實還原硬體與介面歸屬，模糊無法辨識的箭頭與字跡絕不猜測，一律列入 `unclearItems`。
                  - 在 `observations` 建立一項 topic 為「流程圖／架構圖視覺判讀」（`certainty` 必須為 `Inferred`，引用圖片 `inputId`）。
               2. 若未附加 PNG/JPG（或附件為 SVG/PDF/DOCX），絕不可憑空捏造流程圖節點，須於 `flowchart.unclearItems` 誠實說明。
-              3. `suggestedModules` 必須依本案實際需求量身設計 2～6 個單一職責模組，不可套用籠統模板；`reuseAssessment` 僅以授權目錄為查證範圍，未查得者標示「待人工查證，不可假設企業 API 不存在」。
+              3. **【第一階段核心任務：先建立完整必要功能清單（`requiredCapabilities`），再由第二階段設計模組架構】**：
+                 - 從使用者需求、流程圖與每個執行分支、附件技術文件、使用者已確認決策、以及已知的外部系統／設備／工具互動，完整盤點每一項必要與選用能力。
+                 - 若流程中包含多種不同外部工具、API、協定、驅動、設備或資料來源（即使業務目的相似），**每一種具體外部執行能力都必須獨立列出為各自的功能項目**，不可在盤點階段就被籠統合併！
+                 - 同時完整盤點：前置驗證／初始化、核心流程控制、錯誤與恢復回圈、數據收集／持久化／報表產出等必要能力。
+                 - 本階段（第一階段）**請將 `suggestedModules` 輸出為空陣列 `[]`**，系統將於下一階段根據這份完整 `requiredCapabilities` 進行深度模組責任與可替換性設計，避免輸出過長截斷或跳過盤點！
               4. 請精煉輸出（`observations` 2～3 則，每欄位 1～2 句），確保輸出完整合法閉合的單一 JSON 物件。
 
               請以繁體中文輸出**嚴格 JSON**（不要加 Markdown 圍欄或額外文字），格式如下：
@@ -603,19 +641,22 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     "simplificationOpportunities": ["可減少重複操作或合併的步驟"],
                     "unclearItems": ["模糊無法辨識之箭頭／標籤或未視覺判讀檔案"]
                   },
-                  "proposedWorkflowAndSimplification": "建議業務流程與操作簡化方案（精煉）",
-                  "systemArchitectureAndDataFlow": "系統分層、元件交互、資料儲存與資料流向說明（精煉）",
-                  "suggestedModules": [
+                  "requiredCapabilities": [
                     {
-                      "name": "具體模組名稱",
-                      "responsibility": "核心單一職責（1 句）",
-                      "interfaceContract": "明確輸入／輸出契約與錯誤回傳（1 句）",
-                      "dependencies": "單向相依目標",
-                      "splitRationale": "拆分與不應過度拆分理由",
-                      "reuseAssessment": "授權目錄查證狀態（未查得標示待人工查證）",
-                      "classification": "Internal|SharedCandidate"
+                      "id": "cap_01",
+                      "name": "具體能力名稱（每項核心與外部執行能力皆須獨立列出，不可籠統合併）",
+                      "sourceEvidence": "對應需求段落、流程圖節點或既有回答",
+                      "isCore": true,
+                      "inputsAndOutputs": "明確輸入與輸出資料／訊號",
+                      "externalDependency": "依賴的外部工具、API、協定、驅動、設備、資料庫或「無（純內部邏輯）」",
+                      "errorAndRecoveryBehavior": "失敗時的錯誤處理或原流程圖已定義之恢復行為",
+                      "acceptanceCriteria": "可驗證之驗收條件",
+                      "hasUnresolvedBusinessRule": false
                     }
                   ],
+                  "proposedWorkflowAndSimplification": "建議業務流程與操作簡化方案（精煉）",
+                  "systemArchitectureAndDataFlow": "第一階段系統概觀（第二階段將補齊完整模組分層與介面資料流）",
+                  "suggestedModules": [],
                   "reuseAndModularityAssessment": "整體拆分邊界與授權目錄查證範圍說明",
                   "securityPermissionsAndErrors": "權限隔離、輸入驗證、敏感資料防護、錯誤處理與復原機制",
                   "developmentTasks": ["具體開發工作項目 1", "具體開發工作項目 2"],
@@ -723,7 +764,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         var overlaps = new List<AiModuleOverlapFinding>();
         if (qg.TryGetProperty("moduleOverlaps", out var ovEl) && ovEl.ValueKind == JsonValueKind.Array)
         {
-            foreach (var item in ovEl.EnumerateArray().Take(15))
+            foreach (var item in ovEl.EnumerateArray().Take(24))
             {
                 if (item.ValueKind != JsonValueKind.Object) continue;
                 var reason = GetStr(item, "reason", "detail", "description");
@@ -761,7 +802,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             unifiedRes = Truncate(GetStr(cpEl, "unifiedResourceManagement", "resourceManagement") ?? "", 1500);
             if (cpEl.TryGetProperty("mergeSuggestions", out var mgEl) && mgEl.ValueKind == JsonValueKind.Array)
             {
-                foreach (var m in mgEl.EnumerateArray().Take(10))
+                foreach (var m in mgEl.EnumerateArray().Take(16))
                 {
                     if (m.ValueKind != JsonValueKind.Object) continue;
                     var target = GetStr(m, "targetModuleName", "target", "name");
@@ -775,7 +816,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
             if (cpEl.TryGetProperty("splitSuggestions", out var spEl) && spEl.ValueKind == JsonValueKind.Array)
             {
-                foreach (var sp in spEl.EnumerateArray().Take(8))
+                foreach (var sp in spEl.EnumerateArray().Take(16))
                 {
                     if (sp.ValueKind != JsonValueKind.Object) continue;
                     var src = GetStr(sp, "sourceModule", "source", "module");
@@ -788,7 +829,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
             if (cpEl.TryGetProperty("handoffMappings", out var hmEl) && hmEl.ValueKind == JsonValueKind.Array)
             {
-                foreach (var hm in hmEl.EnumerateArray().Take(20))
+                foreach (var hm in hmEl.EnumerateArray().Take(40))
                 {
                     if (hm.ValueKind != JsonValueKind.Object) continue;
                     var src = GetStr(hm, "sourceModuleName", "source", "from");
@@ -804,7 +845,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
             if (cpEl.TryGetProperty("normalizedModules", out var nmEl) && nmEl.ValueKind == JsonValueKind.Array)
             {
-                foreach (var nm in nmEl.EnumerateArray().Take(8))
+                foreach (var nm in nmEl.EnumerateArray().Take(24))
                 {
                     if (nm.ValueKind != JsonValueKind.Object) continue;
                     var name = GetStr(nm, "name", "moduleName", "title");
@@ -819,10 +860,16 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                         Truncate(name, 120),
                         Truncate(resp, 1000),
                         Truncate(GetStr(nm, "interfaceContract", "contract", "io") ?? "輸入／輸出介面契約待工程師確認。", 1200),
-                        Truncate(GetStr(nm, "dependencies", "dependsOn") ?? "單向依賴（待工程師確認）。", 800),
+                        Truncate(GetStrOrJoinedArray(nm, "dependencies", "dependsOn") ?? "單向依賴（待工程師確認）。", 800),
                         Truncate(GetStr(nm, "splitRationale", "rationale") ?? "保持單一主要職責，避免與其他模組邊界重疊。", 800),
                         Truncate(reuseSafe, 800),
-                        rawCls.Equals("SharedCandidate", StringComparison.OrdinalIgnoreCase) ? "SharedCandidate" : "Internal"));
+                        rawCls.Equals("SharedCandidate", StringComparison.OrdinalIgnoreCase) ? "SharedCandidate" : "Internal")
+                    {
+                        ModuleRole = Truncate(GetStr(nm, "moduleRole", "role") ?? "", 60),
+                        SharedInterface = Truncate(GetStr(nm, "sharedInterface", "port", "abstraction") ?? "", 160),
+                        Replaceability = Truncate(GetStr(nm, "replaceability", "replaceabilityBoundary") ?? "", 400),
+                        CoveredCapabilities = GetStrArray(nm, "coveredCapabilities", "capabilities")
+                    });
                 }
             }
         }
@@ -905,7 +952,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         if (qg.TryGetProperty("specGaps", out var sgEl) && sgEl.ValueKind == JsonValueKind.Array)
         {
             var seenGapTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var item in sgEl.EnumerateArray().Take(15))
+            foreach (var item in sgEl.EnumerateArray().Take(24))
             {
                 if (item.ValueKind != JsonValueKind.Object) continue;
                 var title = GetStr(item, "title", "name", "gap");
@@ -957,7 +1004,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         if (qg.TryGetProperty("capabilityCoverageFindings", out var covEl) && covEl.ValueKind == JsonValueKind.Array)
         {
             var seenCap = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var item in covEl.EnumerateArray().Take(20))
+            foreach (var item in covEl.EnumerateArray().Take(40))
             {
                 if (item.ValueKind != JsonValueKind.Object) continue;
                 var capName = GetStr(item, "capabilityName", "capability", "name");
@@ -1062,10 +1109,35 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 _ => $"發現 {blockingReasons.Count} 項必須修正的模組重疊、回答衝突／答非所問或必要規格缺漏，請修正後重新檢查。"
             });
 
+        var archChecks = new List<AiArchitectureDimensionCheck>();
+        if (qg.TryGetProperty("architectureChecks", out var acChkEl) && acChkEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in acChkEl.EnumerateArray().Take(16))
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var dim = GetStr(item, "dimension", "name");
+                var sum = GetStr(item, "summary", "detail", "reason");
+                if (string.IsNullOrWhiteSpace(dim) || string.IsNullOrWhiteSpace(sum)) continue;
+                var rawSt = (GetStr(item, "status", "result") ?? "Advisory").Trim();
+                var st = rawSt.Equals("Pass", StringComparison.OrdinalIgnoreCase) ? "Pass"
+                    : rawSt.Equals("Blocking", StringComparison.OrdinalIgnoreCase) ? "Blocking" : "Advisory";
+                // Strict evidence guardrail: an ArchitectureCheck cannot remain "Blocking" unless backed by verified structural/spec/coverage blockers.
+                if (st == "Blocking" && !hasVerifiedBlocker)
+                    st = "Advisory";
+                var fix = GetStr(item, "suggestedFix", "fix", "remediation");
+                archChecks.Add(new AiArchitectureDimensionCheck(
+                    Truncate(dim.Trim(), 60),
+                    st,
+                    Truncate(sum.Trim(), 800),
+                    Truncate(GetStr(item, "evidenceSource", "source") ?? "架構與模組規格審查", 300),
+                    string.IsNullOrWhiteSpace(fix) ? null : Truncate(fix.Trim(), 600)));
+            }
+        }
+
         return new AiDesignQualityReport(
             verdict,
             Truncate(summary, 1500),
-            blockingReasons.Distinct(StringComparer.Ordinal).Take(12).ToArray(),
+            blockingReasons.Distinct(StringComparer.Ordinal).Take(16).ToArray(),
             overlaps.ToArray(),
             plan,
             consistency.ToArray(),
@@ -1073,7 +1145,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             Truncate(reuseAssessment, 1500),
             GetStrArray(qg, "engineerNextActions", "nextActions", "actions"))
         {
-            CapabilityCoverageFindings = coverageFindings.ToArray()
+            CapabilityCoverageFindings = coverageFindings.ToArray(),
+            ArchitectureChecks = archChecks.ToArray()
         };
     }
 
@@ -1361,34 +1434,10 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             flowchart = new AiFlowchartAnalysis(hasVisual, visualStatus, [], [], [], [], [], [], [], unclear.ToArray());
         }
 
-        var modules = new List<AiSuggestedModule>();
-        if (bp.TryGetProperty("suggestedModules", out var modsEl) && modsEl.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var m in modsEl.EnumerateArray().Take(8))
-            {
-                if (m.ValueKind != JsonValueKind.Object) continue;
-                var name = GetStr(m, "name", "moduleName", "title");
-                var resp = GetStr(m, "responsibility", "purpose", "description");
-                if (string.IsNullOrWhiteSpace(name) && string.IsNullOrWhiteSpace(resp)) continue;
-                name ??= Truncate(resp!, 60);
-                resp ??= name;
-                var contract = GetStr(m, "interfaceContract", "contract", "io") ?? "輸入／輸出介面待工程師依需求補齊。";
-                var deps = GetStr(m, "dependencies", "dependsOn") ?? "無額外跨模組相依（待工程師確認）。";
-                var split = GetStr(m, "splitRationale", "noSplitRationale", "rationale") ?? "依單一職責獨立邊界，避免過度細拆增加維護成本。";
-                var reuse = EnforceHonestReuseWording(GetStr(m, "reuseAssessment", "reusePotential", "reuse") ?? "僅依授權登錄目錄比對，未查得項目不等於不存在，須人工查證既有公司能力。");
-                var rawClass = (GetStr(m, "classification", "proposedClassification") ?? "Internal").Trim();
-                var classification = rawClass.Equals("SharedCandidate", StringComparison.OrdinalIgnoreCase) ? "SharedCandidate" : "Internal";
-
-                modules.Add(new AiSuggestedModule(
-                    Truncate(name, 120),
-                    Truncate(resp, 1000),
-                    Truncate(contract, 1500),
-                    Truncate(deps, 800),
-                    Truncate(split, 1000),
-                    Truncate(reuse, 1000),
-                    classification));
-            }
-        }
+        var modules = ParseSuggestedModules(bp);
+        var requiredCapabilities = ParseRequiredCapabilities(bp);
+        var sharedInterfaces = ParseSharedInterfaces(bp);
+        var capabilityMappings = ParseCapabilityMappings(bp);
 
         var openRisks = GetStrArray(bp, "openQuestionsAndRisks", "openQuestions", "risks", "pendingItems").ToList();
         foreach (var u in unparsedVisualFiles)
@@ -1423,8 +1472,406 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             ResolvedTechnicalItems = resolvedTech.ToArray(),
             RecommendedDesigns = recommendedDesigns.ToArray(),
             UnresolvedItems = unresolvedItems,
-            QuestionDecisionSummary = decisionSummary
+            QuestionDecisionSummary = decisionSummary,
+            RequiredCapabilities = requiredCapabilities,
+            SharedInterfaces = sharedInterfaces,
+            CapabilityMappings = capabilityMappings,
+            ArchitectureAnalysisMode = requiredCapabilities.Length > 0 && modules.Length > 0 ? "SinglePassWithInventory" : "SinglePass"
         };
+    }
+
+    private static AiSuggestedModule[] ParseSuggestedModules(JsonElement container)
+    {
+        var modules = new List<AiSuggestedModule>();
+        if (!container.TryGetProperty("suggestedModules", out var modsEl) || modsEl.ValueKind != JsonValueKind.Array)
+            return [];
+        // No fixed 2-6 cap: allow 1 module for simple tasks up to 24 modules for complex multi-integration systems.
+        foreach (var m in modsEl.EnumerateArray().Take(24))
+        {
+            if (m.ValueKind != JsonValueKind.Object) continue;
+            var name = GetStr(m, "name", "moduleName", "title");
+            var resp = GetStr(m, "responsibility", "purpose", "description");
+            if (string.IsNullOrWhiteSpace(name) && string.IsNullOrWhiteSpace(resp)) continue;
+            name ??= Truncate(resp!, 60);
+            resp ??= name;
+            var contract = GetStr(m, "interfaceContract", "contract", "io") ?? "輸入／輸出介面待工程師依需求補齊。";
+            var deps = GetStrOrJoinedArray(m, "dependencies", "dependsOn") ?? "無額外跨模組相依（待工程師確認）。";
+            var split = GetStr(m, "splitRationale", "noSplitRationale", "rationale") ?? "依單一職責與變更邊界劃分，避免過度合併或無意義細拆。";
+            var reuse = EnforceHonestReuseWording(GetStr(m, "reuseAssessment", "reusePotential", "reuse") ?? "僅依授權登錄目錄比對，未查得項目不等於不存在，須人工查證既有公司能力。");
+            var rawClass = (GetStr(m, "classification", "proposedClassification") ?? "Internal").Trim();
+            var classification = rawClass.Equals("SharedCandidate", StringComparison.OrdinalIgnoreCase) ? "SharedCandidate" : "Internal";
+
+            modules.Add(new AiSuggestedModule(
+                Truncate(name, 120),
+                Truncate(resp, 1000),
+                Truncate(contract, 1500),
+                Truncate(deps, 800),
+                Truncate(split, 1000),
+                Truncate(reuse, 1000),
+                classification)
+            {
+                ModuleRole = Truncate(GetStr(m, "moduleRole", "role") ?? "", 60),
+                SharedInterface = Truncate(GetStr(m, "sharedInterface", "port", "abstraction") ?? "", 160),
+                Replaceability = Truncate(GetStr(m, "replaceability", "replaceabilityBoundary") ?? "", 400),
+                CoveredCapabilities = GetStrArray(m, "coveredCapabilities", "capabilities"),
+                ExternalTechnology = Truncate(GetStr(m, "externalTechnology", "externalDependency") ?? "", 240)
+            });
+        }
+        return modules.ToArray();
+    }
+
+    private static AiRequiredCapability[] ParseRequiredCapabilities(JsonElement bp)
+    {
+        var list = new List<AiRequiredCapability>();
+        if (!bp.TryGetProperty("requiredCapabilities", out var el) || el.ValueKind != JsonValueKind.Array)
+            return [];
+        var idx = 0;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in el.EnumerateArray().Take(40))
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var name = GetStr(item, "name", "capabilityName", "title");
+            if (string.IsNullOrWhiteSpace(name) || !seen.Add(name.Trim())) continue;
+            idx++;
+            var id = GetStr(item, "id", "capabilityId") ?? $"cap_{idx:00}";
+            var isCore = !item.TryGetProperty("isCore", out var ic) || ic.ValueKind != JsonValueKind.False;
+            var hasUnresolved = item.TryGetProperty("hasUnresolvedBusinessRule", out var ur) && ur.ValueKind == JsonValueKind.True;
+            list.Add(new AiRequiredCapability(
+                Truncate(id.Trim(), 40),
+                Truncate(name.Trim(), 160),
+                Truncate(GetStr(item, "sourceEvidence", "source") ?? "需求內容與流程圖", 300),
+                isCore,
+                Truncate(GetStr(item, "inputsAndOutputs", "io") ?? "依需求與流程定義", 500),
+                Truncate(GetStr(item, "externalDependency", "externalTechnology", "dependency") ?? "無（純內部邏輯）", 300),
+                Truncate(GetStr(item, "errorAndRecoveryBehavior", "errorHandling", "recovery") ?? "依流程定義回報錯誤並中止／恢復", 500),
+                Truncate(GetStr(item, "acceptanceCriteria", "acceptance") ?? "符合功能與錯誤處理預期", 500),
+                hasUnresolved));
+        }
+        return list.ToArray();
+    }
+
+    private static AiSharedInterfaceContract[] ParseSharedInterfaces(JsonElement container)
+    {
+        var list = new List<AiSharedInterfaceContract>();
+        if (!container.TryGetProperty("sharedInterfaces", out var el) || el.ValueKind != JsonValueKind.Array)
+            return [];
+        foreach (var item in el.EnumerateArray().Take(16))
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var name = GetStr(item, "interfaceName", "name", "portName");
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            list.Add(new AiSharedInterfaceContract(
+                Truncate(name.Trim(), 160),
+                Truncate(GetStr(item, "businessPurpose", "purpose") ?? "隔離共用業務目的與具體外部技術差異", 500),
+                Truncate(GetStr(item, "contractOperations", "operations", "contract") ?? "定義共用呼叫契約與統一回傳結構", 800),
+                GetStrArray(item, "concreteAdapters", "adapters", "implementations"),
+                Truncate(GetStr(item, "replaceabilityBoundary", "replaceability") ?? "各實作 Adapter 可獨立升級、測試或替換，不影響上層編排", 600),
+                GetStrArray(item, "unverifiedCapabilities", "unverifiedApis")));
+        }
+        return list.ToArray();
+    }
+
+    private static AiCapabilityModuleMapping[] ParseCapabilityMappings(JsonElement container)
+    {
+        var list = new List<AiCapabilityModuleMapping>();
+        if (!container.TryGetProperty("capabilityMappings", out var el) || el.ValueKind != JsonValueKind.Array)
+            return [];
+        foreach (var item in el.EnumerateArray().Take(40))
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var capName = GetStr(item, "capabilityName", "capability", "name");
+            var capId = GetStr(item, "capabilityId", "id") ?? "";
+            if (string.IsNullOrWhiteSpace(capName) && string.IsNullOrWhiteSpace(capId)) continue;
+            var primary = GetStr(item, "primaryModule", "ownerModule", "module") ?? "";
+            var rawStatus = (GetStr(item, "coverageStatus", "status") ?? (string.IsNullOrWhiteSpace(primary) ? "Missing" : "Covered")).Trim();
+            var status = rawStatus.Equals("Covered", StringComparison.OrdinalIgnoreCase) ? "Covered"
+                : rawStatus.Equals("Partial", StringComparison.OrdinalIgnoreCase) ? "Partial" : "Missing";
+            var rem = GetStr(item, "remediationProposal", "remediation", "fix");
+            list.Add(new AiCapabilityModuleMapping(
+                Truncate(capId.Trim(), 40),
+                Truncate((capName ?? capId).Trim(), 160),
+                Truncate(primary.Trim(), 120),
+                GetStrArray(item, "collaboratingModules", "collaborators"),
+                Truncate(GetStr(item, "interfaceContract", "contract") ?? "由負責模組公開介面承接", 600),
+                Truncate(GetStr(item, "acceptanceTest", "test") ?? "驗證該能力之正常與異常情境", 600),
+                status,
+                string.IsNullOrWhiteSpace(rem) ? null : Truncate(rem.Trim(), 600)));
+        }
+        return list.ToArray();
+    }
+
+    private async Task<(AiDesignBlueprint? Blueprint, string? ErrorMessage)> RunArchitectureStage2Async(
+        AiAnalysisRequest request,
+        string originalUserPrompt,
+        AiDesignBlueprint stage1,
+        CancellationToken cancellationToken)
+    {
+        var textModel = config.TextModel;
+        ValidateLocalModelName(textModel);
+
+        var stage2SystemPrompt = """
+            你是企業軟體品質治理平台（AI-SQG）的「通用模組化架構分析引擎（第二階段：模組責任、可替換性與功能承接設計）」。
+            你適用任何軟體開發領域（設備控制與測試自動化、Web／API 後端服務、桌面應用、資料處理管線、企業簽核與工作流程等）。
+            模組是**程式架構的邏輯邊界**，不代表每個模組都要獨立部署。
+
+            【一、八項通用模組責任分析準則（對第一階段每項必要能力逐一評估）】
+            1. 是否具有獨立的核心責任？
+            2. 是否有不同的外部技術依賴（不同工具、SDK、API、協定、驅動、硬體介面或資料來源）？
+            3. 是否可能獨立升級、切換版本或被其他方案替換？
+            4. 是否需要獨立進行單元測試或整合測試（Mock／Stub）？
+            5. 是否與其他能力共享相同業務目的與抽象介面（Port）？
+            6. 是否涉及獨立的錯誤處理、逾時控制或資源生命週期？
+            7. 強行合併後是否造成高耦合或單一類別膨脹？
+            8. 拆開後是否只增加無意義的間接層與維護複雜度？
+
+            【二、取消固定模組數量限制（嚴格遵守）】
+            - **沒有 2～6 個模組的數量限制！**
+            - 小型單純需求可設計為 1～3 個精簡模組，**禁止無意義過度拆分**。
+            - 複雜或多外部整合需求，應依實際責任邊界自然產出所需模組數（**可超過 6 個，例如 7～14 個**），**禁止為了壓低數量而把不同外部工具的執行能力硬塞進單一通用模組！**
+            - 明確區分模組角色（`moduleRole`）：
+              - `Orchestrator`（流程編排／狀態流轉，**絕不可直接包辦底層外部工具或外部服務的具體執行細節！**）
+              - `SharedInterface`（共用抽象介面／Port，定義穩定契約）
+              - `ExternalAdapter`（特定外部工具、API、設備或資料來源的獨立具體實作）
+              - `CoreImplementation`（核心業務規則或領域運算實作）
+              - `SharedFoundation`（共用基礎能力，如設定管理、驗證、稽核、日誌）
+              - `DataProcessing`（資料擷取、轉換、持久化與報表匯出）
+
+            【三、通用可替換性與共用抽象介面設計原則】
+            - 當多個必要能力**具有相同業務目的，但使用不同外部工具、API、協定、驅動、設備或資料來源**時，請評估建立：
+              「共用抽象介面（`sharedInterfaces`）→ 各自獨立的具體實作 Adapter（`ExternalAdapter` 模組）」。
+            - 確保：上層流程只依賴抽象介面、各 Adapter 封裝自身技術細節並可獨立升級與測試、共用介面不吞掉工具特有能力、未證實之外部 API／指令能力列於 `unverifiedCapabilities`。
+            - **不可過度套用**：若只有單一固定實作且無替換邊界，不要硬套 Adapter Pattern。
+
+            【四、完整必要功能到模組的承接對照與自我補齊（必做）】
+            - 第一階段 `requiredCapabilities` 中的**每一項能力**，都必須在 `capabilityMappings` 中有明確對照（`primaryModule` 必須完全對應 `suggestedModules` 中的模組名稱）。
+            - 確認沒有遺漏任何必要功能、沒有把「流程調度」誤當成「具體執行」、沒有無法解釋的循環相依、原本已定義的錯誤恢復行為皆有負責模組。
+            - 若你自檢發現某必要功能尚未被完整承接，請直接補足對應模組或於 `remediationProposal` 給出具體補齊方案，絕不可丟給工程師自己設計！
+            - `reuseAssessment` 必須誠實：僅依授權目錄比對，未查得者標示「授權目錄未查得，待人工查證既有公司能力，不可假設不存在」。
+
+            請以繁體中文輸出**嚴格單一 JSON 物件**（不要加 Markdown 圍欄或額外文字）：
+            {
+              "systemArchitectureAndDataFlow": "完整系統分層架構、抽象邊界與資料流向說明（2～4 句）",
+              "sharedInterfaces": [
+                {
+                  "interfaceName": "共用抽象介面名稱（若本案無多實作替換邊界可為空陣列 []）",
+                  "businessPurpose": "共用業務目的（1 句）",
+                  "contractOperations": "抽象介面定義之核心操作與統一輸入／輸出契約",
+                  "concreteAdapters": ["獨立具體實作 Adapter 模組名稱1", "獨立具體實作 Adapter 模組名稱2"],
+                  "replaceabilityBoundary": "說明為何各實作可獨立升級、測試與替換，且不吞掉各自特有能力",
+                  "unverifiedCapabilities": ["尚未證實之外部 API／工具指令能力（無則空陣列）"]
+                }
+              ],
+              "suggestedModules": [
+                {
+                  "name": "具體模組名稱",
+                  "moduleRole": "Orchestrator|SharedInterface|ExternalAdapter|CoreImplementation|SharedFoundation|DataProcessing",
+                  "responsibility": "唯一核心單一職責（1 句）",
+                  "interfaceContract": "明確輸入／輸出契約、資料格式與錯誤回傳（1 句）",
+                  "sharedInterface": "若定義或實作共用抽象介面請填介面名稱，無則空字串",
+                  "dependencies": "單向相依目標（不可循環相依）",
+                  "replaceability": "變更與可替換性邊界說明（1 句）",
+                  "externalTechnology": "封裝之外部工具／API／協定／設備，或「無（純內部邏輯）」",
+                  "coveredCapabilities": ["此模組直接承接之必要功能名稱"],
+                  "splitRationale": "依八項準則說明為何獨立拆分或合併（1 句）",
+                  "reuseAssessment": "授權目錄查證狀態（未查得須標示待人工查證，不可假設不存在）",
+                  "classification": "Internal|SharedCandidate"
+                }
+              ],
+              "capabilityMappings": [
+                {
+                  "capabilityId": "對應第一階段 requiredCapabilities.id",
+                  "capabilityName": "對應第一階段 requiredCapabilities.name",
+                  "primaryModule": "主要負責模組名稱（必須存在於 suggestedModules）",
+                  "collaboratingModules": ["協作模組名稱（無則空陣列）"],
+                  "interfaceContract": "該能力在模組間之具體呼叫契約",
+                  "acceptanceTest": "對應可執行之驗收測試條件",
+                  "coverageStatus": "Covered|Partial|Missing",
+                  "remediationProposal": "若非 Covered 時由 AI 提出之具體補齊方案（Covered 時為空字串）"
+                }
+              ],
+              "reuseAndModularityAssessment": "整體模組化設計、高內聚低耦合與授權目錄查證說明",
+              "developmentTasks": ["具體開發工作項目 1", "具體開發工作項目 2"],
+              "acceptanceTests": ["正常情境驗收：...", "異常與恢復情境驗收：..."]
+            }
+            """;
+
+        var stage1SummaryJson = JsonSerializer.Serialize(new
+        {
+            requirementSummary = stage1.RequirementSummary,
+            userScenarios = stage1.UserScenarios,
+            knownFacts = stage1.KnownFacts,
+            resolvedTechnicalItems = stage1.ResolvedTechnicalItems,
+            recommendedDesigns = stage1.RecommendedDesigns,
+            flowchart = stage1.Flowchart,
+            requiredCapabilities = stage1.RequiredCapabilities
+        }, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+
+        var reqExcerpt = originalUserPrompt.Length > 10000 ? originalUserPrompt[..10000] : originalUserPrompt;
+        var stage2UserPrompt = $"請依據以下第一階段已盤點完成的『必要功能清單（requiredCapabilities）』、流程圖解析與既有事實，完成第二階段通用模組化架構設計：\n\n=== 第一階段結構化分析結果（JSON）===\n{stage1SummaryJson}\n\n=== 原始需求與上下文摘要 ===\n{reqExcerpt}";
+
+        const int maxAttempts = 2;
+        string? lastErr = null;
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            var sysPrompt = attempt == 1
+                ? stage2SystemPrompt
+                : stage2SystemPrompt + "\n\n【受控精簡重試模式】前次回應達長度上限或 JSON 未閉合。請保留所有必要模組、共用介面與每項必要功能的承接對照，但將每個字串欄位精煉至 1 句以內，務必輸出完整閉合的單一 JSON 物件。";
+
+            var payload = new Dictionary<string, object?>
+            {
+                ["model"] = textModel,
+                ["stream"] = false,
+                ["think"] = false,
+                ["format"] = "json",
+                ["options"] = new Dictionary<string, object>
+                {
+                    ["temperature"] = 0,
+                    ["num_predict"] = 8192
+                },
+                ["messages"] = new object[]
+                {
+                    new Dictionary<string, object?> { ["role"] = "system", ["content"] = sysPrompt },
+                    new Dictionary<string, object?> { ["role"] = "user", ["content"] = stage2UserPrompt }
+                }
+            };
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{config.Endpoint}/api/chat")
+            {
+                Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrEmpty(bearerToken))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+
+            using var resp = await http.SendAsync(req, cancellationToken);
+            var body = await resp.Content.ReadAsStringAsync(cancellationToken);
+            if (!resp.IsSuccessStatusCode)
+                return (null, $"DGX AI 第二階段模組架構分析失敗：模型服務回應 HTTP {(int)resp.StatusCode}（未寫入不完整結果）。");
+
+            using var doc = JsonDocument.Parse(body);
+            var doneReason = doc.RootElement.TryGetProperty("done_reason", out var drp) && drp.ValueKind == JsonValueKind.String
+                ? drp.GetString() ?? "" : "";
+            var content = doc.RootElement.TryGetProperty("message", out var msg) &&
+                          msg.TryGetProperty("content", out var cp) && cp.ValueKind == JsonValueKind.String
+                ? cp.GetString() ?? "" : "";
+
+            if (string.Equals(doneReason, "length", StringComparison.OrdinalIgnoreCase))
+            {
+                lastErr = "DGX AI 第二階段模組架構分析輸出達上限遭截斷（已重試仍未閉合），系統未採用不完整結果，請稍後重試。";
+                if (attempt < maxAttempts) continue;
+                return (null, lastErr);
+            }
+
+            try
+            {
+                var cleaned = StripJsonFence(content);
+                using var s2Doc = JsonDocument.Parse(cleaned);
+                var rootEl = s2Doc.RootElement;
+                if (rootEl.ValueKind == JsonValueKind.Object && rootEl.TryGetProperty("designBlueprint", out var innerBp) && innerBp.ValueKind == JsonValueKind.Object)
+                    rootEl = innerBp;
+
+                var mods = ParseSuggestedModules(rootEl);
+                if (mods.Length == 0)
+                {
+                    lastErr = "DGX AI 第二階段模組架構分析未產出任何有效模組（未採用不完整結果）。";
+                    if (attempt < maxAttempts) continue;
+                    return (null, lastErr);
+                }
+                var sharedIfs = ParseSharedInterfaces(rootEl);
+                var mappings = ParseCapabilityMappings(rootEl);
+                var archFlow = GetStr(rootEl, "systemArchitectureAndDataFlow", "architecture", "dataFlow");
+                var reuseMod = GetStr(rootEl, "reuseAndModularityAssessment", "modularityAssessment", "reuseAssessment");
+                var devTasks = GetStrArray(rootEl, "developmentTasks", "tasks", "workItems");
+                var accTests = GetStrArray(rootEl, "acceptanceTests", "testCases", "acceptanceCriteria");
+
+                var merged = stage1 with
+                {
+                    SystemArchitectureAndDataFlow = !string.IsNullOrWhiteSpace(archFlow) ? Truncate(archFlow, 4000) : stage1.SystemArchitectureAndDataFlow,
+                    SuggestedModules = mods,
+                    SharedInterfaces = sharedIfs,
+                    CapabilityMappings = mappings,
+                    ReuseAndModularityAssessment = !string.IsNullOrWhiteSpace(reuseMod) ? Truncate(EnforceHonestReuseWording(reuseMod), 2500) : stage1.ReuseAndModularityAssessment,
+                    DevelopmentTasks = devTasks.Length > 0 ? devTasks : stage1.DevelopmentTasks,
+                    AcceptanceTests = accTests.Length > 0 ? accTests : stage1.AcceptanceTests,
+                    ArchitectureAnalysisMode = "TwoStage"
+                };
+                return (ReconcileBlueprintTraceability(merged), null);
+            }
+            catch (JsonException)
+            {
+                lastErr = "DGX AI 第二階段模組架構分析回傳 JSON 格式不合法（已重試仍未通過驗證），系統未採用不完整結果。";
+                if (attempt < maxAttempts) continue;
+                return (null, lastErr);
+            }
+        }
+        return (null, lastErr ?? "DGX AI 第二階段模組架構分析失敗。");
+    }
+
+    private static AiDesignBlueprint ReconcileBlueprintTraceability(AiDesignBlueprint bp)
+    {
+        if (bp.RequiredCapabilities.Length == 0) return bp;
+        var modNames = bp.SuggestedModules.Select(m => m.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var maps = new List<AiCapabilityModuleMapping>();
+        var mappedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var mappedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var m in bp.CapabilityMappings)
+        {
+            var resolvedPrimary = modNames.FirstOrDefault(n => n.Equals(m.PrimaryModule, StringComparison.OrdinalIgnoreCase))
+                ?? modNames.FirstOrDefault(n => !string.IsNullOrWhiteSpace(m.PrimaryModule) && (n.Contains(m.PrimaryModule, StringComparison.OrdinalIgnoreCase) || m.PrimaryModule.Contains(n, StringComparison.OrdinalIgnoreCase)));
+
+            var status = m.CoverageStatus;
+            var rem = m.RemediationProposal;
+            if (resolvedPrimary is null)
+            {
+                status = "Missing";
+                rem ??= $"原指定負責模組「{m.PrimaryModule}」未存在於模組清單中，建議新增專責模組承接「{m.CapabilityName}」並定義明確 I/O 契約。";
+            }
+            maps.Add(m with
+            {
+                PrimaryModule = resolvedPrimary ?? m.PrimaryModule,
+                CoverageStatus = status,
+                RemediationProposal = rem
+            });
+            if (!string.IsNullOrWhiteSpace(m.CapabilityId)) mappedIds.Add(m.CapabilityId);
+            if (!string.IsNullOrWhiteSpace(m.CapabilityName)) mappedNames.Add(m.CapabilityName);
+        }
+
+        // Programmatic completeness audit: ensure NO RequiredCapability from Stage 1 is silently dropped!
+        foreach (var cap in bp.RequiredCapabilities)
+        {
+            if (mappedIds.Contains(cap.Id) || mappedNames.Contains(cap.Name)) continue;
+            var fallbackMod = bp.SuggestedModules.FirstOrDefault(m =>
+                m.CoveredCapabilities.Any(c => c.Equals(cap.Name, StringComparison.OrdinalIgnoreCase) || c.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)));
+            if (fallbackMod is not null)
+            {
+                maps.Add(new AiCapabilityModuleMapping(
+                    cap.Id, cap.Name, fallbackMod.Name, [], fallbackMod.InterfaceContract, cap.AcceptanceCriteria, "Covered"));
+            }
+            else
+            {
+                var rem = !string.IsNullOrWhiteSpace(cap.ExternalDependency) && !cap.ExternalDependency.StartsWith("無")
+                    ? $"建議新增獨立外部 Adapter 模組封裝「{cap.ExternalDependency}」，專責實作「{cap.Name}」並暴露明確輸入／輸出契約（{cap.InputsAndOutputs}）。"
+                    : $"建議指定或新增專責模組承接「{cap.Name}」，實作輸入／輸出（{cap.InputsAndOutputs}）與錯誤恢復行為（{cap.ErrorAndRecoveryBehavior}）。";
+                maps.Add(new AiCapabilityModuleMapping(
+                    cap.Id, cap.Name, "", [], cap.InputsAndOutputs, cap.AcceptanceCriteria, "Missing", rem));
+            }
+        }
+
+        // Backfill CoveredCapabilities on SuggestedModules (resolving cap_XX IDs to readable names without duplicates).
+        var capIdToName = bp.RequiredCapabilities.ToDictionary(c => c.Id, c => c.Name, StringComparer.OrdinalIgnoreCase);
+        var enrichedMods = bp.SuggestedModules.Select(m =>
+        {
+            var linked = maps
+                .Where(cm => cm.CoverageStatus != "Missing" && (cm.PrimaryModule.Equals(m.Name, StringComparison.OrdinalIgnoreCase) || cm.CollaboratingModules.Any(c => c.Equals(m.Name, StringComparison.OrdinalIgnoreCase))))
+                .Select(cm => cm.CapabilityName)
+                .Concat(m.CoveredCapabilities.Select(c => capIdToName.TryGetValue(c.Trim(), out var resolvedName) ? resolvedName : c.Trim()))
+                .Where(x => !string.IsNullOrWhiteSpace(x))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            return m with { CoveredCapabilities = linked };
+        }).ToArray();
+
+        return bp with { SuggestedModules = enrichedMods, CapabilityMappings = maps.ToArray() };
     }
 
     private static AiKnownFact[] ParseKnownFacts(JsonElement bp)
@@ -1740,6 +2187,14 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         return t.Trim();
     }
 
+    private static string? GetStrOrJoinedArray(JsonElement obj, params string[] names)
+    {
+        var s = GetStr(obj, names);
+        if (!string.IsNullOrWhiteSpace(s)) return s;
+        var arr = GetStrArray(obj, names);
+        return arr.Length > 0 ? string.Join("、", arr) : null;
+    }
+
     private static string? GetStr(JsonElement el, params string[] names)
     {
         foreach (var n in names)
@@ -1768,7 +2223,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             if (v.ValueKind == JsonValueKind.Array)
             {
                 var list = new List<string>();
-                foreach (var item in v.EnumerateArray().Take(30))
+                foreach (var item in v.EnumerateArray().Take(50))
                 {
                     if (item.ValueKind == JsonValueKind.String)
                     {

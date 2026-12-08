@@ -1510,6 +1510,178 @@ checks.Add(("DGX AI QualityGate never blocks on AiResolvedTechnical/AiRecommende
     Assert(repB.QualityGate!.Verdict == "NEEDS_REVISION" && repB.QualityGate.BlockingReasons.Length >= 1);
 }));
 
+checks.Add(("DGX AI Two-Stage modular architecture runs Stage 1 RequiredCapabilities -> Stage 2 >6 modules with SharedInterfaces and reconciles missing capability mappings", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("複雜多外部工具整合系統：需支援兩套不同外部量測工具、前置檢查、流程編排、資料持久化、報表匯出與權限稽核。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+
+    var stage1Json = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "能力盤點完成", conclusion = "已完成必要功能清單盤點。", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "進入第二階段模組設計。" } },
+        designBlueprint = new {
+            requirementSummary = "複雜多外部工具整合系統。",
+            userScenarios = "工程師執行多工具自動化流程。",
+            questionDecisionSummary = "已盤點 8 項核心能力，無額外業務提問（0 題）。",
+            requiredCapabilities = new[] {
+                new { id = "cap_01", name = "流程編排控制", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "JobSpec -> RunResult", externalDependency = "無", errorAndRecoveryBehavior = "失敗回報並提供重跑", acceptanceCriteria = "完整跑完流程", hasUnresolvedBusinessRule = false },
+                new { id = "cap_02", name = "前置環境檢查", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "EnvConfig -> CheckStatus", externalDependency = "本機網路與裝置介面", errorAndRecoveryBehavior = "檢查失敗提示修正後重試", acceptanceCriteria = "異常時阻擋執行", hasUnresolvedBusinessRule = false },
+                new { id = "cap_03", name = "外部執行引擎 A", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "RunArgs -> MetricSet", externalDependency = "外部工具 CLI A", errorAndRecoveryBehavior = "逾時中止並回收資源", acceptanceCriteria = "獨立執行成功", hasUnresolvedBusinessRule = false },
+                new { id = "cap_04", name = "外部執行引擎 B", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "RunArgs -> MetricSet", externalDependency = "外部工具 SDK B", errorAndRecoveryBehavior = "逾時中止並回收資源", acceptanceCriteria = "獨立執行成功", hasUnresolvedBusinessRule = false },
+                new { id = "cap_05", name = "狀態監測收集", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "Target -> Telemetry", externalDependency = "監控端點", errorAndRecoveryBehavior = "重試並記錄中斷", acceptanceCriteria = "數據可追溯", hasUnresolvedBusinessRule = false },
+                new { id = "cap_06", name = "資料儲存服務", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "RunResult -> RecordId", externalDependency = "關聯式資料庫", errorAndRecoveryBehavior = "交易回滾", acceptanceCriteria = "完整保存結果", hasUnresolvedBusinessRule = false },
+                new { id = "cap_07", name = "報表匯出服務", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "RecordId -> ReportFile", externalDependency = "檔案系統", errorAndRecoveryBehavior = "輸出失敗回報原因", acceptanceCriteria = "產出格式正確", hasUnresolvedBusinessRule = false },
+                new { id = "cap_08", name = "未對照稽核能力", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "Action -> AuditLog", externalDependency = "稽核儲存", errorAndRecoveryBehavior = "寫入失敗告警", acceptanceCriteria = "完整留存稽核", hasUnresolvedBusinessRule = false }
+            },
+            suggestedModules = Array.Empty<object>(),
+            clarifyingQuestions = Array.Empty<object>()
+        }
+    });
+
+    var stage2Json = System.Text.Json.JsonSerializer.Serialize(new {
+        systemArchitectureAndDataFlow = "採用分層架構：編排層透過共用抽象介面呼叫各自獨立的外部工具 Adapter，並由獨立資料層保存結果。",
+        sharedInterfaces = new[] {
+            new {
+                interfaceName = "IExecutionEnginePort",
+                businessPurpose = "統一多種外部量測／執行引擎的呼叫契約",
+                contractOperations = "ExecuteAsync(RunArgs) -> MetricSet",
+                concreteAdapters = new[] { "EngineAAdapter", "EngineBAdapter" },
+                replaceabilityBoundary = "引擎 A 與引擎 B 各自封裝獨立 CLI/SDK，升級或替換互不影響上層編排。",
+                unverifiedCapabilities = new[] { "引擎 B 進階參數契約待查證" }
+            }
+        },
+        suggestedModules = new[] {
+            new { name = "WorkflowOrchestrator", moduleRole = "Orchestrator", responsibility = "協調主流程與狀態流轉，不直接實作外部工具", interfaceContract = "Run(JobSpec) -> RunResult", sharedInterface = "", dependencies = "IExecutionEnginePort, PrecheckService, TelemetryCollector, ResultRepository", replaceability = "純內部流程邏輯", externalTechnology = "無", coveredCapabilities = new[] { "流程編排控制" }, splitRationale = "編排與執行分離", reuseAssessment = "待人工查證", classification = "Internal" },
+            new { name = "PrecheckService", moduleRole = "CoreImplementation", responsibility = "執行環境前置檢查與恢復提示", interfaceContract = "Verify(EnvConfig) -> CheckStatus", sharedInterface = "", dependencies = "無", replaceability = "獨立規則可擴充", externalTechnology = "本機介面", coveredCapabilities = new[] { "前置環境檢查" }, splitRationale = "獨立生命週期", reuseAssessment = "待人工查證", classification = "Internal" },
+            new { name = "ExecutionEngineContract", moduleRole = "SharedInterface", responsibility = "定義統一外部執行抽象介面與結果模型", interfaceContract = "IExecutionEnginePort", sharedInterface = "IExecutionEnginePort", dependencies = "無", replaceability = "穩定抽象契約", externalTechnology = "無", coveredCapabilities = Array.Empty<string>(), splitRationale = "隔離上層編排與底層工具", reuseAssessment = "待人工查證", classification = "SharedCandidate" },
+            new { name = "EngineAAdapter", moduleRole = "ExternalAdapter", responsibility = "封裝外部工具 CLI A 之執行與輸出解析", interfaceContract = "IExecutionEnginePort.ExecuteAsync", sharedInterface = "IExecutionEnginePort", dependencies = "ExecutionEngineContract", replaceability = "可獨立升級或替換 CLI A", externalTechnology = "外部工具 CLI A", coveredCapabilities = new[] { "外部執行引擎 A" }, splitRationale = "獨立外部工具依賴", reuseAssessment = "待人工查證", classification = "Internal" },
+            new { name = "EngineBAdapter", moduleRole = "ExternalAdapter", responsibility = "封裝外部工具 SDK B 之執行與輸出解析", interfaceContract = "IExecutionEnginePort.ExecuteAsync", sharedInterface = "IExecutionEnginePort", dependencies = "ExecutionEngineContract", replaceability = "可獨立升級或替換 SDK B", externalTechnology = "外部工具 SDK B", coveredCapabilities = new[] { "外部執行引擎 B" }, splitRationale = "獨立外部工具依賴", reuseAssessment = "待人工查證", classification = "Internal" },
+            new { name = "TelemetryCollector", moduleRole = "ExternalAdapter", responsibility = "收集執行過程狀態遙測指標", interfaceContract = "Sample(Target) -> Telemetry", sharedInterface = "", dependencies = "無", replaceability = "監控來源可獨立替換", externalTechnology = "監控端點", coveredCapabilities = new[] { "狀態監測收集" }, splitRationale = "獨立量測生命週期", reuseAssessment = "待人工查證", classification = "Internal" },
+            new { name = "ResultRepository", moduleRole = "DataProcessing", responsibility = "負責交易寫入與查詢執行結果", interfaceContract = "Save(RunResult) -> RecordId", sharedInterface = "", dependencies = "無", replaceability = "儲存後端可抽換", externalTechnology = "關聯式資料庫", coveredCapabilities = new[] { "資料儲存服務" }, splitRationale = "隔離資料持久化", reuseAssessment = "待人工查證", classification = "Internal" },
+            new { name = "ReportExporter", moduleRole = "DataProcessing", responsibility = "產生可下載報表檔案", interfaceContract = "Export(RecordId) -> ReportFile", sharedInterface = "", dependencies = "ResultRepository", replaceability = "報表格式可獨立擴充", externalTechnology = "檔案系統", coveredCapabilities = new[] { "報表匯出服務" }, splitRationale = "匯出格式與儲存解耦", reuseAssessment = "待人工查證", classification = "Internal" }
+        },
+        capabilityMappings = new[] {
+            new { capabilityId = "cap_01", capabilityName = "流程編排控制", primaryModule = "WorkflowOrchestrator", collaboratingModules = Array.Empty<string>(), interfaceContract = "Run(JobSpec)", acceptanceTest = "主流程正常完成", coverageStatus = "Covered", remediationProposal = "" },
+            new { capabilityId = "cap_02", capabilityName = "前置環境檢查", primaryModule = "PrecheckService", collaboratingModules = Array.Empty<string>(), interfaceContract = "Verify(EnvConfig)", acceptanceTest = "環境異常時正確阻擋", coverageStatus = "Covered", remediationProposal = "" },
+            new { capabilityId = "cap_03", capabilityName = "外部執行引擎 A", primaryModule = "EngineAAdapter", collaboratingModules = new[] { "ExecutionEngineContract" }, interfaceContract = "IExecutionEnginePort.ExecuteAsync", acceptanceTest = "獨立測試引擎 A", coverageStatus = "Covered", remediationProposal = "" },
+            new { capabilityId = "cap_04", capabilityName = "外部執行引擎 B", primaryModule = "EngineBAdapter", collaboratingModules = new[] { "ExecutionEngineContract" }, interfaceContract = "IExecutionEnginePort.ExecuteAsync", acceptanceTest = "獨立測試引擎 B", coverageStatus = "Covered", remediationProposal = "" },
+            new { capabilityId = "cap_05", capabilityName = "狀態監測收集", primaryModule = "TelemetryCollector", collaboratingModules = Array.Empty<string>(), interfaceContract = "Sample(Target)", acceptanceTest = "成功收集遙測", coverageStatus = "Covered", remediationProposal = "" },
+            new { capabilityId = "cap_06", capabilityName = "資料儲存服務", primaryModule = "ResultRepository", collaboratingModules = Array.Empty<string>(), interfaceContract = "Save(RunResult)", acceptanceTest = "寫入並可回查", coverageStatus = "Covered", remediationProposal = "" },
+            new { capabilityId = "cap_07", capabilityName = "報表匯出服務", primaryModule = "ReportExporter", collaboratingModules = new[] { "ResultRepository" }, interfaceContract = "Export(RecordId)", acceptanceTest = "成功匯出檔案", coverageStatus = "Covered", remediationProposal = "" }
+        },
+        reuseAndModularityAssessment = "僅依授權目錄查證，未查得項目待人工查證。",
+        developmentTasks = new[] { "建立 IExecutionEnginePort", "實作 EngineAAdapter 與 EngineBAdapter" },
+        acceptanceTests = new[] { "驗證雙引擎可獨立替換與測試" }
+    });
+
+    var callCount = 0;
+    var seqHandler = new FuncHttpHandler(_ => {
+        callCount++;
+        var payload = callCount == 1 ? stage1Json : stage2Json;
+        var respJson = System.Text.Json.JsonSerializer.Serialize(new {
+            model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = payload }
+        });
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(respJson, System.Text.Encoding.UTF8, "application/json") };
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, seqHandler);
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed && callCount == 2);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var bp = rep.DesignBlueprint!;
+    Assert(bp.ArchitectureAnalysisMode == "TwoStage");
+    Assert(bp.RequiredCapabilities.Length == 8);
+    Assert(bp.SuggestedModules.Length == 8);
+    Assert(bp.SharedInterfaces.Length == 1 && bp.SharedInterfaces[0].ConcreteAdapters.Length == 2);
+    Assert(bp.CapabilityMappings.Length == 8);
+    var cap08 = bp.CapabilityMappings.Single(c => c.CapabilityId == "cap_08");
+    Assert(cap08.CoverageStatus == "Missing" && !string.IsNullOrWhiteSpace(cap08.RemediationProposal));
+}));
+
+checks.Add(("DGX AI DesignBlueprint supports small single-module design (<2 modules) without forced over-splitting", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("小型單一工具：讀取 CSV 轉換欄位命名並輸出 JSON 檔。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var singleModJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "精簡單模組設計", conclusion = "需求單純無須過度拆分。", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "維持單一模組。" } },
+        designBlueprint = new {
+            requirementSummary = "CSV 轉 JSON 命令列小工具。",
+            userScenarios = "開發者單次執行轉換。",
+            requiredCapabilities = new[] { new { id = "cap_01", name = "CSV 轉換為 JSON", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "CsvPath -> JsonPath", externalDependency = "無", errorAndRecoveryBehavior = "格式錯誤回報行號", acceptanceCriteria = "輸出合法 JSON", hasUnresolvedBusinessRule = false } },
+            suggestedModules = new[] { new { name = "CsvToJsonConverter", moduleRole = "DataProcessing", responsibility = "讀取 CSV 並轉換輸出 JSON", interfaceContract = "Convert(inPath, outPath) -> Result", sharedInterface = "", dependencies = "無", replaceability = "單一工具無須額外抽象", externalTechnology = "無", coveredCapabilities = new[] { "CSV 轉換為 JSON" }, splitRationale = "需求單純，拆分為多模組只會增加無意義複雜度", reuseAssessment = "待人工查證", classification = "Internal" } },
+            capabilityMappings = new[] { new { capabilityId = "cap_01", capabilityName = "CSV 轉換為 JSON", primaryModule = "CsvToJsonConverter", collaboratingModules = Array.Empty<string>(), interfaceContract = "Convert(inPath, outPath)", acceptanceTest = "轉換合法 CSV 成功", coverageStatus = "Covered", remediationProposal = "" } },
+            clarifyingQuestions = Array.Empty<object>()
+        }
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = singleModJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    Assert(rep.DesignBlueprint!.SuggestedModules.Length == 1 && rep.DesignBlueprint.ClarifyingQuestions.Length == 0);
+}));
+
+checks.Add(("DGX AI QualityGate parses 9-dimension ArchitectureChecks, supports >8 normalizedModules, and downgrades unbacked Blocking checks to Advisory", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("複雜多整合系統品質審查測試。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var tenMods = Enumerable.Range(1, 10).Select(i => new {
+        name = $"Module{i}", moduleRole = i == 1 ? "Orchestrator" : "ExternalAdapter",
+        uniqueResponsibility = $"職責 {i}", interfaceContract = $"Run{i}() -> Ok",
+        sharedInterface = i > 5 ? "ISharedPort" : "", dependencies = "無",
+        replaceability = "可獨立替換", coveredCapabilities = new[] { $"Cap{i}" },
+        splitRationale = "獨立邊界", reuseVerificationStatus = "待人工查證", classification = "Internal"
+    }).ToArray();
+    var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "架構審查完成", conclusion = "10 個模組職責清楚。", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "可選優化。" } },
+        qualityGate = new {
+            verdict = "REVIEW_REQUIRED",
+            verdictSummary = "無重大阻擋，僅有可選風格建議。",
+            blockingReasons = Array.Empty<string>(),
+            moduleOverlaps = Array.Empty<object>(),
+            consolidationPlan = new { keepModules = tenMods.Select(m => m.name).ToArray(), mergeSuggestions = Array.Empty<object>(), splitSuggestions = Array.Empty<object>(), handoffMappings = Array.Empty<object>(), unifiedResourceManagement = "各模組獨立管理", normalizedModules = tenMods },
+            capabilityCoverageFindings = Array.Empty<object>(),
+            architectureChecks = new[] {
+                new { dimension = "ResponsibilityCoverage", status = "Pass", summary = "所有必要功能皆已覆蓋", evidenceSource = "能力對照表", suggestedFix = "" },
+                new { dimension = "Replaceability", status = "Pass", summary = "外部工具透過共用介面隔離", evidenceSource = "ISharedPort", suggestedFix = "" },
+                new { dimension = "Testability", status = "Blocking", summary = "風格偏好：建議改用另一套 DI 框架（無實質阻擋）", evidenceSource = "AI 風格偏好", suggestedFix = "可選優化" }
+            },
+            answerConsistencyFindings = Array.Empty<object>(),
+            specGaps = Array.Empty<object>(),
+            reuseVerificationAssessment = "待人工查證。",
+            engineerNextActions = Array.Empty<string>()
+        }
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = qgJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    Assert(rep.QualityGate!.ConsolidationPlan.NormalizedModules.Length == 10);
+    Assert(rep.QualityGate.ArchitectureChecks.Length == 3);
+    Assert(rep.QualityGate.ArchitectureChecks[2].Status == "Advisory");
+    Assert(rep.QualityGate.Verdict != "NEEDS_REVISION");
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {
@@ -1687,3 +1859,9 @@ sealed class FakeTokenHttpHandler(Func<HttpRequestMessage, Task<HttpResponseMess
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => handler(request);
 }
 
+
+sealed class FuncHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> fn) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        => Task.FromResult(fn(request));
+}

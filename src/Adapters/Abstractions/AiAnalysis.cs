@@ -68,6 +68,35 @@ public sealed record AiFlowchartAnalysis(
     public string[] RecoveryAndLoopPaths {get;init;}=[];
 }
 
+public sealed record AiRequiredCapability(
+    string Id,
+    string Name,
+    string SourceEvidence,
+    bool IsCore,
+    string InputsAndOutputs,
+    string ExternalDependency,
+    string ErrorAndRecoveryBehavior,
+    string AcceptanceCriteria,
+    bool HasUnresolvedBusinessRule);
+
+public sealed record AiSharedInterfaceContract(
+    string InterfaceName,
+    string BusinessPurpose,
+    string ContractOperations,
+    string[] ConcreteAdapters,
+    string ReplaceabilityBoundary,
+    string[] UnverifiedCapabilities);
+
+public sealed record AiCapabilityModuleMapping(
+    string CapabilityId,
+    string CapabilityName,
+    string PrimaryModule,
+    string[] CollaboratingModules,
+    string InterfaceContract,
+    string AcceptanceTest,
+    string CoverageStatus,
+    string? RemediationProposal = null);
+
 public sealed record AiSuggestedModule(
     string Name,
     string Responsibility,
@@ -75,7 +104,14 @@ public sealed record AiSuggestedModule(
     string Dependencies,
     string SplitRationale,
     string ReuseAssessment,
-    string Classification);
+    string Classification)
+{
+    public string ModuleRole {get;init;}="";
+    public string SharedInterface {get;init;}="";
+    public string Replaceability {get;init;}="";
+    public string[] CoveredCapabilities {get;init;}=[];
+    public string ExternalTechnology {get;init;}="";
+}
 
 public sealed record AiKnownFact(
     string Topic,
@@ -133,6 +169,10 @@ public sealed record AiDesignBlueprint(
     public AiRecommendedDesignOption[] RecommendedDesigns {get;init;}=[];
     public AiUnresolvedRiskItem[] UnresolvedItems {get;init;}=[];
     public string QuestionDecisionSummary {get;init;}="";
+    public AiRequiredCapability[] RequiredCapabilities {get;init;}=[];
+    public AiSharedInterfaceContract[] SharedInterfaces {get;init;}=[];
+    public AiCapabilityModuleMapping[] CapabilityMappings {get;init;}=[];
+    public string ArchitectureAnalysisMode {get;init;}="SinglePass";
 }
 
 public sealed record AiModuleOverlapFinding(
@@ -161,7 +201,20 @@ public sealed record AiNormalizedModuleSpec(
     string Dependencies,
     string SplitRationale,
     string ReuseVerificationStatus,
-    string Classification);
+    string Classification)
+{
+    public string ModuleRole {get;init;}="";
+    public string SharedInterface {get;init;}="";
+    public string Replaceability {get;init;}="";
+    public string[] CoveredCapabilities {get;init;}=[];
+}
+
+public sealed record AiArchitectureDimensionCheck(
+    string Dimension,
+    string Status,
+    string Summary,
+    string EvidenceSource,
+    string? SuggestedFix = null);
 
 public sealed record AiModuleHandoffMapping(
     string SourceModuleName,
@@ -224,6 +277,7 @@ public sealed record AiDesignQualityReport(
     string[] EngineerNextActions)
 {
     public AiCapabilityCoverageFinding[] CapabilityCoverageFindings {get;init;}=[];
+    public AiArchitectureDimensionCheck[] ArchitectureChecks {get;init;}=[];
 }
 
 // Model output is a proposal, never an ApprovalReceipt. Citations must resolve to exact inputs.

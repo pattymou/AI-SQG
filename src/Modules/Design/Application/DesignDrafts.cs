@@ -332,6 +332,27 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             }
             sb.AppendLine();
         }
+        if(bp?.RequiredCapabilities is {Length:>0}) {
+            sb.AppendLine("### 盤點必要功能清單（先能力盤點，再模組劃分）");
+            sb.AppendLine("| 識別 | 功能名稱 | 性質 | 輸入／輸出 | 外部依賴 | 錯誤與恢復行為 | 來源證據 |");
+            sb.AppendLine("| --- | --- | --- | --- | --- | --- | --- |");
+            foreach(var cap in bp.RequiredCapabilities)
+                sb.AppendLine($"| `{cap.Id}` | {cap.Name} | {(cap.IsCore?"核心":"選用")} | {cap.InputsAndOutputs} | {cap.ExternalDependency} | {cap.ErrorAndRecoveryBehavior} | {cap.SourceEvidence} |");
+            sb.AppendLine();
+        }
+        if(bp?.SharedInterfaces is {Length:>0}) {
+            sb.AppendLine("### 共用抽象介面與可替換 Adapter 邊界");
+            foreach(var sif in bp.SharedInterfaces) {
+                var adapters=sif.ConcreteAdapters.Length>0 ? string.Join("、",sif.ConcreteAdapters) : "待定";
+                sb.AppendLine($"- **`{sif.InterfaceName}`**（目的：{sif.BusinessPurpose}）");
+                sb.AppendLine($"  - **共用契約**：{sif.ContractOperations}");
+                sb.AppendLine($"  - **具體實作 Adapter**：{adapters}");
+                sb.AppendLine($"  - **可替換性邊界**：{sif.ReplaceabilityBoundary}");
+                if(sif.UnverifiedCapabilities.Length>0)
+                    sb.AppendLine($"  - **待查證外部能力**：{string.Join("；",sif.UnverifiedCapabilities)}");
+            }
+            sb.AppendLine();
+        }
         var aiArch=bp?.SystemArchitectureAndDataFlow?.Trim() ?? "";
         var engDesign=preparation?.DesignText?.Trim() ?? "";
         if(!string.IsNullOrWhiteSpace(aiArch) && !engDesign.Contains(aiArch,StringComparison.Ordinal)) {
@@ -356,8 +377,13 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             sb.AppendLine($"- **分類**：{clsLabel}");
             sb.AppendLine($"- **輸入／輸出與介面契約**：{m.InterfaceContract}");
             sb.AppendLine($"- **設計考量與相依關係**：{m.ChangeReason}");
-            if(aiModByName.TryGetValue(m.Responsibility,out var matchedMod) && !string.IsNullOrWhiteSpace(matchedMod.Dependencies))
-                sb.AppendLine($"- **模組相依方向（AI 建議）**：{matchedMod.Dependencies}");
+            if(aiModByName.TryGetValue(m.Responsibility,out var matchedMod)) {
+                if(!string.IsNullOrWhiteSpace(matchedMod.ModuleRole)) sb.AppendLine($"- **模組角色**：`{matchedMod.ModuleRole}`");
+                if(!string.IsNullOrWhiteSpace(matchedMod.SharedInterface)) sb.AppendLine($"- **共用抽象介面**：`{matchedMod.SharedInterface}`");
+                if(!string.IsNullOrWhiteSpace(matchedMod.Dependencies)) sb.AppendLine($"- **模組相依方向（AI 建議）**：{matchedMod.Dependencies}");
+                if(!string.IsNullOrWhiteSpace(matchedMod.Replaceability)) sb.AppendLine($"- **可替換性邊界**：{matchedMod.Replaceability}");
+                if(matchedMod.CoveredCapabilities.Length>0) sb.AppendLine($"- **對應承接必要功能**：{string.Join("、",matchedMod.CoveredCapabilities)}");
+            }
             sb.AppendLine($"- **拆分與不拆分邊界**：{m.NoSplitRationale}");
             sb.AppendLine($"- **重用評估**：{m.ReusePotential}");
             sb.AppendLine();
@@ -388,6 +414,23 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             sb.AppendLine();
         } else if(!string.IsNullOrWhiteSpace(preparation?.QualityGateDecisionNote)) {
             sb.AppendLine($"- **工程師模組化決策紀錄**：{preparation.QualityGateDecisionNote}");
+            sb.AppendLine();
+        }
+        if(bp?.CapabilityMappings is {Length:>0}) {
+            sb.AppendLine("### 原始必要功能 → 模組承接與驗收對照表");
+            sb.AppendLine("| 功能識別／名稱 | 主要負責模組 | 協作模組 | 介面契約 | 驗收測試 | 狀態 |");
+            sb.AppendLine("| --- | --- | --- | --- | --- | --- |");
+            foreach(var cm in bp.CapabilityMappings) {
+                var collab=cm.CollaboratingModules.Length>0 ? string.Join("、",cm.CollaboratingModules) : "無";
+                var owner=string.IsNullOrWhiteSpace(cm.PrimaryModule) ? "未指派" : cm.PrimaryModule;
+                sb.AppendLine($"| `{cm.CapabilityId}` {cm.CapabilityName} | {owner} | {collab} | {cm.InterfaceContract} | {cm.AcceptanceTest} | `{cm.CoverageStatus}` |");
+            }
+            sb.AppendLine();
+        }
+        if(qg?.ArchitectureChecks is {Length:>0}) {
+            sb.AppendLine("### 品質 Gate 九大通用架構維度檢查");
+            foreach(var ac in qg.ArchitectureChecks)
+                sb.AppendLine($"- **{ac.Dimension}**（`{ac.Status}`）：{ac.Summary}（依據：{ac.EvidenceSource}）{(string.IsNullOrWhiteSpace(ac.SuggestedFix)?"":$"｜建議：{ac.SuggestedFix}")}");
             sb.AppendLine();
         }
         if(qg?.CapabilityCoverageFindings is {Length:>0}) {
