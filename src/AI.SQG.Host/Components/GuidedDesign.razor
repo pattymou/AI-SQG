@@ -929,6 +929,16 @@
                                         }
                                     </ul>
                                 }
+                                @if (qg.ConsolidationPlan.HandoffMappings.Length > 0)
+                                {
+                                    <strong>原模組 → 承接新模組功能對照</strong>
+                                    <ul class="bullet-list">
+                                        @foreach (var hm in qg.ConsolidationPlan.HandoffMappings)
+                                        {
+                                            <li><code>@hm.SourceModuleName</code>（@hm.Disposition）→ <strong>@(hm.TargetModules.Length > 0 ? string.Join(" + ", hm.TargetModules) : "未指定")</strong>：@hm.CoveredResponsibilities（理由：@hm.Reason）</li>
+                                        }
+                                    </ul>
+                                }
                                 @if (qg.ConsolidationPlan.ConsistencyNotes.Length > 0)
                                 {
                                     <strong>模組方案自我一致性檢查紀錄</strong>
@@ -939,6 +949,27 @@
                                         }
                                     </ul>
                                 }
+                            </details>
+                        }
+
+                        @if (qg.CapabilityCoverageFindings.Length > 0)
+                        {
+                            var missingCov = qg.CapabilityCoverageFindings.Count(x => x.CoverageStatus != "Covered");
+                            <details class="drawer mt-12" open="@(missingCov > 0)">
+                                <summary>④.5 流程圖與需求核心功能覆蓋對照（共 @qg.CapabilityCoverageFindings.Length 項 · 已覆蓋 @(qg.CapabilityCoverageFindings.Length - missingCov) · 缺漏／部分 @missingCov）</summary>
+                                <ul class="bullet-list mt-6">
+                                    @foreach (var cov in qg.CapabilityCoverageFindings)
+                                    {
+                                        var covBadge = cov.CoverageStatus == "Covered" ? "success" : (cov.IsBlocking ? "danger" : "amber");
+                                        var covText = cov.CoverageStatus == "Covered" ? "已承接" : (cov.CoverageStatus == "Missing" ? "遺漏（阻擋）" : "部分覆蓋");
+                                        <li>
+                                            <span class="badge @covBadge">@covText</span>
+                                            <strong>@cov.CapabilityName</strong>
+                                            ｜負責模組：@(cov.CoveredByModules.Length > 0 ? string.Join("、", cov.CoveredByModules) : "尚未指派")
+                                            ｜@cov.Reason（依據：@cov.SourceEvidence）
+                                        </li>
+                                    }
+                                </ul>
                             </details>
                         }
 
@@ -956,60 +987,163 @@
                 <input type="hidden" name="stepAction" value="save" />
 
                 @{
+                    var dispMap = State.ModuleDispositions.ToDictionary(x => x.ProposalId);
                     var activeModules = View.Draft.Proposals.Where(m => State.ProposalIds.Contains(m.ProposalId)).ToArray();
-                    var archivedModules = View.Draft.Proposals.Where(m => !State.ProposalIds.Contains(m.ProposalId)).ToArray();
+                    var activeNames = activeModules.Select(m => m.Responsibility).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var unselectedAll = View.Draft.Proposals.Where(m => !State.ProposalIds.Contains(m.ProposalId)).ToArray();
+
+                    var candidatePendingModules = new List<(ModuleProposalSummary Mod, ModuleDispositionRecord? Disp)>();
+                    var rejectedModules = new List<(ModuleProposalSummary Mod, ModuleDispositionRecord? Disp)>();
+                    var supersededModules = new List<(ModuleProposalSummary Mod, ModuleDispositionRecord? Disp)>();
+
+                    foreach (var m in unselectedAll)
+                    {
+                        dispMap.TryGetValue(m.ProposalId, out var dRec);
+                        var effectiveStatus = dRec?.Status ?? (activeNames.Contains(m.Responsibility) ? "Superseded" : "CandidatePending");
+                        if (effectiveStatus == "Rejected")
+                            rejectedModules.Add((m, dRec));
+                        else if (effectiveStatus == "Superseded")
+                            supersededModules.Add((m, dRec));
+                        else
+                            candidatePendingModules.Add((m, dRec));
+                    }
                 }
 
                 <section class="card">
                     <div class="card-head">
                         <div>
-                            <span class="step-kicker">@(State.AiAnalysisCurrent && !string.IsNullOrEmpty(State.AiModelVersion) ? $"目前選定的有效模組（共 {activeModules.Length} 項 · 僅勾選項目會寫入開發設計文件）" : "本機整理模組初稿（非 AI 產出）")</span>
-                            <h2>採納、拒絕或編修本次開發模組</h2>
-                            <p class="m-0">勾選代表採納納入本次開發設計，取消勾選代表拒絕；若修改模組或設計說明，舊的品質 Gate 結果將自動失效並須重新檢查。</p>
+                            <span class="step-kicker">@(State.AiAnalysisCurrent && !string.IsNullOrEmpty(State.AiModelVersion) ? $"目前採納有效模組 {activeModules.Length} 項 · 候選待決 {candidatePendingModules.Count} 項 · 已由其他模組承接 {supersededModules.Count} 項 · 明確拒絕 {rejectedModules.Count} 項" : $"目前採納有效模組 {activeModules.Length} 項 · 候選待決 {candidatePendingModules.Count} 項（僅勾選項目會寫入開發設計文件）")</span>
+                            <h2>採納、保留候選或編修本次開發模組</h2>
+                            <p class="m-0">勾選代表「目前採納」（寫入最終開發設計文件），取消勾選代表「明確拒絕」；所有尚未確認承接的「候選待決」模組直接顯示於下方，避免核心功能默默遺失。修改模組後舊品質 Gate 將自動失效。</p>
                         </div>
                     </div>
 
+                    @if (State.OriginalAiModuleSnapshot.Length > 0 || State.ModuleDispositions.Any(x => x.Status is "Superseded" or "CandidatePending" or "Rejected"))
+                    {
+                        <div class="banner info mb-14">
+                            <strong>AI 原始建議與目前採納差異對照</strong>
+                            @if (State.OriginalAiModuleSnapshot.Length > 0)
+                            {
+                                <p class="mt-6 mb-0"><strong>AI 原始建議：</strong>@string.Join("、", State.OriginalAiModuleSnapshot)</p>
+                            }
+                            <p class="mt-6 mb-0"><strong>目前採納有效模組（@activeModules.Length 項）：</strong>@string.Join("、", activeModules.Select(m => m.Responsibility))</p>
+                            @if (candidatePendingModules.Count > 0)
+                            {
+                                <p class="mt-6 mb-0"><strong>尚有 @candidatePendingModules.Count 項候選待決模組未勾選：</strong>@string.Join("、", candidatePendingModules.Select(x => x.Mod.Responsibility))（請確認其核心能力是否已由採納模組實作，或直接勾選恢復）。</p>
+                            }
+                        </div>
+                    }
+
+                    <h3 class="mt-10">目前採納之有效模組（@activeModules.Length 項 · 會寫入最終開發設計文件）</h3>
                     <div class="module-list">
                         @foreach (var m in activeModules)
                         {
+                            dispMap.TryGetValue(m.ProposalId, out var aDisp);
                             <div class="module-card">
                                 <div class="module-card-head">
                                     <label class="check-row plain-check">
                                         <input type="checkbox" name="selected" value="@m.ProposalId" checked="true" disabled="@(!Mutable)" />
                                         <strong>@m.Responsibility</strong>
                                     </label>
-                                    <span class="badge @(m.ProposedClassification == ModuleClassification.SharedCandidate ? "info" : "")">
-                                        @(m.ProposedClassification == ModuleClassification.SharedCandidate ? "共用候選" : "本案專用")
-                                    </span>
+                                    <div class="finding-badges">
+                                        <span class="badge success">目前採納</span>
+                                        <span class="badge @(m.ProposedClassification == ModuleClassification.SharedCandidate ? "info" : "")">
+                                            @(m.ProposedClassification == ModuleClassification.SharedCandidate ? "共用候選" : "本案專用")
+                                        </span>
+                                    </div>
                                 </div>
                                 <dl>
                                     <div><dt>輸入／輸出與介面契約：</dt><dd>@m.InterfaceContract</dd></div>
                                     <div><dt>職責與相依關係：</dt><dd>@m.ChangeReason</dd></div>
                                     <div><dt>重用評估：</dt><dd>@m.ReusePotential</dd></div>
                                     <div><dt>拆分與不拆分理由：</dt><dd>@m.NoSplitRationale</dd></div>
+                                    @if (aDisp is not null && !string.IsNullOrWhiteSpace(aDisp.Reason))
+                                    {
+                                        <div><dt>採納紀錄：</dt><dd>@aDisp.Reason</dd></div>
+                                    }
                                 </dl>
                             </div>
                         }
                     </div>
 
-                    @if (archivedModules.Length > 0)
+                    @if (candidatePendingModules.Count > 0)
+                    {
+                        <h3 class="mt-16">候選待決模組（@candidatePendingModules.Count 項 · 直接顯示，勾選即可恢復採納）</h3>
+                        <p class="m-0 mb-10">以下候選模組尚未確認由其他已採納模組承接，為避免核心能力（如前置檢查、特定工具執行或資料處理）默默遺失而直接列出；請核對後視需要勾選恢復（不會自動全數勾回以避免職責重複）。</p>
+                        <div class="module-list">
+                            @foreach (var item in candidatePendingModules)
+                            {
+                                var m = item.Mod;
+                                var dRec = item.Disp;
+                                <div class="module-card">
+                                    <div class="module-card-head">
+                                        <label class="check-row plain-check">
+                                            <input type="checkbox" name="selected" value="@m.ProposalId" disabled="@(!Mutable)" />
+                                            <strong>@m.Responsibility</strong>
+                                        </label>
+                                        <span class="badge amber">候選待決</span>
+                                    </div>
+                                    <dl>
+                                        <div><dt>輸入／輸出與介面契約：</dt><dd>@m.InterfaceContract</dd></div>
+                                        <div><dt>職責與相依關係：</dt><dd>@m.ChangeReason</dd></div>
+                                        <div><dt>狀態說明：</dt><dd>@(dRec?.Reason ?? "此候選模組尚未確認由其他已採納模組承接，請工程師核對功能覆蓋後決定是否勾選恢復。")</dd></div>
+                                    </dl>
+                                </div>
+                            }
+                        </div>
+                    }
+
+                    @if (rejectedModules.Count > 0)
+                    {
+                        <h3 class="mt-16">工程師明確拒絕之模組（@rejectedModules.Count 項 · 不寫入文件，可重新勾選恢復）</h3>
+                        <div class="module-list">
+                            @foreach (var item in rejectedModules)
+                            {
+                                var m = item.Mod;
+                                var dRec = item.Disp;
+                                <div class="module-card">
+                                    <div class="module-card-head">
+                                        <label class="check-row plain-check">
+                                            <input type="checkbox" name="selected" value="@m.ProposalId" disabled="@(!Mutable)" />
+                                            <strong>@m.Responsibility</strong>
+                                        </label>
+                                        <span class="badge">明確拒絕</span>
+                                    </div>
+                                    <dl>
+                                        <div><dt>輸入／輸出與介面契約：</dt><dd>@m.InterfaceContract</dd></div>
+                                        <div><dt>職責與相依關係：</dt><dd>@m.ChangeReason</dd></div>
+                                        <div><dt>拒絕紀錄：</dt><dd>@(dRec?.Reason ?? "工程師明確取消勾選。")</dd></div>
+                                    </dl>
+                                </div>
+                            }
+                        </div>
+                    }
+
+                    @if (supersededModules.Count > 0)
                     {
                         <details class="drawer mt-14">
-                            <summary>檢視歷史未採納／已被替換之候選模組（共 @archivedModules.Length 項 · 不會寫入最終開發設計文件）</summary>
+                            <summary>歷史已被其他模組承接／取代之模組（共 @supersededModules.Count 項 · 預設收合，不會寫入最終開發設計文件）</summary>
                             <div class="module-list">
-                                @foreach (var m in archivedModules)
+                                @foreach (var item in supersededModules)
                                 {
+                                    var m = item.Mod;
+                                    var dRec = item.Disp;
                                     <div class="module-card">
                                         <div class="module-card-head">
                                             <label class="check-row plain-check">
                                                 <input type="checkbox" name="selected" value="@m.ProposalId" disabled="@(!Mutable)" />
                                                 <strong>@m.Responsibility</strong>
                                             </label>
-                                            <span class="badge">未採納</span>
+                                            <span class="badge info">已由其他模組承接</span>
                                         </div>
                                         <dl>
-                                            <div><dt>輸入／輸出與介面契約：</dt><dd>@m.InterfaceContract</dd></div>
-                                            <div><dt>職責與相依關係：</dt><dd>@m.ChangeReason</dd></div>
+                                            @if (dRec is not null && dRec.TargetModuleNames.Length > 0)
+                                            {
+                                                <div><dt>承接新模組：</dt><dd><strong>@string.Join(" ／ ", dRec.TargetModuleNames)</strong>（@dRec.Action）</dd></div>
+                                            }
+                                            <div><dt>承接理由：</dt><dd>@(dRec?.Reason ?? "已由目前採納之同名新版模組取代。")</dd></div>
+                                            <div><dt>原介面契約：</dt><dd>@m.InterfaceContract</dd></div>
+                                            <div><dt>原職責說明：</dt><dd>@m.ChangeReason</dd></div>
                                         </dl>
                                     </div>
                                 }

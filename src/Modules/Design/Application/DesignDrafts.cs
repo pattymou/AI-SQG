@@ -375,6 +375,23 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             sb.AppendLine($"- **工程師模組化決策紀錄**：{preparation.QualityGateDecisionNote}");
             sb.AppendLine();
         }
+        if(qg?.CapabilityCoverageFindings is {Length:>0}) {
+            sb.AppendLine("### 核心功能覆蓋檢查結果");
+            foreach(var cov in qg.CapabilityCoverageFindings) {
+                var owners=cov.CoveredByModules.Length>0 ? string.Join("、",cov.CoveredByModules) : "無（缺漏）";
+                sb.AppendLine($"- **{cov.CapabilityName}**（狀態：`{cov.CoverageStatus}`｜負責模組：{owners}｜依據：{cov.SourceEvidence}）：{cov.Reason}");
+            }
+            sb.AppendLine();
+        }
+        if(preparation?.ModuleDispositions is {Length:>0}) {
+            sb.AppendLine("### 模組功能承接對照與工程師決策紀錄");
+            foreach(var md in preparation.ModuleDispositions) {
+                var stLabel=md.Status switch{"Adopted"=>"目前採納","CandidatePending"=>"候選待決","Superseded"=>"已由其他模組承接","Rejected"=>"明確拒絕",_=>md.Status};
+                var targets=md.TargetModuleNames.Length>0 ? $" → 承接模組：`{string.Join("／",md.TargetModuleNames)}`" : "";
+                sb.AppendLine($"- `{md.ModuleName}`：**{stLabel}**（{md.Action}）{targets}｜理由：{md.Reason}");
+            }
+            sb.AppendLine();
+        }
         sb.AppendLine("- **查證邊界聲明**：既有能力僅比對目前登入帳號具權限之 AI-SQG 授權登錄目錄；**授權目錄未查得項目不等於公司不存在**，開發前仍須人工查證既有公司能力，不可假設未查證之 CSIT／KM／企業 API 可直接重用，亦不可將未查得直接宣稱為全部必須新開發。");
         sb.AppendLine();
 

@@ -128,6 +128,21 @@ public sealed record AiNormalizedModuleSpec(
     string ReuseVerificationStatus,
     string Classification);
 
+public sealed record AiModuleHandoffMapping(
+    string SourceModuleName,
+    string Disposition,
+    string[] TargetModules,
+    string CoveredResponsibilities,
+    string Reason);
+
+public sealed record AiCapabilityCoverageFinding(
+    string CapabilityName,
+    string SourceEvidence,
+    string CoverageStatus,
+    string[] CoveredByModules,
+    string Reason,
+    bool IsBlocking);
+
 public sealed record AiModuleConsolidationPlan(
     string[] KeepModules,
     AiModuleMergeSuggestion[] MergeSuggestions,
@@ -136,6 +151,7 @@ public sealed record AiModuleConsolidationPlan(
     string UnifiedResourceManagement)
 {
     public string[] ConsistencyNotes {get;init;}=[];
+    public AiModuleHandoffMapping[] HandoffMappings {get;init;}=[];
 }
 
 public sealed record AiAnswerConsistencyFinding(
@@ -170,7 +186,10 @@ public sealed record AiDesignQualityReport(
     AiAnswerConsistencyFinding[] AnswerConsistencyFindings,
     AiSpecGapFinding[] SpecGaps,
     string ReuseVerificationAssessment,
-    string[] EngineerNextActions);
+    string[] EngineerNextActions)
+{
+    public AiCapabilityCoverageFinding[] CapabilityCoverageFindings {get;init;}=[];
+}
 
 // Model output is a proposal, never an ApprovalReceipt. Citations must resolve to exact inputs.
 public sealed record AiCitation(Guid InputId,string ContentDigest,string Locator);

@@ -1271,6 +1271,99 @@ checks.Add(("DGX AI QualityGate still enforces NEEDS_REVISION when mixed non-blo
     await AssertRealBlockerForcesNeedsRevision([], [], [new { category = "InterfaceContract", evidenceBasis = "MissingMandatorySpec", severity = "High", title = "缺少必要 API 契約", blockingReason = "無法開發外部呼叫", concreteFix = "補齊端點與欄位", evidenceSource = "需求", isBlocking = true }]);
 }));
 
+checks.Add(("DGX AI QualityGate enforces NEEDS_REVISION when a core flowchart capability is Missing (dispatcher does not cover concrete tool execution)", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("需執行前置初始化、工具A執行、工具B執行與結果記錄。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "功能覆蓋缺漏", conclusion = "僅採納抽象調度模組，缺少具體工具執行與前置初始化模組。", severity = "High", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "selectedModules" } }, improvement = "恢復候選模組或明確指派實作責任。" } },
+        qualityGate = new {
+            verdict = "PASS",
+            verdictSummary = "模型誤判 PASS，但核心能力實際缺失。",
+            blockingReasons = Array.Empty<string>(),
+            moduleOverlaps = Array.Empty<object>(),
+            consolidationPlan = new {
+                keepModules = new[] { "共用調度模組" },
+                mergeSuggestions = Array.Empty<object>(),
+                splitSuggestions = Array.Empty<object>(),
+                handoffMappings = new[] {
+                    new { sourceModuleName = "舊工具執行模組", disposition = "Replace", targetModules = new[] { "工具執行適配器" }, coveredResponsibilities = "執行具體外部工具指令", reason = "補齊實作能力" }
+                },
+                unifiedResourceManagement = "無",
+                normalizedModules = new[] {
+                    new { name = "共用調度模組", uniqueResponsibility = "流程排程與分派", interfaceContract = "Dispatch(Job) -> State", dependencies = "工具執行適配器", splitRationale = "分離調度與執行", reuseVerificationStatus = "待人工查證", classification = "Internal" }
+                }
+            },
+            capabilityCoverageFindings = new[] {
+                new { capabilityName = "具體外部工具執行", sourceEvidence = "流程圖執行節點", coverageStatus = "Missing", coveredByModules = Array.Empty<string>(), reason = "共用調度模組僅負責排程分派，不等於具體工具執行實作。", isBlocking = true },
+                new { capabilityName = "結果記錄", sourceEvidence = "需求尾段", coverageStatus = "Covered", coveredByModules = new[] { "資料持久化模組" }, reason = "名稱不同但職責已完整涵蓋結果儲存與匯出。", isBlocking = false }
+            },
+            answerConsistencyFindings = Array.Empty<object>(),
+            specGaps = Array.Empty<object>(),
+            reuseVerificationAssessment = "待人工查證。",
+            engineerNextActions = new[] { "恢復未採納之工具執行模組" }
+        }
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = qgJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var qg = rep.QualityGate!;
+    Assert(qg.Verdict == "NEEDS_REVISION");
+    Assert(qg.CapabilityCoverageFindings.Length == 2);
+    Assert(qg.SpecGaps.Any(g => g.Category == "CapabilityCoverage" && g.IsBlocking && g.Title.Contains("具體外部工具執行")));
+    // Covered capability under a different name MUST NOT generate a false gap!
+    Assert(!qg.SpecGaps.Any(g => g.Title.Contains("結果記錄")));
+    // Handoff target "工具執行適配器" missing from normalizedModules MUST be reconciled automatically!
+    Assert(qg.ConsolidationPlan.NormalizedModules.Any(m => m.Name == "工具執行適配器"));
+}));
+
+checks.Add(("DGX AI QualityGate does NOT false-positive when all core capabilities are Covered under renamed modules", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("驗證不同模組名稱完整承接核心能力不誤報缺漏。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "功能完整覆蓋", conclusion = "所有核心能力皆已由正規化模組承接。", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "selectedModules" } }, improvement = "無" } },
+        qualityGate = new {
+            verdict = "PASS",
+            verdictSummary = "所有核心能力完整承接且無重複衝突。",
+            blockingReasons = Array.Empty<string>(),
+            moduleOverlaps = Array.Empty<object>(),
+            consolidationPlan = new { keepModules = new[] { "執行引擎模組", "報表歸檔模組" }, mergeSuggestions = Array.Empty<object>(), splitSuggestions = Array.Empty<object>(), handoffMappings = Array.Empty<object>(), unifiedResourceManagement = "無", normalizedModules = new[] { new { name = "執行引擎模組", uniqueResponsibility = "執行核心工作", interfaceContract = "Exec() -> Ok", dependencies = "報表歸檔模組", splitRationale = "單一職責", reuseVerificationStatus = "待人工查證", classification = "Internal" }, new { name = "報表歸檔模組", uniqueResponsibility = "記錄結果並產出報表", interfaceContract = "Save() -> Path", dependencies = "無", splitRationale = "單一職責", reuseVerificationStatus = "待人工查證", classification = "Internal" } } },
+            capabilityCoverageFindings = new[] {
+                new { capabilityName = "資料結果記錄", sourceEvidence = "需求", coverageStatus = "Covered", coveredByModules = new[] { "報表歸檔模組" }, reason = "雖改名為報表歸檔模組但職責完整涵蓋結果記錄。", isBlocking = false }
+            },
+            answerConsistencyFindings = Array.Empty<object>(),
+            specGaps = Array.Empty<object>(),
+            reuseVerificationAssessment = "待人工查證。",
+            engineerNextActions = Array.Empty<string>()
+        }
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = qgJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    Assert(rep.QualityGate!.Verdict == "PASS" && rep.QualityGate.SpecGaps.Length == 0 && rep.QualityGate.CapabilityCoverageFindings.Length == 1);
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {

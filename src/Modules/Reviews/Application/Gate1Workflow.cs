@@ -104,6 +104,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             }).ToArray();
 
         var selectedSet=prep.ProposalIds.ToHashSet();
+        var dispById=prep.ModuleDispositions.ToDictionary(x=>x.ProposalId);
         var selectedModules=draft.Proposals
             .Where(m=>selectedSet.Contains(m.ProposalId))
             .OrderBy(m=>m.ProposalId)
@@ -115,6 +116,23 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
                 reuseAssessment=m.ReusePotential,
                 splitRationale=m.NoSplitRationale,
                 classification=m.ProposedClassification.ToString()
+            }).ToArray();
+        var selectedNames=selectedModules.Select(m=>m.name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var unselectedCandidateModules=draft.Proposals
+            .Where(m=>!selectedSet.Contains(m.ProposalId))
+            .OrderBy(m=>m.ProposalId)
+            .Select(m=>{
+                dispById.TryGetValue(m.ProposalId,out var dRec);
+                var status=dRec?.Status ?? (selectedNames.Contains(m.Responsibility) ? "Superseded" : "CandidatePending");
+                return new{
+                    proposalId=m.ProposalId,
+                    name=m.Responsibility,
+                    status,
+                    targetModules=dRec?.TargetModuleNames ?? [],
+                    reason=dRec?.Reason ?? "",
+                    interfaceContract=m.InterfaceContract,
+                    responsibilityAndDependencies=m.ChangeReason
+                };
             }).ToArray();
 
         var catalogCaps=s.Query("SELECT p.name,c.name,c.version,c.contract_digest FROM catalog.capability c JOIN catalog.project p ON p.id=c.project_id ORDER BY p.name,c.name LIMIT 100")
@@ -140,6 +158,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             qaRecords,
             detectedCrossSourceVersionConflicts=versionConflicts,
             selectedModules,
+            unselectedCandidateModules,
             designText=prep.DesignText,
             authorizedCatalogCapabilities=catalogCaps,
             catalogCoverageNote="僅查詢目前登入帳號具權限之 AI-SQG 授權目錄前 100 項；授權目錄未查得項目絕不可宣稱公司不存在或全部必須新開發，必須列為待人工查證。"
@@ -360,7 +379,60 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         var norm=latest.QualityGate.ConsolidationPlan.NormalizedModules;
         if(norm.Length==0)throw new InvalidOperationException("本次品質檢查未產生正規化模組清單。");
 
-        var oldCount=preparation.Read(s,p,i).ProposalIds.Length;
+        var prepNow=preparation.Read(s,p,i);
+        var draftNow=design.Read(s,p,i);
+        var oldSelected=draftNow.Proposals.Where(m=>prepNow.ProposalIds.Contains(m.ProposalId)).ToArray();
+        var normNames=norm.Select(m=>m.Name.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var cp=latest.QualityGate.ConsolidationPlan;
+        var nowUtc=DateTimeOffset.UtcNow;
+        var dispositions=new List<ModuleDispositionRecord>();
+        int mergedCount=0,splitCount=0,keptCount=0,pendingCount=0;
+
+        foreach(var old in oldSelected)
+        {
+            var oldName=old.Responsibility.Trim();
+            var mergeHit=cp.MergeSuggestions.FirstOrDefault(mg=>mg.SourceModules.Any(src=>src.Equals(oldName,StringComparison.OrdinalIgnoreCase)));
+            if(mergeHit is not null && normNames.Any(n=>n.Equals(mergeHit.TargetModuleName.Trim(),StringComparison.OrdinalIgnoreCase) || n.Contains(mergeHit.TargetModuleName.Trim(),StringComparison.OrdinalIgnoreCase)))
+            {
+                mergedCount++;
+                dispositions.Add(new(old.ProposalId,oldName,"Superseded","Merged",[mergeHit.TargetModuleName.Trim()],$"已合併至「{mergeHit.TargetModuleName.Trim()}」：{mergeHit.Reason}",nowUtc));
+                continue;
+            }
+            var splitHit=cp.SplitSuggestions.FirstOrDefault(sp=>sp.SourceModule.Equals(oldName,StringComparison.OrdinalIgnoreCase));
+            if(splitHit is not null && splitHit.TargetModules.Length>0 && splitHit.TargetModules.All(t=>normNames.Any(n=>n.Equals(t.Trim(),StringComparison.OrdinalIgnoreCase) || n.Contains(t.Trim(),StringComparison.OrdinalIgnoreCase))))
+            {
+                splitCount++;
+                dispositions.Add(new(old.ProposalId,oldName,"Superseded","Split",splitHit.TargetModules,$"已拆分為「{string.Join("／",splitHit.TargetModules)}」：{splitHit.Reason}",nowUtc));
+                continue;
+            }
+            var hmHit=cp.HandoffMappings.FirstOrDefault(hm=>hm.SourceModuleName.Equals(oldName,StringComparison.OrdinalIgnoreCase));
+            if(hmHit is not null && hmHit.TargetModules.Length>0 && hmHit.TargetModules.All(t=>normNames.Any(n=>n.Equals(t.Trim(),StringComparison.OrdinalIgnoreCase) || n.Contains(t.Trim(),StringComparison.OrdinalIgnoreCase))))
+            {
+                var dispNorm=hmHit.Disposition.Trim();
+                if(dispNorm.Equals("Keep",StringComparison.OrdinalIgnoreCase) && normNames.Contains(oldName))
+                {
+                    keptCount++;
+                    dispositions.Add(new(old.ProposalId,oldName,"Adopted","Kept",hmHit.TargetModules,hmHit.Reason,nowUtc));
+                    continue;
+                }
+                if(dispNorm.Equals("Merge",StringComparison.OrdinalIgnoreCase) || dispNorm.Equals("Split",StringComparison.OrdinalIgnoreCase) || dispNorm.Equals("Replace",StringComparison.OrdinalIgnoreCase))
+                {
+                    mergedCount++;
+                    dispositions.Add(new(old.ProposalId,oldName,"Superseded",dispNorm,hmHit.TargetModules,$"功能已由「{string.Join("／",hmHit.TargetModules)}」承接：{hmHit.Reason}",nowUtc));
+                    continue;
+                }
+            }
+            if(normNames.Contains(oldName))
+            {
+                keptCount++;
+                dispositions.Add(new(old.ProposalId,oldName,"Adopted","Kept",[oldName],"保留於正規化有效模組清單中",nowUtc));
+                continue;
+            }
+            // Unaccounted prior module: NEVER silently hide as Superseded! Surface directly as CandidatePending so engineer can verify or restore!
+            pendingCount++;
+            dispositions.Add(new(old.ProposalId,oldName,"CandidatePending","PendingReview",[],"AI 正規化方案未明確列出此原模組的合併／拆分承接對應；保留於畫面「候選待決」供工程師確認功能是否已承接或勾選恢復",nowUtc));
+        }
+
         var seed=norm.Select(m=>new ProposedModuleInput(
             m.Name,
             m.InterfaceContract,
@@ -368,9 +440,11 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             m.ReuseVerificationStatus,
             m.SplitRationale,
             m.Classification)).ToArray();
-        var note=$"工程師於 {DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm} UTC 明確採納 AI 模組化合併建議（將 {oldCount} 個原模組正規化為 {seed.Length} 個單一職責模組；不覆寫既有已確認版本）。";
+        var note=$"工程師於 {nowUtc:yyyy-MM-dd HH:mm} UTC 採納 AI 模組化正規化方案（原 {oldSelected.Length} 個模組 → 正規化 {seed.Length} 個；保留 {keptCount}、合併／承接 {mergedCount}、拆分 {splitCount}、未明確承接待決 {pendingCount}；不覆寫既有已確認版本）。";
         preparation.Edit(s,p,i,new PreparationEdit("apply-consolidation"){
             SeedModules=seed,
+            ModuleDispositionUpdates=dispositions.ToArray(),
+            OriginalAiModuleSnapshotUpdate=oldSelected.Select(x=>x.Responsibility).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
             QualityGateDecisionNote=note
         });
         s.Query("UPDATE reviews.review_case SET wizard_step=3,row_version=row_version+1 WHERE project_id=$1::uuid AND id=$2::uuid",p.ToString(),c[0]);

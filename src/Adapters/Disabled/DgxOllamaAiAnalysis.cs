@@ -412,10 +412,15 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
               2. **模組化深度審查（絕不可只看模組名稱字串是否相同）**：綜合比較已選模組的「實際職責、I/O 契約、相依方向、在流程圖負責的節點」，精準找出：
                  - Duplicate（功能重複）、Overlap（職責重疊）、BoundaryCrossover（編排層包辦底層執行／工具呼叫，標記 High）、CircularDependency（循環相依，標記 High）、OverSplit（過度拆分）或 MissingCapability（缺少必要模組責任）。
                  - 若設計中並無重複與邊界衝突，不可硬湊問題；每個發現必須引用具體模組名稱與流程節點。
-              3. **模組化建議必須「自我一致」（輸出前自我核對）**：
-                 - `mergeSuggestions` 中每個 `targetModuleName` 與 `splitSuggestions` 中每個 `targetModules` 成員，**必須實際出現在 `normalizedModules` 清單中**（或在對應模組職責內明確說明由誰承擔），絕不可建議拆出某模組（例如 Report Generator）卻遺漏於最終清單！
+              3. **模組化建議必須「自我一致」且保留完整功能承接對照（handoffMappings）**：
+                 - `mergeSuggestions` 中每個 `targetModuleName` 與 `splitSuggestions` 中每個 `targetModules` 成員，**必須實際出現在 `normalizedModules` 清單中**，絕不可建議拆出某模組卻遺漏於最終清單！
+                 - **強制產出 `consolidationPlan.handoffMappings`**：針對輸入 `selectedModules` 中的**每一個原模組**，明確列出其處置（`Keep|Merge|Split|Replace`）、對應之 `targetModules`（必須存在於 `normalizedModules`）、承接的具體職責與理由，確保任何核心需求能力不會在正規化過程中默默遺失！
                  - `normalizedModules`（2～6 個模組）不可有重複職責、不可有循環相依，且必須涵蓋需求與流程圖中的每個主要功能。
                  - 絕不可因授權目錄為空就擅自假設企業既有 API 不存在或全部必須新開發！
+              3.5 **核心功能覆蓋檢查（capabilityCoverageFindings，依本案實際需求與流程圖動態比對）**：
+                 - 從本案實際需求文字與流程圖節點／分支／外部交互／輸入輸出中，萃取出所有必要核心能力（例如初始化與連線、關鍵驗證檢查、各外部工具／協定實際執行、量測或核心運算、配置管理、資料結果持久化與報表等——**僅依本案實際需求萃取，絕不套用固定清單**），逐一核對目前採納的 `selectedModules` 是否都有明確實作模組承接：
+                   - `Covered`：目前採納的模組於實際職責與 I/O 契約中確實涵蓋該能力（**不可僅因模組名稱不同就誤判為遺漏**！）。
+                   - `Missing` 或 `Partial`：核心必要能力在 `selectedModules` 中找不到具體實作承接者（**重要原則：抽象的共用調度／編排模組不等於具體外部工具／硬體／協定執行模組！**若流程圖要求具體工具或硬體操作，而目前只選中調度模組卻遺漏實作模組，或有重要能力停留在 `unselectedCandidateModules` 未採納，必須標記 `Missing` 且 `isBlocking=true`，列為 `NEEDS_REVISION`）。
               4. **嚴格四類問答分類（answerConsistencyFindings）**：
                  - 針對輸入中每一筆 (questionKey, questionText, engineerAnswer) 完整保留原問題文字、原回答與來源，先判定切題性（`Unresolved`／`OffTopic`／`Consistent`），若同時存在跨來源版本或規則衝突則**額外再列一筆 `Conflict`**（不可因已列出 `Conflict` 而省略 `OffTopic`！）：
                    (a) `Unresolved`：工程師回答「待確認／不知道／尚未決定／未定／空白」等未決定內容（**絕不可誤判為 `OffTopic`！**）。
@@ -472,6 +477,15 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                       }
                     ],
                     "unifiedResourceManagement": "設備／共享資源管理邊界說明（若尚未確認是否並行，先註明前提條件，勿假設過度複雜鎖定）",
+                    "handoffMappings": [
+                      {
+                        "sourceModuleName": "原已選模組名稱",
+                        "disposition": "Keep|Merge|Split|Replace",
+                        "targetModules": ["承接之正規化模組名稱（必須存在於 normalizedModules）"],
+                        "coveredResponsibilities": "由目標模組承接之具體職責",
+                        "reason": "保留／合併／拆分／替換理由"
+                      }
+                    ],
                     "normalizedModules": [
                       {
                         "name": "正規化後具體模組名稱",
@@ -484,6 +498,16 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                       }
                     ]
                   },
+                  "capabilityCoverageFindings": [
+                    {
+                      "capabilityName": "本案需求／流程圖之核心必要能力名稱",
+                      "sourceEvidence": "對應流程圖節點或原始需求段落",
+                      "coverageStatus": "Covered|Partial|Missing",
+                      "coveredByModules": ["實際承接此能力的已採納模組名稱（Missing 時為空陣列）"],
+                      "reason": "說明已由哪個模組承接，或為何認定遺漏（調度不等於執行；若有未採納候選模組可提醒檢視）",
+                      "isBlocking": false
+                    }
+                  ],
                   "answerConsistencyFindings": [
                     {
                       "questionKey": "原問答 key",
@@ -704,6 +728,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         var merges = new List<AiModuleMergeSuggestion>();
         var splits = new List<AiModuleSplitSuggestion>();
         var normalized = new List<AiNormalizedModuleSpec>();
+        var handoffs = new List<AiModuleHandoffMapping>();
         var unifiedRes = "";
         if (qg.TryGetProperty("consolidationPlan", out var cpEl) && cpEl.ValueKind == JsonValueKind.Object)
         {
@@ -736,6 +761,22 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                         Truncate(GetStr(sp, "reason", "rationale") ?? "拆分混雜職責以維持單一責任。", 800)));
                 }
             }
+            if (cpEl.TryGetProperty("handoffMappings", out var hmEl) && hmEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var hm in hmEl.EnumerateArray().Take(20))
+                {
+                    if (hm.ValueKind != JsonValueKind.Object) continue;
+                    var src = GetStr(hm, "sourceModuleName", "source", "from");
+                    if (string.IsNullOrWhiteSpace(src)) continue;
+                    var disp = GetStr(hm, "disposition", "action", "status") ?? "Keep";
+                    handoffs.Add(new AiModuleHandoffMapping(
+                        Truncate(src, 120),
+                        Truncate(disp, 40),
+                        GetStrArray(hm, "targetModules", "targets", "to"),
+                        Truncate(GetStr(hm, "coveredResponsibilities", "responsibilities") ?? "", 600),
+                        Truncate(GetStr(hm, "reason", "rationale") ?? "依模組化審查結果配置承接關係。", 600)));
+                }
+            }
             if (cpEl.TryGetProperty("normalizedModules", out var nmEl) && nmEl.ValueKind == JsonValueKind.Array)
             {
                 foreach (var nm in nmEl.EnumerateArray().Take(8))
@@ -760,7 +801,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 }
             }
         }
-        var plan = ValidateAndReconcileConsolidationPlan(keepModules, merges, splits, normalized, unifiedRes, overlaps);
+        var plan = ValidateAndReconcileConsolidationPlan(keepModules, merges, splits, handoffs, normalized, unifiedRes, overlaps);
 
         var consistency = new List<AiAnswerConsistencyFinding>();
         if (qg.TryGetProperty("answerConsistencyFindings", out var acEl) && acEl.ValueKind == JsonValueKind.Array)
@@ -884,6 +925,56 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
         }
 
+        // Parse capabilityCoverageFindings (general-purpose flowchart/requirement vs adopted modules coverage check)
+        var coverageFindings = new List<AiCapabilityCoverageFinding>();
+        if (qg.TryGetProperty("capabilityCoverageFindings", out var covEl) && covEl.ValueKind == JsonValueKind.Array)
+        {
+            var seenCap = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in covEl.EnumerateArray().Take(20))
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var capName = GetStr(item, "capabilityName", "capability", "name");
+                if (string.IsNullOrWhiteSpace(capName) || !seenCap.Add(capName.Trim())) continue;
+                var rawSt = (GetStr(item, "coverageStatus", "status") ?? "Covered").Trim();
+                var st = rawSt switch
+                {
+                    "Covered" or "Partial" or "Missing" => rawSt,
+                    _ when rawSt.Contains("miss", StringComparison.OrdinalIgnoreCase) || rawSt.Contains("缺", StringComparison.Ordinal) || rawSt.Contains("遺漏", StringComparison.Ordinal) => "Missing",
+                    _ when rawSt.Contains("part", StringComparison.OrdinalIgnoreCase) || rawSt.Contains("部分", StringComparison.Ordinal) => "Partial",
+                    _ => "Covered"
+                };
+                var coveredBy = GetStrArray(item, "coveredByModules", "modules", "owners");
+                var reason = GetStr(item, "reason", "detail", "explanation") ?? (st == "Covered" ? "已由目前採納模組承接。" : "目前採納模組未明確涵蓋此核心能力。");
+                var isBlk = item.TryGetProperty("isBlocking", out var blk) && blk.ValueKind == JsonValueKind.True;
+                if (st == "Missing") isBlk = true;
+                if (st == "Covered") isBlk = false;
+                var srcEv = GetStr(item, "sourceEvidence", "source", "evidence") ?? "流程圖與需求規格";
+                coverageFindings.Add(new AiCapabilityCoverageFinding(
+                    Truncate(capName.Trim(), 160),
+                    Truncate(srcEv, 400),
+                    st,
+                    coveredBy,
+                    Truncate(reason, 800),
+                    isBlk));
+
+                // Ensure any blocking Missing/Partial capability produces a traceable MissingMandatorySpec gap -> NEEDS_REVISION!
+                if (isBlk && !specGaps.Any(g => g.IsBlocking && (g.Title.Contains(capName.Trim(), StringComparison.OrdinalIgnoreCase) || g.Category == "CapabilityCoverage" && g.BlockingReason.Contains(capName.Trim(), StringComparison.OrdinalIgnoreCase))))
+                {
+                    specGaps.Add(new AiSpecGapFinding(
+                        "CapabilityCoverage",
+                        "High",
+                        Truncate($"核心必要功能遺漏：{capName.Trim()}", 200),
+                        Truncate(reason, 800),
+                        Truncate($"請於步驟 3 恢復對應的候選模組，或明確將「{capName.Trim()}」的實作職責與 I/O 契約納入已採納模組中，再重新執行品質 Gate。", 800),
+                        Truncate(srcEv, 400),
+                        true)
+                    {
+                        EvidenceBasis = "MissingMandatorySpec"
+                    });
+                }
+            }
+        }
+
         // Programmatic verdict enforcement: NEVER allow PASS when real blocking gaps, high/critical overlaps, or OffTopic/Conflict exist,
         // and NEVER inflate pure non-blocking AiHypothesisOrRisk items into NEEDS_REVISION!
         var hasBlockingOverlap = overlaps.Any(o => o.Severity is "High" or "Critical" && o.OverlapType is "Duplicate" or "Overlap" or "BoundaryCrossover" or "CircularDependency");
@@ -953,7 +1044,10 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             consistency.ToArray(),
             specGaps.ToArray(),
             Truncate(reuseAssessment, 1500),
-            GetStrArray(qg, "engineerNextActions", "nextActions", "actions"));
+            GetStrArray(qg, "engineerNextActions", "nextActions", "actions"))
+        {
+            CapabilityCoverageFindings = coverageFindings.ToArray()
+        };
     }
 
     private static string EnforceHonestReuseWording(string text)
@@ -1003,6 +1097,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         string[] keepModules,
         List<AiModuleMergeSuggestion> merges,
         List<AiModuleSplitSuggestion> splits,
+        List<AiModuleHandoffMapping> handoffs,
         List<AiNormalizedModuleSpec> normalized,
         string unifiedRes,
         List<AiModuleOverlapFinding> overlaps)
@@ -1131,9 +1226,31 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
+        foreach (var hm in handoffs)
+        {
+            foreach (var target in hm.TargetModules)
+            {
+                if (!IsCoveredInNormalized(target))
+                {
+                    var added = new AiNormalizedModuleSpec(
+                        target.Trim(),
+                        string.IsNullOrWhiteSpace(hm.CoveredResponsibilities) ? $"承接原模組「{hm.SourceModuleName}」之核心能力" : hm.CoveredResponsibilities,
+                        "輸入／輸出契約待工程師確認。",
+                        "單向依賴（待工程師確認）",
+                        hm.Reason,
+                        "授權目錄未查得，待人工查證既有公司能力（不可假設不存在）。",
+                        "Internal");
+                    byName[added.Name] = added;
+                    deduped.Add(added);
+                    notes.Add($"自我一致性校正：功能承接目標「{added.Name}」原漏列於正規化清單，已自動補齊避免能力遺失。");
+                }
+            }
+        }
+
         return new AiModuleConsolidationPlan(validKeep, merges.ToArray(), splits.ToArray(), deduped.ToArray(), unifiedRes)
         {
-            ConsistencyNotes = notes.ToArray()
+            ConsistencyNotes = notes.ToArray(),
+            HandoffMappings = handoffs.ToArray()
         };
     }
 

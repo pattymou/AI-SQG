@@ -133,6 +133,21 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                 }
                 d=drafts.Read(s,p,i);
                 var aiCatalog=MergeQuestionCatalog(state.QuestionCatalog,edit.QuestionCatalogUpdates);
+                var nowUtc=DateTimeOffset.UtcNow;
+                var aiAdoptedNames=d.Proposals.Where(x=>aiIds.Contains(x.ProposalId)).Select(x=>x.Responsibility).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var aiDispUpdates=new List<ModuleDispositionRecord>();
+                foreach(var prop in d.Proposals.Where(x=>aiIds.Contains(x.ProposalId)))
+                    aiDispUpdates.Add(new(prop.ProposalId,prop.Responsibility,"Adopted","AiSuggested",[],"由本次 DGX AI 分析建議並採納",nowUtc));
+                foreach(var prevId in state.ProposalIds.Where(id=>!aiIds.Contains(id))) {
+                    var prev=d.Proposals.FirstOrDefault(x=>x.ProposalId==prevId);
+                    if(prev is null) continue;
+                    if(aiAdoptedNames.Contains(prev.Responsibility))
+                        aiDispUpdates.Add(new(prev.ProposalId,prev.Responsibility,"Superseded","Replaced",[prev.Responsibility],"由本次 DGX AI 建議之同名新版模組取代",nowUtc));
+                    else
+                        aiDispUpdates.Add(new(prev.ProposalId,prev.Responsibility,"CandidatePending","PendingReview",[],"新版 AI 模組建議未涵蓋此原模組，且尚無明確合併／拆分承接對應；保留於畫面「候選待決」供工程師決定恢復勾選或明確拒絕",nowUtc));
+                }
+                var aiMergedDisp=MergeDispositions(state.ModuleDispositions,aiDispUpdates);
+                var aiOrigSnap=seedList.Length>0 ? seedList.Select(x=>x.Responsibility).Distinct(StringComparer.OrdinalIgnoreCase).ToArray() : state.OriginalAiModuleSnapshot;
                 state=state with{
                     DesignText=edit.DesignText,
                     ProposalIds=aiIds,
@@ -147,7 +162,9 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                     HasVisualFlowchart=edit.HasVisualFlowchart,
                     FlowchartVisualStatus=edit.FlowchartVisualStatus,
                     QuestionCatalog=aiCatalog,
-                    QualityGateCurrent=false
+                    QualityGateCurrent=false,
+                    ModuleDispositions=aiMergedDisp,
+                    OriginalAiModuleSnapshot=aiOrigSnap
                 };break;
             case "record-quality-gate":
                 state=state with{
@@ -177,13 +194,37 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                 }
                 d=drafts.Read(s,p,i);
                 var finalNormIds=normIds.Distinct().ToArray();
+                var consNow=DateTimeOffset.UtcNow;
+                var consDispUpdates=new List<ModuleDispositionRecord>();
+                if(edit.ModuleDispositionUpdates is {Length:>0}) {
+                    foreach(var upd in edit.ModuleDispositionUpdates) {
+                        if(upd.Status=="Adopted" && !finalNormIds.Contains(upd.ProposalId)) {
+                            var targetName=upd.TargetModuleNames.Length>0 ? upd.TargetModuleNames : [upd.ModuleName];
+                            consDispUpdates.Add(upd with{Status="Superseded",Action="Replaced",TargetModuleNames=targetName,Reason=$"由本次正規化更新契約後之同名模組承接（{upd.Reason}）"});
+                        } else {
+                            consDispUpdates.Add(upd);
+                        }
+                    }
+                }
+                var handledIds=consDispUpdates.Select(x=>x.ProposalId).ToHashSet();
+                foreach(var prop in d.Proposals.Where(x=>finalNormIds.Contains(x.ProposalId)))
+                    consDispUpdates.Add(new(prop.ProposalId,prop.Responsibility,"Adopted","Kept",[],"採納 AI 模組化正規化方案納入本版有效模組",consNow));
+                foreach(var prevId in state.ProposalIds.Where(id=>!finalNormIds.Contains(id) && !handledIds.Contains(id))) {
+                    var prev=d.Proposals.FirstOrDefault(x=>x.ProposalId==prevId);
+                    if(prev is null) continue;
+                    consDispUpdates.Add(new(prev.ProposalId,prev.Responsibility,"CandidatePending","PendingReview",[],"AI 正規化方案未明確列出此原模組的功能承接對應；保留為「候選待決」直接顯示供工程師確認恢復或拒絕",consNow));
+                }
+                var consMergedDisp=MergeDispositions(state.ModuleDispositions,consDispUpdates);
+                var consOrigSnap=edit.OriginalAiModuleSnapshotUpdate is {Length:>0} ? edit.OriginalAiModuleSnapshotUpdate : (state.OriginalAiModuleSnapshot.Length>0 ? state.OriginalAiModuleSnapshot : d.Proposals.Where(x=>state.ProposalIds.Contains(x.ProposalId)).Select(x=>x.Responsibility).Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
                 state=state with{
                     ProposalIds=finalNormIds,
                     ProposalDigest=ProposalDigest(d,finalNormIds),
                     Confirmed=false,
                     ConfirmedBy=null,
                     QualityGateCurrent=false,
-                    QualityGateDecisionNote=edit.QualityGateDecisionNote ?? $"工程師已於 {DateTimeOffset.UtcNow:O} 採納 AI 模組化合併建議（共 {finalNormIds.Length} 個正規化模組）。"
+                    QualityGateDecisionNote=edit.QualityGateDecisionNote ?? $"工程師已於 {DateTimeOffset.UtcNow:O} 採納 AI 模組化合併建議（共 {finalNormIds.Length} 個正規化模組）。",
+                    ModuleDispositions=consMergedDisp,
+                    OriginalAiModuleSnapshot=consOrigSnap
                 };break;
             case "replace-proposal":
                 if(edit.ReplaceProposalId is null || edit.ReplacementModule is null)
@@ -191,11 +232,18 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                 var rep=edit.ReplacementModule;
                 var repCls=rep.Classification=="SharedCandidate"?"SharedCandidate":"Internal";
                 var beforeIds=d.Proposals.Select(x=>x.ProposalId).ToHashSet();
+                var oldProp=d.Proposals.FirstOrDefault(x=>x.ProposalId==edit.ReplaceProposalId.Value);
                 drafts.AddProposal(s,p,i,rep.Responsibility,rep.InterfaceContract,rep.ChangeReason,rep.ReusePotential,rep.NoSplitRationale,repCls);
                 d=drafts.Read(s,p,i);
                 var createdId=d.Proposals.First(x=>!beforeIds.Contains(x.ProposalId)).ProposalId;
                 var nextIds=state.ProposalIds.Where(id=>id!=edit.ReplaceProposalId.Value).Append(createdId).Distinct().ToArray();
-                state=state with{ProposalIds=nextIds,ProposalDigest=ProposalDigest(d,nextIds),Confirmed=false,ConfirmedBy=null,QualityGateCurrent=false};break;
+                var repNow=DateTimeOffset.UtcNow;
+                var repDisp=new List<ModuleDispositionRecord>{
+                    new(createdId,rep.Responsibility,"Adopted","EngineerAdopted",[],"工程師手動編修建立新版模組",repNow)
+                };
+                if(oldProp is not null)
+                    repDisp.Add(new(oldProp.ProposalId,oldProp.Responsibility,"Superseded","Replaced",[rep.Responsibility],"工程師手動編修替換為新版模組定義",repNow));
+                state=state with{ProposalIds=nextIds,ProposalDigest=ProposalDigest(d,nextIds),Confirmed=false,ConfirmedBy=null,QualityGateCurrent=false,ModuleDispositions=MergeDispositions(state.ModuleDispositions,repDisp)};break;
             case "draft":
                 // Explicit local non-AI fallback draft only (never claims AI analysis completed).
                 if(edit.Answers?.Count>0 || edit.DocumentNotes?.Count>0){Edit(s,p,i,edit with{Action="answers"});state=Read(s,p,i);}
@@ -218,7 +266,22 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                 if(string.IsNullOrWhiteSpace(edit.DesignText) || edit.DesignText.Length is <30 or >50000)throw new ArgumentException("請保存30～50000字的設計依據。");
                 var selected=edit.ProposalIds??state.ProposalIds;if(selected.Length==0 || selected.Distinct().Count()!=selected.Length || selected.Any(id=>!d.Proposals.Any(x=>x.ProposalId==id)))throw new ArgumentException("請選擇本案至少一份模組草案。");
                 var designChanged=edit.DesignText!=state.DesignText || !selected.Order().SequenceEqual(state.ProposalIds.Order());
-                state=state with{DesignText=edit.DesignText,ProposalIds=selected,ProposalDigest=ProposalDigest(d,selected),Confirmed=false,ConfirmedBy=null,QualityGateCurrent=designChanged?false:state.QualityGateCurrent};break;
+                var saveNow=DateTimeOffset.UtcNow;
+                var saveDispUpdates=new List<ModuleDispositionRecord>();
+                var prevSet=state.ProposalIds.ToHashSet();
+                var nextSet=selected.ToHashSet();
+                foreach(var addedId in selected.Where(id=>!prevSet.Contains(id))) {
+                    var prop=d.Proposals.FirstOrDefault(x=>x.ProposalId==addedId);
+                    if(prop is not null)
+                        saveDispUpdates.Add(new(prop.ProposalId,prop.Responsibility,"Adopted","EngineerAdopted",[],"工程師於步驟 3 手動勾選採納納入本版設計",saveNow));
+                }
+                foreach(var removedId in state.ProposalIds.Where(id=>!nextSet.Contains(id))) {
+                    var prop=d.Proposals.FirstOrDefault(x=>x.ProposalId==removedId);
+                    if(prop is not null)
+                        saveDispUpdates.Add(new(prop.ProposalId,prop.Responsibility,"Rejected","EngineerRejected",[],"工程師於步驟 3 明確取消勾選，不納入本版設計",saveNow));
+                }
+                var saveMergedDisp=saveDispUpdates.Count>0 ? MergeDispositions(state.ModuleDispositions,saveDispUpdates) : state.ModuleDispositions;
+                state=state with{DesignText=edit.DesignText,ProposalIds=selected,ProposalDigest=ProposalDigest(d,selected),Confirmed=false,ConfirmedBy=null,QualityGateCurrent=designChanged?false:state.QualityGateCurrent,ModuleDispositions=saveMergedDisp};break;
             case "ack-engineering":
                 if(!edit.Confirm || !state.ReadCompleted || state.DesignText.Length<30 || state.ProposalIds.Length==0 || ProposalDigest(d,state.ProposalIds)!=state.ProposalDigest)
                     throw new ArgumentException("請先讀取文件並保存設計與分工，再確認包含未驗證事項的開發規格。這不是公司品質核准。");
@@ -240,6 +303,13 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
         var id=Guid.NewGuid();var bytes=JsonSerializer.SerializeToUtf8Bytes(state);var key=store.Put(p,i,id,".json",bytes);
         DesignDrafts.AddArtifact(s,new(new(p),id,i,1,ArtifactKind.AiOutput,ArtifactOrigin.Imported,Author,Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)),new("phase1-dev",key)));
         s.Query("SELECT governance.record_dev_event($1::uuid,'DesignPreparationSaved',$2::uuid,$3)",p.ToString(),i.ToString(),Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)));
+    }
+    private static ModuleDispositionRecord[] MergeDispositions(ModuleDispositionRecord[] existing,IEnumerable<ModuleDispositionRecord> updates)
+    {
+        var map=new Dictionary<Guid,ModuleDispositionRecord>();
+        foreach(var item in existing) map[item.ProposalId]=item;
+        foreach(var item in updates) map[item.ProposalId]=item;
+        return map.Values.OrderBy(x=>x.ModuleName,StringComparer.Ordinal).ThenBy(x=>x.ProposalId).ToArray();
     }
     private static Dictionary<string,SavedQuestionMetadata> MergeQuestionCatalog(Dictionary<string,SavedQuestionMetadata>? existing,Dictionary<string,SavedQuestionMetadata>? updates) {
         var merged=existing is null ? new Dictionary<string,SavedQuestionMetadata>(StringComparer.Ordinal) : new Dictionary<string,SavedQuestionMetadata>(existing,StringComparer.Ordinal);
