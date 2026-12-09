@@ -826,6 +826,40 @@
                         <span class="badge @verdictTone">@verdictLabel</span>
                     </div>
 
+                    @{
+                        var currentScope = DesignMaturityGateEvaluator.NormalizeScope(State.DesignScope);
+                        var scopeHint = DesignMaturityGateEvaluator.DetectRequirementIntegrationHint(View.Draft.Text);
+                    }
+                    <div class="banner @(currentScope == DesignMaturityGateEvaluator.ScopeUnconfirmed ? "amber" : "info") mb-14" id="design-scope-panel">
+                        <strong>本版開發範圍：@DesignMaturityGateEvaluator.FormatScopeLabel(currentScope)</strong>
+                        @if (scopeHint.MentionsExternalIntegration)
+                        {
+                            <p class="mt-6 mb-6">@scopeHint.Summary</p>
+                        }
+                        else
+                        {
+                            <p class="mt-6 mb-6">開發範圍將寫入版本化權威快照，於品質 Gate、模組採納、步驟 4 封存與設計文件匯出全程一致使用；切換範圍將使舊品質 Gate 立即失效。</p>
+                        }
+                        @if (Mutable)
+                        {
+                            <form method="post" action="/work-actions/set-design-scope" class="mt-6">
+                                <AntiforgeryToken />
+                                <ContextFields Case="View" />
+                                <div class="flex-row" style="gap:16px;flex-wrap:wrap;align-items:center;">
+                                    <label style="display:inline-flex;gap:6px;align-items:center;cursor:pointer;">
+                                        <input type="radio" name="designScope" value="@DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals" checked="@(currentScope == DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals)" required />
+                                        <span><strong>僅限核心開發，外部系統使用 Mock</strong>（須通過逐一 Port／Adapter 隔離驗證）</span>
+                                    </label>
+                                    <label style="display:inline-flex;gap:6px;align-items:center;cursor:pointer;">
+                                        <input type="radio" name="designScope" value="@DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired" checked="@(currentScope == DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired)" required />
+                                        <span><strong>包含真實外部系統整合</strong>（外部 API 未取得前依 Fail-Closed 阻擋封存）</span>
+                                    </label>
+                                    <button type="submit" class="secondary">確認開發範圍</button>
+                                </div>
+                            </form>
+                        }
+                    </div>
+
                     @if (Mutable)
                     {
                         <div class="flex-row mb-14">
@@ -881,8 +915,12 @@
                         var advisoryCount = advisoryOverlaps.Length + advisoryGaps.Length;
 
                         <div class="banner @verdictTone mb-14">
-                            <strong>判定摘要（@qg.Verdict）· 必須修正 @mustFixCount 項 · 待確認 @pendingCount 項 · 建議改善 @advisoryCount 項</strong>
+                            <strong>判定摘要（@qg.Verdict）· 開發範圍：@DesignMaturityGateEvaluator.FormatScopeLabel(qg.DesignScope) · 必須修正 @mustFixCount 項 · 待確認 @pendingCount 項 · 建議改善 @advisoryCount 項</strong>
                             <p class="mb-0">@qg.VerdictSummary</p>
+                            @if (!string.IsNullOrWhiteSpace(qg.MaturityScopeDisclosure))
+                            {
+                                <p class="mt-6 mb-0"><strong>成熟度範圍揭露：</strong>@qg.MaturityScopeDisclosure</p>
+                            }
                         </div>
 
                         @if (mustFixCount > 0)

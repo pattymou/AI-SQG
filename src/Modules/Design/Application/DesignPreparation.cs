@@ -265,7 +265,20 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                 if(state.ProposalIds.Length==0 && (edit.ProposalIds is null || edit.ProposalIds.Length==0))throw new ArgumentException("請先準備設計草案並選擇至少一個模組。");
                 if(string.IsNullOrWhiteSpace(edit.DesignText) || edit.DesignText.Length is <30 or >50000)throw new ArgumentException("請保存30～50000字的設計依據。");
                 var selected=edit.ProposalIds??state.ProposalIds;if(selected.Length==0 || selected.Distinct().Count()!=selected.Length || selected.Any(id=>!d.Proposals.Any(x=>x.ProposalId==id)))throw new ArgumentException("請選擇本案至少一份模組草案。");
-                var designChanged=edit.DesignText!=state.DesignText || !selected.Order().SequenceEqual(state.ProposalIds.Order());
+                var nextDesignScope=state.DesignScope;
+                var nextScopeBy=state.DesignScopeConfirmedBy;
+                var nextScopeAt=state.DesignScopeConfirmedAt;
+                var scopeChanged=false;
+                if(!string.IsNullOrWhiteSpace(edit.DesignScope)) {
+                    if(!DesignMaturityGateEvaluator.IsExplicitScope(edit.DesignScope))
+                        throw new ArgumentException("無效的開發範圍選項，請明確選擇「CoreWithMockableExternals」或「FullLiveIntegrationRequired」。");
+                    var normScope=DesignMaturityGateEvaluator.NormalizeScope(edit.DesignScope);
+                    scopeChanged=!string.Equals(normScope,state.DesignScope,StringComparison.Ordinal);
+                    nextDesignScope=normScope;
+                    nextScopeBy=actor.Subject;
+                    nextScopeAt=DateTimeOffset.UtcNow;
+                }
+                var designChanged=edit.DesignText!=state.DesignText || !selected.Order().SequenceEqual(state.ProposalIds.Order()) || scopeChanged;
                 var saveNow=DateTimeOffset.UtcNow;
                 var saveDispUpdates=new List<ModuleDispositionRecord>();
                 var prevSet=state.ProposalIds.ToHashSet();
@@ -281,12 +294,25 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                         saveDispUpdates.Add(new(prop.ProposalId,prop.Responsibility,"Rejected","EngineerRejected",[],"工程師於步驟 3 明確取消勾選，不納入本版設計",saveNow));
                 }
                 var saveMergedDisp=saveDispUpdates.Count>0 ? MergeDispositions(state.ModuleDispositions,saveDispUpdates) : state.ModuleDispositions;
-                state=state with{DesignText=edit.DesignText,ProposalIds=selected,ProposalDigest=ProposalDigest(d,selected),Confirmed=false,ConfirmedBy=null,QualityGateCurrent=designChanged?false:state.QualityGateCurrent,ModuleDispositions=saveMergedDisp};break;
+                state=state with{DesignText=edit.DesignText,ProposalIds=selected,ProposalDigest=ProposalDigest(d,selected),Confirmed=false,ConfirmedBy=null,QualityGateCurrent=designChanged?false:state.QualityGateCurrent,ModuleDispositions=saveMergedDisp,DesignScope=nextDesignScope,DesignScopeConfirmedBy=nextScopeBy,DesignScopeConfirmedAt=nextScopeAt};break;
+            case "set-design-scope":
+                if(!DesignMaturityGateEvaluator.IsExplicitScope(edit.DesignScope))
+                    throw new ArgumentException("請明確選擇本版開發範圍：「僅限核心開發，外部系統使用 Mock」或「包含真實外部系統整合」。");
+                var confirmedScope=DesignMaturityGateEvaluator.NormalizeScope(edit.DesignScope);
+                var scopeDiff=!string.Equals(confirmedScope,state.DesignScope,StringComparison.Ordinal);
+                state=state with{
+                    DesignScope=confirmedScope,
+                    DesignScopeConfirmedBy=actor.Subject,
+                    DesignScopeConfirmedAt=DateTimeOffset.UtcNow,
+                    Confirmed=false,
+                    ConfirmedBy=null,
+                    QualityGateCurrent=scopeDiff ? false : state.QualityGateCurrent
+                };break;
             case "ack-engineering":
                 if(!edit.Confirm || !state.ReadCompleted || state.DesignText.Length<30 || state.ProposalIds.Length==0 || ProposalDigest(d,state.ProposalIds)!=state.ProposalDigest)
                     throw new ArgumentException("請先讀取文件並保存設計與分工，再確認包含未驗證事項的開發規格。這不是公司品質核准。");
                 var decisionNote=string.IsNullOrWhiteSpace(edit.QualityGateDecisionNote)?state.QualityGateDecisionNote:(string.IsNullOrWhiteSpace(state.QualityGateDecisionNote)?edit.QualityGateDecisionNote:state.QualityGateDecisionNote+"；"+edit.QualityGateDecisionNote);
-                state=state with{EngineerAcknowledgedBy=actor.Subject,EngineerAcknowledgedAt=DateTimeOffset.UtcNow,Confirmed=false,ConfirmedBy=null,QualityGateDecisionNote=decisionNote};break;
+                state=state with{EngineerAcknowledgedBy=actor.Subject,EngineerAcknowledgedAt=DateTimeOffset.UtcNow,Confirmed=false,ConfirmedBy=null,QualityGateDecisionNote=decisionNote,QualityGateVerdict=edit.QualityGateVerdict??state.QualityGateVerdict,QualityGateInputDigest=edit.QualityGateInputDigest??state.QualityGateInputDigest,QualityGateArtifactKey=edit.QualityGateArtifactKey??state.QualityGateArtifactKey,QualityGateCurrent=edit.QualityGateCurrent||state.QualityGateCurrent};break;
             case "confirm":
                 if(state.ApprovalBlockers.Length>0)throw new ArgumentException("初步草案已可查看；正式送審前仍需處理："+string.Join('；',state.ApprovalBlockers));
                 if(!edit.Confirm || state.Step!=3 || state.DesignText.Length<30 || state.ProposalIds.Length==0 || state.Questions.Length>0 || state.Documents.Any(x=>x.Status!="ReadSuccess"&&string.IsNullOrWhiteSpace(x.HumanSummary)) || ProposalDigest(d,state.ProposalIds)!=state.ProposalDigest)throw new ArgumentException("請完成文件確認、必要問題與設計草案後，明確確認此為待人工審核設計。");

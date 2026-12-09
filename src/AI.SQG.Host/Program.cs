@@ -360,9 +360,12 @@ app.MapPost("/work-actions/{operation}",async(string operation,HttpContext c,Dev
             PreparationEdit? pendingEdit=inlineAnswers.Count>0 || inlineNotes.Count>0 ? new PreparationEdit("answers",inlineAnswers,inlineNotes) : null;
             await gate.RunAiDesignAnalysisAsync(p,i,c.RequestAborted,applyToDraft:!Yes("keepDraft"),stayOnStep2:Yes("stayStep2"),pendingAnswers:pendingEdit);
             c.Items.Remove("AiActionFailed");break;
+        case "set-design-scope":
+            gate.PrepareStep(p,i,expected,new PreparationEdit("set-design-scope"){DesignScope=V("designScope")});break;
         case "quality-gate":
             c.Items["AiActionFailed"]=true;
-            await gate.RunDesignQualityGateAsync(p,i,c.RequestAborted);
+            var postedScope=string.IsNullOrWhiteSpace(V("designScope"))?null:V("designScope");
+            await gate.RunDesignQualityGateAsync(p,i,c.RequestAborted,postedScope);
             c.Items.Remove("AiActionFailed");break;
         case "adopt-consolidation":
             gate.AdoptQualityGateConsolidation(p,i,expected);break;

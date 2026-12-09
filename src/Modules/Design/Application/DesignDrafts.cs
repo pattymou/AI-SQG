@@ -424,6 +424,10 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
         }
         if(qg is not null) {
             sb.AppendLine("### AI 設計品質 Gate 與模組化審查摘要");
+            if(!string.IsNullOrWhiteSpace(preparation?.DesignScope)) {
+                var scopeTime=preparation.DesignScopeConfirmedAt is not null ? $"（確認時間：{preparation.DesignScopeConfirmedAt.Value:yyyy-MM-dd HH:mm} UTC）" : "";
+                sb.AppendLine($"- **已確認開發範圍**：{DesignMaturityGateEvaluator.FormatScopeLabel(preparation.DesignScope)}（`{preparation.DesignScope}`）{scopeTime}");
+            }
             sb.AppendLine($"- **品質 Gate 判定**：`{qg.Verdict}` — {qg.VerdictSummary}");
             if(!string.IsNullOrWhiteSpace(qg.MaturityScopeDisclosure))
                 sb.AppendLine($"- **成熟度範圍揭露**：{qg.MaturityScopeDisclosure}");
@@ -437,8 +441,11 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             if(!string.IsNullOrWhiteSpace(preparation?.QualityGateDecisionNote))
                 sb.AppendLine($"- **工程師決策紀錄**：{preparation.QualityGateDecisionNote}");
             sb.AppendLine();
-        } else if(!string.IsNullOrWhiteSpace(preparation?.QualityGateDecisionNote)) {
-            sb.AppendLine($"- **工程師模組化決策紀錄**：{preparation.QualityGateDecisionNote}");
+        } else if(!string.IsNullOrWhiteSpace(preparation?.QualityGateDecisionNote) || !string.IsNullOrWhiteSpace(preparation?.DesignScope)) {
+            if(!string.IsNullOrWhiteSpace(preparation?.DesignScope))
+                sb.AppendLine($"- **已確認開發範圍**：{DesignMaturityGateEvaluator.FormatScopeLabel(preparation.DesignScope)}（`{preparation.DesignScope}`）");
+            if(!string.IsNullOrWhiteSpace(preparation?.QualityGateDecisionNote))
+                sb.AppendLine($"- **工程師模組化決策紀錄**：{preparation.QualityGateDecisionNote}");
             sb.AppendLine();
         }
         if(bp?.CapabilityMappings is {Length:>0}) {

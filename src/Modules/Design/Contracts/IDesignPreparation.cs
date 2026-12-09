@@ -32,6 +32,9 @@ public sealed record PreparationState(string SchemaVersion,string InputDigest,Da
     public string? QualityGateDecisionNote {get;init;}
     public ModuleDispositionRecord[] ModuleDispositions {get;init;}=[];
     public string[] OriginalAiModuleSnapshot {get;init;}=[];
+    public string? DesignScope {get;init;}
+    public string? DesignScopeConfirmedBy {get;init;}
+    public DateTimeOffset? DesignScopeConfirmedAt {get;init;}
 }
 public sealed record PreparationEdit(string Action,Dictionary<string,string>? Answers=null,Dictionary<string,string>? DocumentNotes=null,string? DesignText=null,Guid[]? ProposalIds=null,bool Confirm=false,int? Step=null,string[]? ReviewedDocuments=null)
 {
@@ -54,6 +57,7 @@ public sealed record PreparationEdit(string Action,Dictionary<string,string>? An
     public string? QualityGateDecisionNote {get;init;}
     public ModuleDispositionRecord[]? ModuleDispositionUpdates {get;init;}
     public string[]? OriginalAiModuleSnapshotUpdate {get;init;}
+    public string? DesignScope {get;init;}
 }
 public interface IDesignPreparation
 {

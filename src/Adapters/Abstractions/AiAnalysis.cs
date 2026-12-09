@@ -280,6 +280,7 @@ public sealed record AiSpecGapFinding(
     public string EvidenceBasis {get;init;}="MissingMandatorySpec";
     public bool HasPortAdapterIsolation {get;init;}
     public bool InvolvesUndefinedSafetyControl {get;init;}
+    public string? IsolationVerificationNote {get;init;}
 }
 
 public sealed record AiDesignQualityReport(
@@ -309,15 +310,54 @@ public sealed record DesignMaturityEvaluation(
 
 // Pure deterministic maturity verdict policy (Rules A, B, C, D, E):
 // LLM supplies structured findings & evidence; final blocking/verdict rules are enforced deterministically here.
+public sealed record RequirementIntegrationHint(bool MentionsExternalIntegration, bool ExplicitlyDemandsLiveIntegration, string Summary);
+
 public static class DesignMaturityGateEvaluator
 {
+    public const string ScopeUnconfirmed = "Unconfirmed";
     public const string ScopeCoreWithMockableExternals = "CoreWithMockableExternals";
     public const string ScopeFullLiveIntegrationRequired = "FullLiveIntegrationRequired";
 
-    public static string NormalizeScope(string? scope) =>
-        string.Equals(scope?.Trim(), ScopeFullLiveIntegrationRequired, StringComparison.OrdinalIgnoreCase)
-            ? ScopeFullLiveIntegrationRequired
-            : ScopeCoreWithMockableExternals;
+    public static bool IsExplicitScope(string? scope) =>
+        string.Equals(scope?.Trim(), ScopeCoreWithMockableExternals, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(scope?.Trim(), ScopeFullLiveIntegrationRequired, StringComparison.OrdinalIgnoreCase);
+
+    public static string NormalizeScope(string? scope)
+    {
+        var s = (scope ?? "").Trim();
+        if (string.Equals(s, ScopeFullLiveIntegrationRequired, StringComparison.OrdinalIgnoreCase))
+            return ScopeFullLiveIntegrationRequired;
+        if (string.Equals(s, ScopeCoreWithMockableExternals, StringComparison.OrdinalIgnoreCase))
+            return ScopeCoreWithMockableExternals;
+        return ScopeUnconfirmed;
+    }
+
+    public static string FormatScopeLabel(string? scope) => NormalizeScope(scope) switch
+    {
+        ScopeCoreWithMockableExternals => "僅限核心開發，外部系統使用 Mock",
+        ScopeFullLiveIntegrationRequired => "包含真實外部系統整合",
+        _ => "尚未確認開發範圍"
+    };
+
+    public static RequirementIntegrationHint DetectRequirementIntegrationHint(string? requirementText)
+    {
+        var text = requirementText ?? "";
+        if (string.IsNullOrWhiteSpace(text))
+            return new(false, false, "");
+
+        string[] liveSignals = ["真實整合", "實際整合", "正式串接", "上線整合", "實體設備控制", "真實外部系統", "實際呼叫", "即時串接", "live integration", "production api"];
+        string[] externalSignals = ["外部系統", "外部 API", "外部服務", "第三方", "閘道", "控制器", "REST API", "Webhook", "串接", "硬體", "設備", "external api", "gateway"];
+
+        var explicitlyLive = liveSignals.Any(k => text.Contains(k, StringComparison.OrdinalIgnoreCase));
+        var mentionsExt = explicitlyLive || externalSignals.Any(k => text.Contains(k, StringComparison.OrdinalIgnoreCase));
+        if (!mentionsExt)
+            return new(false, false, "");
+
+        var summary = explicitlyLive
+            ? "原始需求明確提及真實外部系統／設備整合，請工程師核對本版設計範圍，系統不會自行將真實整合需求降級為 Mock。"
+            : "原始需求提及外部系統、API 或設備互動，請工程師於步驟 3 明確確認本版屬於「僅限核心開發（外部使用 Mock）」或「包含真實外部系統整合」，未確認前不會默默以 Mock 放行。";
+        return new(true, explicitlyLive, summary);
+    }
 
     public static DesignMaturityEvaluation Evaluate(
         string? designScope,
@@ -349,18 +389,18 @@ public static class DesignMaturityGateEvaluator
                 isBlocking = false;
                 if (sev is "Critical" or "High") sev = "Medium";
             }
-            // Rule A vs Rule C: External API details unverified
+            // Rule A vs Rule C vs Unconfirmed Scope: External API details unverified
             else if (basis == "ExternalSpecPending")
             {
-                if (scope == ScopeFullLiveIntegrationRequired || !g.HasPortAdapterIsolation)
+                if (scope == ScopeUnconfirmed || scope == ScopeFullLiveIntegrationRequired || !g.HasPortAdapterIsolation)
                 {
-                    // Rule C: Scope demands live integration now OR lacks Port/Adapter isolation -> BLOCK!
+                    // Fail-Closed: Unconfirmed scope NEVER silently defaults to Mock; FullLiveIntegrationRequired or failed per-dependency isolation ALWAYS blocks!
                     isBlocking = true;
                     if (sev is "Low" or "Medium") sev = "High";
                 }
                 else
                 {
-                    // Rule A: Core design has explicit Port/Adapter isolation + Mockable contract -> non-blocking REVIEW_REQUIRED with explicit disclosure!
+                    // Rule A: Engineer explicitly confirmed CoreWithMockableExternals AND strict per-dependency Port/Adapter isolation verified!
                     isBlocking = false;
                     hasExternalPendingMockable = true;
                     if (sev is "Critical" or "High") sev = "Medium";
@@ -418,10 +458,17 @@ public static class DesignMaturityGateEvaluator
         if (hasVerifiedBlocker)
         {
             verdict = "NEEDS_REVISION";
-            if (scope == ScopeFullLiveIntegrationRequired && blockingGaps.Any(g => g.EvidenceBasis == "ExternalSpecPending"))
+            if (scope == ScopeUnconfirmed && blockingGaps.Any(g => g.EvidenceBasis == "ExternalSpecPending"))
+            {
+                AddReason("開發範圍尚未確認（Unconfirmed）— 本案存在待查證之外部系統規格，不得默默以 Mock 範圍放行；請於步驟 3 明確選擇「僅限核心開發（外部使用 Mock）」或「包含真實外部系統整合」後重新檢查。");
+                disclosure = "本案存在待查證之外部系統規格，但工程師尚未於步驟 3 明確確認開發範圍；依 Fail-Closed 原則不得默默降級為 Mock 放行，請先確認開發範圍後重檢。";
+            }
+            else if (scope == ScopeFullLiveIntegrationRequired && blockingGaps.Any(g => g.EvidenceBasis == "ExternalSpecPending"))
                 disclosure = "本案設計範圍要求完成實際外部系統／設備整合，必要外部 API 契約尚未取得，依 Fail-Closed 原則維持 NEEDS_REVISION，不得假裝整合已就緒。";
             else if (blockingGaps.Any(g => g.InvolvesUndefinedSafetyControl))
                 disclosure = "偵測到安全、門禁或實體設備控制等高風險操作之安全行為／必要規格未定義，已阻擋受影響範圍之封存。";
+            else if (blockingGaps.Any(g => g.EvidenceBasis == "ExternalSpecPending" && !g.HasPortAdapterIsolation))
+                disclosure = "待查證之外部依賴未通過逐一 Port／Adapter 隔離驗證（缺少對應有效 Adapter、抽象 Port、Mock 契約，或上層仍直接相依具體 Adapter），依 Fail-Closed 原則維持 NEEDS_REVISION。";
         }
         else
         {

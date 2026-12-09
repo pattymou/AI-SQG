@@ -966,21 +966,172 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         // Extract authoritative Quality Gate input ONCE upfront (Fail-Closed!) so both specGaps and coverageFindings use exact deterministic evidence.
         var gateInput = ExtractQualityGateInputEvidence(request, store);
 
-        bool HasActivePortAdapterIsolationForExternalGap()
+        (bool IsIsolated, string Diagnostic) VerifyPerDependencyPortAdapterIsolation(
+            string gapTitle, string gapReason, string gapEvidenceSource, bool safetyGap)
         {
-            var hasAnyActiveAdapter = gateInput.SelectedByName.Values.Any(m =>
-                m.ResponsibilityAndDependencies.Contains("角色：ExternalAdapter", StringComparison.OrdinalIgnoreCase) ||
-                m.Name.Contains("Adapter", StringComparison.OrdinalIgnoreCase));
+            // 6. High-risk undefined safety behavior NEVER passes isolation!
+            if (safetyGap)
+                return (false, "涉及尚未定義的高風險實體安全行為，不得以 Port/Adapter 放行。");
 
-            if (gateInput.SharedInterfaces.Count > 0)
+            if (gateInput.SelectedByName.Count == 0)
+                return (false, "目前無任何有效採納模組，無法證明外部依賴隔離。");
+
+            // 1. Identify specific target external dependency tokens (strip generic noise words)
+            var rawGapText = $"{gapTitle} {gapReason} {gapEvidenceSource}";
+            string[] noiseWords =
+            [
+                "api", "rest", "http", "https", "json", "sdk", "spec", "mock", "port", "adapter", "gateway",
+                "service", "system", "module", "client", "interface", "contract", "error", "code", "field",
+                "token", "jwt", "auth", "external", "vendor", "pending", "missing", "detail", "details",
+                "規格", "詳細", "外部", "系統", "介面", "契約", "欄位", "錯誤碼", "認證", "驗證", "方式",
+                "尚未取得", "待查證", "待確認", "缺少", "缺失", "模組", "功能", "服務", "需求", "流程圖",
+                "透過", "隔離", "核心", "開發", "已透過", "可先以", "具體", "明確", "串接", "回傳", "請求",
+                "參數", "文件", "部門", "企業", "公司", "整合", "技術", "尚未", "提供", "未定義", "未取得"
+            ];
+            var noiseSet = new HashSet<string>(noiseWords, StringComparer.OrdinalIgnoreCase);
+
+            static HashSet<string> ExtractSpecificTokens(string text, HashSet<string> noise)
             {
-                if (gateInput.SharedInterfaces.Any(sif => sif.ConcreteAdapters.Any(a => gateInput.SelectedByName.ContainsKey(a.Trim()))))
-                    return true;
-                if (hasAnyActiveAdapter && gateInput.SharedInterfaces.Any(sif =>
-                    gateInput.SelectedByName.Values.Any(m => m.ResponsibilityAndDependencies.Contains(sif.InterfaceName, StringComparison.OrdinalIgnoreCase))))
-                    return true;
+                var tokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                // Extract ASCII identifiers / CamelCase words (split CamelCase too)
+                foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(text, @"[A-Za-z][A-Za-z0-9_]{1,}"))
+                {
+                    var w = m.Value;
+                    if (w.Length >= 3 && !noise.Contains(w)) tokens.Add(w);
+                    foreach (var part in System.Text.RegularExpressions.Regex.Split(w, @"(?<!^)(?=[A-Z])|_"))
+                    {
+                        if (part.Length >= 3 && !noise.Contains(part)) tokens.Add(part);
+                    }
+                }
+                // Extract CJK contiguous segments and 2-char bigrams (skip generic noise words)
+                foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(text, @"[一-鿿]{2,}"))
+                {
+                    var seg = m.Value;
+                    foreach (var nw in noise)
+                    {
+                        if (nw.Length >= 2 && nw[0] >= 0x4e00)
+                            seg = seg.Replace(nw, " ", StringComparison.Ordinal);
+                    }
+                    foreach (var chunk in seg.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        if (chunk.Length < 2) continue;
+                        if (chunk.Length <= 4)
+                        {
+                            if (!noise.Contains(chunk)) tokens.Add(chunk);
+                        }
+                        else
+                        {
+                            for (var k = 0; k <= chunk.Length - 2; k++)
+                            {
+                                var bg = chunk.Substring(k, 2);
+                                if (!noise.Contains(bg)) tokens.Add(bg);
+                            }
+                        }
+                    }
+                }
+                return tokens;
             }
-            return hasAnyActiveAdapter && gateInput.SelectedByName.Values.Any(m => m.ResponsibilityAndDependencies.Contains("共用介面：", StringComparison.Ordinal));
+
+            var gapTokens = ExtractSpecificTokens(rawGapText, noiseSet);
+            var activeAdapters = gateInput.SelectedByName.Values
+                .Where(m =>
+                    m.Role.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) ||
+                    m.ResponsibilityAndDependencies.Contains("ExternalAdapter", StringComparison.OrdinalIgnoreCase) ||
+                    !string.IsNullOrWhiteSpace(m.DeclaredSharedInterface) ||
+                    m.Name.Contains("Adapter", StringComparison.OrdinalIgnoreCase) ||
+                    m.Name.Contains("Gateway", StringComparison.OrdinalIgnoreCase) ||
+                    gateInput.SharedInterfaces.Any(si => si.ConcreteAdapters.Contains(m.Name, StringComparer.OrdinalIgnoreCase)))
+                .ToArray();
+
+            if (activeAdapters.Length == 0)
+                return (false, "目前採納模組中無對應此外部依賴之有效 Adapter 模組。");
+
+            // 2. Match THIS specific external dependency to a SPECIFIC active Adapter (never accept an unrelated Adapter!)
+            var matchedCandidates = new List<(GateSelectedModuleEvidence Adapter, GateSharedInterfaceEvidence? Port, string PortName, int Score)>();
+            foreach (var adapter in activeAdapters)
+            {
+                var linkedPort = gateInput.SharedInterfaces.FirstOrDefault(si =>
+                    si.ConcreteAdapters.Any(a => a.Trim().Equals(adapter.Name, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrWhiteSpace(adapter.DeclaredSharedInterface) &&
+                     si.InterfaceName.Equals(adapter.DeclaredSharedInterface, StringComparison.OrdinalIgnoreCase)));
+
+                var portName = linkedPort?.InterfaceName ?? adapter.DeclaredSharedInterface;
+                var adapterSearchCorpus = string.Join(" ",
+                    adapter.Name,
+                    adapter.ResponsibilityAndDependencies,
+                    adapter.InterfaceContract,
+                    portName,
+                    linkedPort?.BusinessPurpose ?? "",
+                    linkedPort is null ? "" : string.Join(" ", linkedPort.UnverifiedCapabilities));
+
+                var score = 0;
+                // Direct explicit mention of Adapter name or Port name in the gap text
+                if (rawGapText.Contains(adapter.Name, StringComparison.OrdinalIgnoreCase)) score += 10;
+                if (!string.IsNullOrWhiteSpace(portName) && rawGapText.Contains(portName, StringComparison.OrdinalIgnoreCase)) score += 10;
+
+                // Specific domain/system token overlap between THIS gap and THIS adapter/port
+                var adapterTokens = ExtractSpecificTokens(adapterSearchCorpus, noiseSet);
+                var overlapCount = gapTokens.Count(t => adapterTokens.Contains(t));
+                score += overlapCount * 3;
+
+                // Also check RequiredCapabilities whose ExternalDependency matches both the gap and this adapter
+                foreach (var cap in gateInput.RequiredCapabilities)
+                {
+                    if (string.IsNullOrWhiteSpace(cap.ExternalDependency)) continue;
+                    var capTokens = ExtractSpecificTokens($"{cap.Name} {cap.ExternalDependency}", noiseSet);
+                    if (capTokens.Any(t => gapTokens.Contains(t)) && capTokens.Any(t => adapterTokens.Contains(t)))
+                        score += 4;
+                }
+
+                if (score > 0)
+                    matchedCandidates.Add((adapter, linkedPort, portName, score));
+            }
+
+            if (matchedCandidates.Count == 0)
+                return (false, $"找不到對應「{gapTitle}」的專屬有效 Adapter（系統內其他無關 Adapter 不可充當隔離證據）。");
+
+            var best = matchedCandidates.OrderByDescending(x => x.Score).First();
+
+            // 3. Verify that SPECIFIC Adapter implements an explicit abstract Port (SharedInterface)
+            if (string.IsNullOrWhiteSpace(best.PortName) || IsPlaceholderEvidence(best.PortName))
+                return (false, $"對應模組「{best.Adapter.Name}」未宣告實作明確的抽象 Port／SharedInterface，無法證明隔離。");
+
+            // 4. Verify upper-layer modules (Orchestrator / CoreImplementation) depend ONLY on the abstract Port, NOT directly on the concrete Adapter!
+            foreach (var upper in gateInput.SelectedByName.Values)
+            {
+                if (upper.Name.Equals(best.Adapter.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                var isUpperLayer = upper.Role.Equals("Orchestrator", StringComparison.OrdinalIgnoreCase) ||
+                                   upper.Role.Equals("CoreImplementation", StringComparison.OrdinalIgnoreCase) ||
+                                   upper.Name.Contains("Orchestrator", StringComparison.OrdinalIgnoreCase) ||
+                                   upper.Name.Contains("Coordinator", StringComparison.OrdinalIgnoreCase) ||
+                                   upper.Name.Contains("Core", StringComparison.OrdinalIgnoreCase) ||
+                                   !string.IsNullOrWhiteSpace(upper.DeclaredDependencies);
+                if (!isUpperLayer) continue;
+
+                var depText = string.IsNullOrWhiteSpace(upper.DeclaredDependencies)
+                    ? ExtractMetadataTag(upper.ResponsibilityAndDependencies, "相依關係")
+                    : upper.DeclaredDependencies;
+                if (string.IsNullOrWhiteSpace(depText)) continue;
+
+                var directlyCoupledToAdapter = System.Text.RegularExpressions.Regex.IsMatch(
+                    depText, $@"(?<![A-Za-z0-9_]){System.Text.RegularExpressions.Regex.Escape(best.Adapter.Name)}(?![A-Za-z0-9_])",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (directlyCoupledToAdapter)
+                    return (false, $"上層模組「{upper.Name}」直接相依具體 Adapter「{best.Adapter.Name}」而非抽象契約「{best.PortName}」，違反依賴反轉原則（Fail-Closed）。");
+            }
+
+            // 5. Verify a concrete Mockable contract exists (on SharedInterface.ContractOperations or Adapter.InterfaceContract)
+            var contractCandidate = !IsPlaceholderEvidence(best.Port?.ContractOperations)
+                ? best.Port!.ContractOperations
+                : best.Adapter.InterfaceContract;
+            var hasConcreteContract = !IsPlaceholderEvidence(contractCandidate) &&
+                                      contractCandidate.Length >= 10 &&
+                                      (contractCandidate.Contains('(') || contractCandidate.Contains("->") ||
+                                       contractCandidate.Contains(':') || contractCandidate.Contains("Result", StringComparison.OrdinalIgnoreCase));
+            if (!hasConcreteContract)
+                return (false, $"Port「{best.PortName}」／Adapter「{best.Adapter.Name}」缺少可供核心開發使用的具體 Mock 介面契約（目前契約為空或僅佔位描述）。");
+
+            return (true, $"已驗證隔離：外部依賴對應有效 Adapter「{best.Adapter.Name}」→ 抽象 Port「{best.PortName}」，具備具體可 Mock 契約且上層未直接耦合具體實作。");
         }
 
         bool IsExternalVendorSpecPendingGap(string category, string title, string reason, string evidenceSource)
@@ -1060,20 +1211,31 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     basis = "ExternalSpecPending";
                 }
 
-                var hasIsolation = basis == "ExternalSpecPending" && (HasActivePortAdapterIsolationForExternalGap() || (llmIsolated && gateInput.SelectedByName.Count > 0));
+                var hasIsolation = false;
+                string? isolationNote = null;
+                var effectiveReason = blockingReason ?? title!;
+                if (basis == "ExternalSpecPending")
+                {
+                    var (isoOk, isoDiag) = VerifyPerDependencyPortAdapterIsolation(cleanTitle, effectiveReason, evSource, safetyGap);
+                    hasIsolation = isoOk;
+                    isolationNote = isoDiag;
+                    if (!isoOk && !effectiveReason.Contains(isoDiag, StringComparison.Ordinal))
+                        effectiveReason = $"{effectiveReason}（隔離查證未通過：{isoDiag}）";
+                }
 
                 specGaps.Add(new AiSpecGapFinding(
                     category,
                     sev,
                     cleanTitle,
-                    Truncate(blockingReason ?? title!, 800),
+                    Truncate(effectiveReason, 800),
                     Truncate(GetStr(item, "concreteFix", "fix", "suggestedFix") ?? "請於設計說明或模組契約補充明確規格與驗收條件。", 800),
                     evSource,
                     isBlocking)
                 {
                     EvidenceBasis = basis,
                     HasPortAdapterIsolation = hasIsolation,
-                    InvolvesUndefinedSafetyControl = safetyGap
+                    InvolvesUndefinedSafetyControl = safetyGap,
+                    IsolationVerificationNote = isolationNote
                 });
             }
         }
@@ -2045,8 +2207,19 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         return (null, lastErr ?? "DGX AI 第二階段模組架構分析失敗。");
     }
 
-    private sealed record GateSelectedModuleEvidence(string Name, string InterfaceContract, string ResponsibilityAndDependencies);
-    private sealed record GateSharedInterfaceEvidence(string InterfaceName, string[] ConcreteAdapters, string[] UnverifiedCapabilities);
+    private sealed record GateSelectedModuleEvidence(
+        string Name,
+        string InterfaceContract,
+        string ResponsibilityAndDependencies,
+        string Role = "",
+        string DeclaredSharedInterface = "",
+        string DeclaredDependencies = "");
+    private sealed record GateSharedInterfaceEvidence(
+        string InterfaceName,
+        string[] ConcreteAdapters,
+        string[] UnverifiedCapabilities,
+        string ContractOperations = "",
+        string BusinessPurpose = "");
     private sealed record GateInputEvidence(
         bool HasSelectedModules,
         Dictionary<string, GateSelectedModuleEvidence> SelectedByName,
@@ -2093,12 +2266,29 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         return false;
     }
 
+    private static string ExtractMetadataTag(string text, string label)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        var marker = label + "：";
+        var idx = text.IndexOf(marker, StringComparison.Ordinal);
+        if (idx < 0)
+        {
+            marker = label + ":";
+            idx = text.IndexOf(marker, StringComparison.Ordinal);
+        }
+        if (idx < 0) return "";
+        var rest = text[(idx + marker.Length)..];
+        var sepIdx = rest.IndexOfAny(['｜', '|', '\n', '\r']);
+        var val = (sepIdx >= 0 ? rest[..sepIdx] : rest).Trim();
+        return val is "無" or "無（純內部邏輯）" or "none" or "N/A" ? "" : val;
+    }
+
     private static GateInputEvidence ExtractQualityGateInputEvidence(AiAnalysisRequest request, IArtifactStore store)
     {
         var selectedByName = new Dictionary<string, GateSelectedModuleEvidence>(StringComparer.OrdinalIgnoreCase);
         var reqCaps = new List<AiRequiredCapability>();
         var sharedIfs = new List<GateSharedInterfaceEvidence>();
-        var designScope = DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals;
+        var designScope = DesignMaturityGateEvaluator.ScopeUnconfirmed;
         var foundAuthoritative = false;
 
         foreach (var inp in request.Inputs)
@@ -2169,7 +2359,9 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                         sharedIfs.Add(new GateSharedInterfaceEvidence(
                             ifName,
                             GetStrArray(sif, "ConcreteAdapters", "concreteAdapters", "adapters"),
-                            GetStrArray(sif, "UnverifiedCapabilities", "unverifiedCapabilities")));
+                            GetStrArray(sif, "UnverifiedCapabilities", "unverifiedCapabilities"),
+                            GetStr(sif, "ContractOperations", "contractOperations", "contract") ?? "",
+                            GetStr(sif, "BusinessPurpose", "businessPurpose", "purpose") ?? ""));
                     }
                 }
                 foreach (var m in smEl.EnumerateArray())
@@ -2179,10 +2371,17 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     var name = (GetStr(m, "name") ?? "").Trim();
                     if (string.IsNullOrWhiteSpace(name))
                         throw new QualityGateEvidenceException("品質 Gate 權威輸入證據 selectedModules 包含缺少名稱之模組項目，結構不合法。");
+                    var rad = GetStr(m, "responsibilityAndDependencies") ?? "";
+                    var explicitRole = GetStr(m, "moduleRole", "role") ?? ExtractMetadataTag(rad, "角色");
+                    var explicitIf = GetStr(m, "sharedInterface") ?? ExtractMetadataTag(rad, "共用介面");
+                    var explicitDeps = GetStr(m, "dependencies") ?? ExtractMetadataTag(rad, "相依關係");
                     selectedByName[name] = new GateSelectedModuleEvidence(
                         name,
                         GetStr(m, "interfaceContract") ?? "",
-                        GetStr(m, "responsibilityAndDependencies") ?? "");
+                        rad,
+                        explicitRole,
+                        explicitIf,
+                        explicitDeps);
                 }
 
                 if (rootEl.TryGetProperty("requiredCapabilities", out var rcEl))

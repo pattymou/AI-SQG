@@ -69,7 +69,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         return map;
     }
 
-    private AiAnalysisRequest BuildDesignQualityGateRequest(IDataSession s,Guid p,Guid i,bool persistInput,string designScope="CoreWithMockableExternals")
+    private AiAnalysisRequest BuildDesignQualityGateRequest(IDataSession s,Guid p,Guid i,bool persistInput)
     {
         var draft=design.Read(s,p,i);
         var prep=preparation.Read(s,p,i);
@@ -146,7 +146,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
 
         var gatePayload=new{
             schemaVersion="ai-quality-gate-input/1.0",
-            designScope=DesignMaturityGateEvaluator.NormalizeScope(designScope),
+            designScope=DesignMaturityGateEvaluator.NormalizeScope(prep.DesignScope),
             requirementText=draft.Text,
             userAttachments=prep.Documents.Where(d=>!d.IsSystemGenerated).OrderBy(d=>d.Id).Select(d=>new{
                 fileName=d.FileName,version=d.Version,digest=d.Digest,status=d.Status,
@@ -322,7 +322,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         }).OrderByDescending(x=>x.Report.CapturedAt).First();
     }
 
-    public async Task<DesignQualityGateSnapshot> RunDesignQualityGateAsync(Guid p,Guid i,CancellationToken ct,string designScope="CoreWithMockableExternals")
+    public async Task<DesignQualityGateSnapshot> RunDesignQualityGateAsync(Guid p,Guid i,CancellationToken ct,string? designScope=null)
     {
         authorization.Require(actor,WorkspaceAction.AuthorDraft);
         if(!ai.Availability.Available || !ai.Availability.IsRealModel)
@@ -336,7 +336,15 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             var prep=preparation.Read(s,p,i);
             if(prep.ProposalIds.Length==0 || prep.DesignText.Length<30)
                 throw new InvalidOperationException("請先完成設計草稿與模組選擇，再執行設計品質 Gate 檢查。");
-            request=BuildDesignQualityGateRequest(s,p,i,persistInput:true,designScope:designScope);
+            if(!string.IsNullOrWhiteSpace(designScope))
+            {
+                if(!DesignMaturityGateEvaluator.IsExplicitScope(designScope))
+                    throw new ArgumentException("無效的開發範圍選項，請明確選擇「CoreWithMockableExternals」或「FullLiveIntegrationRequired」。");
+                var norm=DesignMaturityGateEvaluator.NormalizeScope(designScope);
+                if(!string.Equals(prep.DesignScope,norm,StringComparison.Ordinal))
+                    preparation.Edit(s,p,i,new("set-design-scope"){DesignScope=norm});
+            }
+            request=BuildDesignQualityGateRequest(s,p,i,persistInput:true);
             s.Commit();
         }
 
@@ -800,11 +808,13 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         var aiOnline=ai.Availability.Available && ai.Availability.IsRealModel;
         var currentGateDigest=BuildDesignQualityGateRequest(s,p,i,persistInput:false).InputDigest;
         var gateRows=s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),QualityGateAuthor);
-        var matchedGate=gateRows
-            .Select(r=>JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(r[0]!,r[1]!))!)
-            .Where(rep=>rep.InputDigest==currentGateDigest && rep.QualityGate is not null)
-            .OrderByDescending(rep=>rep.CapturedAt)
+        var matchedGateEntry=gateRows
+            .Select(r=>(Key:r[0]!,Report:JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(r[0]!,r[1]!))!))
+            .Where(x=>x.Report.InputDigest==currentGateDigest && x.Report.QualityGate is not null)
+            .OrderByDescending(x=>x.Report.CapturedAt)
             .FirstOrDefault();
+        var matchedGate=matchedGateEntry.Report;
+        var matchedGateKey=matchedGateEntry.Key;
 
         var qg=matchedGate?.QualityGate;
         var eval=DesignQualityGatePolicy.EvaluateForSeal(
@@ -828,7 +838,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             gateAckNote=$"封存時 DGX AI 暫時離線，系統已驗證並沿用完全符合當前輸入快照之有效 PASS 品質 Gate 報告（非跳過品質檢查）。";
         }
 
-        preparation.Edit(s,p,i,new("ack-engineering",Confirm:acknowledged){QualityGateDecisionNote=gateAckNote});var state=preparation.Read(s,p,i);
+        preparation.Edit(s,p,i,new("ack-engineering",Confirm:acknowledged){QualityGateDecisionNote=gateAckNote,QualityGateVerdict=qg?.Verdict,QualityGateInputDigest=matchedGate?.InputDigest,QualityGateArtifactKey=matchedGateKey,QualityGateCurrent=matchedGate is not null});var state=preparation.Read(s,p,i);
         var version=design.Prepare(s,p,i,state.ProposalIds);var id=Guid.NewGuid();var basis=design.FreezeEngineer(s,p,i,version,id,state);
         s.Query("UPDATE reviews.review_case SET state='EngineerConfirmed',wizard_step=4,row_version=row_version+1 WHERE project_id=$1::uuid AND id=$2::uuid",p.ToString(),c[0]);
         Event(s,p,i,"EngineerDesignConfirmed",basis.ConfirmationDigest);s.Commit();return id;
