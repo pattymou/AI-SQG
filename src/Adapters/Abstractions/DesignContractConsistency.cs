@@ -9,6 +9,23 @@ public sealed record AiFieldSpec(
     bool Required = true,
     string Constraints = "");
 
+public sealed record AiEnumContract(
+    string Id,
+    string Name,
+    string[] Values,
+    string SourceEvidence);
+
+public sealed record AiRequiredAtomicOperation(
+    string Id,
+    string CapabilityId,
+    string Name,
+    string AllowedRoles,
+    string ExpectedInputSummary,
+    string ExpectedOutputSummary,
+    bool IsCore,
+    bool HasUnresolvedRule,
+    string SourceEvidence);
+
 public sealed record AiDtoContract(
     string Id,
     string Name,
@@ -31,7 +48,12 @@ public sealed record AiOperationContract(
     string IdempotencyScope,
     bool IsAsync,
     string SourceEvidence,
-    string[] CapabilityIds);
+    string[] CapabilityIds)
+{
+    public string AtomicOperationId {get;init;}="";
+    public string InputDto {get;init;}="";
+    public string OutputDto {get;init;}="";
+}
 
 public sealed record AiErrorCodeSpec(
     string Code,
@@ -85,6 +107,20 @@ public sealed record AiContractRepairRecord(
     int RemainingCount,
     string Summary);
 
+public sealed record AiContractCoverageSummary(
+    int RequiredAtomicOperationCount,
+    int CoveredAtomicOperationCount,
+    int ReferencedDtoCount,
+    int DefinedDtoCount,
+    bool EnumAndStateConsistent,
+    int EnumStateDefectCount,
+    int ConfirmedDecisionCount,
+    int CoveredDecisionCount,
+    int MajorContradictionCount,
+    string[] MissingCriticalInfoItems,
+    bool MeetsCompleteCoreSpecGate,
+    string Summary);
+
 public sealed record ContractModuleRef(
     string Name,
     string ModuleRole,
@@ -92,7 +128,7 @@ public sealed record ContractModuleRef(
     string Dependencies,
     string InterfaceContract);
 
-// Pure deterministic cross-section contract consistency validator (100% domain-agnostic).
+// Pure deterministic cross-section contract consistency validator & overall coverage gate (100% domain-agnostic).
 // Structural defects are verified mathematically in C#; semantic business nuances remain for DGX analysis.
 public static class DesignContractConsistencyValidator
 {
@@ -130,7 +166,18 @@ public static class DesignContractConsistencyValidator
             && bp.CoreDataModels.Length == 0
             && bp.StateLifecycles.Length == 0
             && bp.BusinessInvariants.Length == 0
+            && bp.RequiredAtomicOperations.Length == 0
             && !hasExternalCap;
+    }
+
+    public static (AiContractConsistencyFinding[] Findings, AiContractCoverageSummary Coverage) ValidateWithCoverage(
+        AiDesignBlueprint bp,
+        IReadOnlyList<ContractModuleRef>? activeModules = null,
+        IReadOnlyList<(string Key, string QuestionText, string Answer)>? confirmedDecisions = null)
+    {
+        var findings = Validate(bp, activeModules, confirmedDecisions);
+        var coverage = EvaluateOverallCoverage(bp, activeModules, confirmedDecisions, findings);
+        return (findings, coverage);
     }
 
     public static AiContractConsistencyFinding[] Validate(
@@ -166,7 +213,36 @@ public static class DesignContractConsistencyValidator
 
         var isSmall = IsSmallSimpleCase(bp, modules);
 
-        // Build known type registry: CoreDataModels + DtoContracts + StateLifecycles + inline Enum names
+        // ---------------------------------------------------------------------
+        // CHECK 0: Stable Unique Contract IDs (no duplicate IDs after incremental merges!)
+        // ---------------------------------------------------------------------
+        void CheckDuplicateIds(string section, IEnumerable<string> ids)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var raw in ids.Where(x => !string.IsNullOrWhiteSpace(x)))
+            {
+                var id = raw.Trim();
+                if (!seen.Add(id))
+                {
+                    Add("DuplicateContractId", "DesignContradiction", "High",
+                        $"{section}:{id}",
+                        $"{section} 識別碼清冊",
+                        $"契約章節「{section}」出現重複識別碼「{id}」，將破壞跨章節穩定追溯關係。",
+                        $"保留既有項目之原始識別碼，僅為新增項目指派下一個未使用的穩定識別碼。",
+                        isBlocking: true);
+                }
+            }
+        }
+        CheckDuplicateIds("EnumContracts", bp.EnumContracts.Select(x => x.Id));
+        CheckDuplicateIds("RequiredAtomicOperations", bp.RequiredAtomicOperations.Select(x => x.Id));
+        CheckDuplicateIds("DtoContracts", bp.DtoContracts.Select(x => x.Id));
+        CheckDuplicateIds("OperationContracts", bp.OperationContracts.Select(x => x.Id));
+        CheckDuplicateIds("CoreDataModels", bp.CoreDataModels.Select(x => x.Id));
+        CheckDuplicateIds("StateLifecycles", bp.StateLifecycles.Select(x => x.Id));
+        CheckDuplicateIds("BusinessInvariants", bp.BusinessInvariants.Select(x => x.Id));
+        CheckDuplicateIds("AcceptanceAssertions", bp.AcceptanceAssertions.Select(x => x.Id));
+
+        // Build known type registry: CoreDataModels + DtoContracts + EnumContracts + StateLifecycles + inline Enum names
         var dataModelNames = new HashSet<string>(bp.CoreDataModels.Select(m => m.EntityName.Trim()), StringComparer.OrdinalIgnoreCase);
         var dtoByName = new Dictionary<string, AiDtoContract>(StringComparer.OrdinalIgnoreCase);
         foreach (var dto in bp.DtoContracts)
@@ -174,11 +250,18 @@ public static class DesignContractConsistencyValidator
             if (string.IsNullOrWhiteSpace(dto.Name)) continue;
             dtoByName[dto.Name.Trim()] = dto;
         }
+        var enumByName = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var ec in bp.EnumContracts)
+        {
+            if (string.IsNullOrWhiteSpace(ec.Name) || ec.Values.Length == 0) continue;
+            enumByName[ec.Name.Trim()] = new HashSet<string>(ec.Values.Select(v => v.Trim()).Where(v => v.Length > 0), StringComparer.OrdinalIgnoreCase);
+        }
+
         var knownTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var n in dataModelNames) knownTypes.Add(n);
         foreach (var n in dtoByName.Keys) knownTypes.Add(n);
+        foreach (var n in enumByName.Keys) knownTypes.Add(n);
         foreach (var sl in bp.StateLifecycles) knownTypes.Add(sl.EntityName.Trim());
-        // Extract inline enum names from CoreDataModels / DtoContracts / SharedInterfaces (e.g., PowerStatus, TicketStatus, UserRole)
         var enumScanText = string.Join(" ",
             bp.CoreDataModels.Select(m => m.KeyFields)
               .Concat(bp.SharedInterfaces.Select(s => s.ContractOperations))
@@ -230,7 +313,128 @@ public static class DesignContractConsistencyValidator
         }
 
         // ---------------------------------------------------------------------
-        // CHECK 2: DTO definitions (empty fields) & CoreDataModels dangling entity references
+        // CHECK 2: Canonical Enum Consistency Across CoreDataModels, StateLifecycles, DtoContracts, OperationContracts
+        // (Zero silent alias guessing: e.g. User vs Employee or InUse vs CheckedIn MUST match explicitly!)
+        // ---------------------------------------------------------------------
+        var canonicalEnumSets = new Dictionary<string, (HashSet<string> Values, string Source)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var ec in bp.EnumContracts.Where(e => !string.IsNullOrWhiteSpace(e.Name) && e.Values.Length > 0))
+            canonicalEnumSets[ec.Name.Trim()] = (new HashSet<string>(ec.Values.Select(v => v.Trim()).Where(v => v.Length > 0), StringComparer.OrdinalIgnoreCase), $"EnumContract:{ec.Name}");
+        foreach (var sl in bp.StateLifecycles.Where(s => !string.IsNullOrWhiteSpace(s.EntityName) && s.States.Length > 0))
+        {
+            var statusKey = $"{sl.EntityName.Trim()}Status";
+            var slVals = new HashSet<string>(sl.States.Select(v => v.Trim()).Where(v => v.Length > 0), StringComparer.OrdinalIgnoreCase);
+            if (canonicalEnumSets.TryGetValue(statusKey, out var existingEnum))
+            {
+                if (!existingEnum.Values.SetEquals(slVals))
+                {
+                    Add("EnumDefinitionDrift", "DesignContradiction", "High",
+                        $"Enum:{statusKey} vs StateLifecycle:{sl.EntityName}",
+                        $"{existingEnum.Source} vs 狀態機 {sl.EntityName}",
+                        $"列舉「{statusKey}」成員（{string.Join(", ", existingEnum.Values)}）與狀態機「{sl.EntityName}」狀態清單（{string.Join(", ", slVals)}）不一致。",
+                        $"以單一權威列舉「{statusKey}」為準，同步修正狀態機與列舉成員集合。",
+                        isBlocking: true);
+                }
+            }
+            else
+            {
+                canonicalEnumSets[statusKey] = (slVals, $"StateLifecycle:{sl.EntityName}");
+            }
+        }
+
+        // Extract inline Enum(a, b, c) definitions from CoreDataModels & DtoContracts and compare per semantic concept
+        var conceptEnums = new Dictionary<string, List<(string Location, HashSet<string> Values)>>(StringComparer.OrdinalIgnoreCase);
+        void RecordConceptEnum(string conceptKey, string location, HashSet<string> vals)
+        {
+            if (vals.Count == 0) return;
+            if (!conceptEnums.TryGetValue(conceptKey, out var list))
+            {
+                list = [];
+                conceptEnums[conceptKey] = list;
+            }
+            list.Add((location, vals));
+        }
+        foreach (var kv in canonicalEnumSets)
+        {
+            var cKey = NormalizeEnumConceptKey(kv.Key);
+            RecordConceptEnum(cKey, kv.Value.Source, kv.Value.Values);
+        }
+        foreach (var dm in bp.CoreDataModels)
+        {
+            foreach (Match m in Regex.Matches(dm.KeyFields ?? "", @"([A-Za-z][A-Za-z0-9_]*)\s*[:：]\s*Enum\s*\(([^)]+)\)", RegexOptions.IgnoreCase))
+            {
+                var field = m.Groups[1].Value.Trim();
+                var vals = ParseEnumMembers(m.Groups[2].Value);
+                var cKey = NormalizeEnumConceptKey(field.Equals("Role", StringComparison.OrdinalIgnoreCase) ? "Role" : $"{dm.EntityName}{field}");
+                RecordConceptEnum(cKey, $"DataModel:{dm.EntityName}.{field}", vals);
+            }
+        }
+        foreach (var dto in bp.DtoContracts)
+        {
+            var dtoBase = Regex.Replace(dto.Name, @"(?:Request|Response|Result|Summary)?Dto$", "", RegexOptions.IgnoreCase);
+            foreach (var f in dto.Fields)
+            {
+                var em = Regex.Match(f.Type ?? "", @"Enum\s*\(([^)]+)\)", RegexOptions.IgnoreCase);
+                if (!em.Success) continue;
+                var vals = ParseEnumMembers(em.Groups[1].Value);
+                var cKey = NormalizeEnumConceptKey(f.Name.Equals("Role", StringComparison.OrdinalIgnoreCase) ? "Role" : $"{dtoBase}{f.Name}");
+                RecordConceptEnum(cKey, $"DTO:{dto.Name}.{f.Name}", vals);
+            }
+        }
+
+        foreach (var kv in conceptEnums)
+        {
+            var entries = kv.Value;
+            if (entries.Count < 2) continue;
+            var baseline = entries[0];
+            for (var i = 1; i < entries.Count; i++)
+            {
+                var other = entries[i];
+                // For Role enum, ActorContext may legitimately add "System" scheduler ONLY if all domain roles from baseline exist!
+                var isRoleConcept = kv.Key.Equals("Role", StringComparison.OrdinalIgnoreCase);
+                var baselineWithoutSys = baseline.Values.Where(v => !v.Equals("System", StringComparison.OrdinalIgnoreCase)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var otherWithoutSys = other.Values.Where(v => !v.Equals("System", StringComparison.OrdinalIgnoreCase)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var matches = isRoleConcept
+                    ? baselineWithoutSys.SetEquals(otherWithoutSys)
+                    : baseline.Values.SetEquals(other.Values);
+                if (!matches)
+                {
+                    Add("EnumDefinitionDrift", "DesignContradiction", "High",
+                        $"EnumDrift:{kv.Key} ({baseline.Location} vs {other.Location})",
+                        $"{baseline.Location} vs {other.Location}",
+                        $"跨章節列舉「{kv.Key}」成員集合矛盾：{baseline.Location} 定義為 [{string.Join(", ", baseline.Values)}]，但 {other.Location} 定義為 [{string.Join(", ", other.Values)}]（禁止靜默猜測名稱別名等價）。",
+                        $"在 enumContracts 建立單一權威列舉定義，並讓資料模型、DTO、狀態機與操作契約統一引用完全一致之成員名稱。",
+                        isBlocking: true);
+                }
+            }
+        }
+
+        // Validate OperationContracts.ActorOrRole against canonical Role enum (when Role enum exists!)
+        if (conceptEnums.TryGetValue("Role", out var roleDefs) && roleDefs.Count > 0)
+        {
+            var canonicalRoles = new HashSet<string>(roleDefs[0].Values, StringComparer.OrdinalIgnoreCase);
+            canonicalRoles.Add("System");
+            foreach (var op in bp.OperationContracts)
+            {
+                if (string.IsNullOrWhiteSpace(op.ActorOrRole) || op.ActorOrRole.Trim() is "—" or "-" or "無" or "Any" or "All") continue;
+                var opRoles = Regex.Matches(op.ActorOrRole, @"\b([A-Za-z][A-Za-z0-9_]*)\b")
+                    .Select(m => m.Groups[1].Value)
+                    .Where(r => r is not ("or" or "and" or "only" or "Role" or "Any" or "All"))
+                    .ToArray();
+                var invalidRoles = opRoles.Where(r => !canonicalRoles.Contains(r)).ToArray();
+                if (invalidRoles.Length > 0)
+                {
+                    Add("EnumDefinitionDrift", "DesignContradiction", "High",
+                        $"Operation:{op.OwnerModule}.{op.Name}.ActorOrRole ({string.Join(",", invalidRoles)})",
+                        $"權威角色列舉（{roleDefs[0].Location}）vs 操作契約 {op.Id}",
+                        $"操作「{op.OwnerModule}.{op.Name}」使用未定義於權威角色列舉的角色名稱「{string.Join("、", invalidRoles)}」（權威角色為 [{string.Join(", ", roleDefs[0].Values)}]）。",
+                        $"將操作允許角色統一改為權威角色列舉成員（不可混用未映射別名）。",
+                        isBlocking: true);
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // CHECK 3: DTO definitions (empty fields) & CoreDataModels dangling entity references
         // ---------------------------------------------------------------------
         foreach (var dto in bp.DtoContracts)
         {
@@ -250,7 +454,6 @@ public static class DesignContractConsistencyValidator
             var refs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var r in dm.ReferencedEntities)
                 if (!string.IsNullOrWhiteSpace(r)) refs.Add(r.Trim());
-            // Parse relationship prose like "1:N 與 MaintenanceTicket, N:1 與 User"
             foreach (Match rm in Regex.Matches(dm.Relationships ?? "", @"(?:1:N|N:1|1:1|M:N|與|to|with)\s*(?:與|to|with)?\s*([A-Z][A-Za-z0-9_]{2,})"))
             {
                 var target = rm.Groups[1].Value.Trim();
@@ -272,13 +475,12 @@ public static class DesignContractConsistencyValidator
         }
 
         // ---------------------------------------------------------------------
-        // CHECK 3: OperationContracts vs DTOs / ErrorCodes / OwnerModules / RBAC ActorContext
+        // CHECK 4: OperationContracts vs DTOs / ErrorCodes / Result<T> Envelope / OwnerModules / RBAC
         // ---------------------------------------------------------------------
         var hasRbacModel = bp.CoreDataModels.Any(m => m.KeyFields.Contains("Role", StringComparison.OrdinalIgnoreCase)) ||
                            bp.SecurityPermissionsAndErrors.Contains("RBAC", StringComparison.OrdinalIgnoreCase) ||
                            bp.SecurityPermissionsAndErrors.Contains("角色", StringComparison.Ordinal);
 
-        // Also detect DTO names mentioned in module/sharedInterface text signatures when OperationContracts wasn't populated
         if (!isSmall && bp.OperationContracts.Length == 0 && modules.Count >= 3)
         {
             var referencedDtosInSignatures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -303,6 +505,7 @@ public static class DesignContractConsistencyValidator
             }
         }
 
+        var usesResultEnvelope = bp.OperationContracts.Any(o => o.ReturnType.Contains("Result<", StringComparison.OrdinalIgnoreCase));
         foreach (var op in bp.OperationContracts)
         {
             var loc = $"Operation:{op.OwnerModule}.{op.Name}";
@@ -315,7 +518,17 @@ public static class DesignContractConsistencyValidator
                     isBlocking: true);
             }
 
-            // Verify all custom parameter & return types resolve to known DTO/Entity/Enum types
+            // Envelope consistency: if sibling ops use Result<T> and this op declares ErrorCodes yet returns bare DTO -> mismatch!
+            if (usesResultEnvelope && op.ErrorCodes.Length > 0 && !op.ReturnType.Contains("Result<", StringComparison.OrdinalIgnoreCase) && !op.ReturnType.Equals("Result", StringComparison.OrdinalIgnoreCase))
+            {
+                Add("SignatureDtoMismatch", "DesignContradiction", "High",
+                    $"{loc} (ReturnType:{op.ReturnType})",
+                    op.SourceEvidence,
+                    $"操作「{op.OwnerModule}.{op.Name}」宣告錯誤碼 [{string.Join(", ", op.ErrorCodes)}]，卻回傳裸型別「{op.ReturnType}」而非統一封裝 `Result<{op.ReturnType}>`，與同系統其餘操作契約不一致。",
+                    $"將回傳型別統一改為 `Result<{op.ReturnType}>` 以一致傳遞錯誤碼。",
+                    isBlocking: true);
+            }
+
             var typeRefs = op.Parameters.Select(p => (Kind: $"參數 {p.Name}", TypeExpr: p.Type))
                 .Append((Kind: "回傳型別", TypeExpr: op.ReturnType));
             foreach (var (kind, typeExpr) in typeRefs)
@@ -334,7 +547,6 @@ public static class DesignContractConsistencyValidator
                 }
             }
 
-            // Verify referenced error codes exist in ErrorCodeCatalog
             foreach (var code in op.ErrorCodes.Where(c => !string.IsNullOrWhiteSpace(c)))
             {
                 if (!errorCodesDefined.Contains(code.Trim()))
@@ -348,7 +560,6 @@ public static class DesignContractConsistencyValidator
                 }
             }
 
-            // Verify RBAC actor/role context on non-adapter application operations when RBAC exists
             var isExternalAdapterOp = adapterNames.Contains(op.OwnerModule) || sharedIfNames.Contains(op.OwnerModule);
             if (hasRbacModel && !isExternalAdapterOp && string.IsNullOrWhiteSpace(op.ActorOrRole) &&
                 !op.Parameters.Any(p => p.Name.Contains("actor", StringComparison.OrdinalIgnoreCase) ||
@@ -357,34 +568,56 @@ public static class DesignContractConsistencyValidator
                                         p.Name.Contains("caller", StringComparison.OrdinalIgnoreCase) ||
                                         p.Type.Contains("Actor", StringComparison.OrdinalIgnoreCase)))
             {
-                Add("SignatureDtoMismatch", "MissingContract", "Medium",
+                Add("SignatureDtoMismatch", "MissingContract", "High",
                     loc, op.SourceEvidence,
                     $"系統已啟用 RBAC 權限控制，但操作「{op.OwnerModule}.{op.Name}」未指定允許角色（actorOrRole）或操作者上下文參數。",
-                    $"於操作契約明確標註 actorOrRole 或加入操作者身分上下文參數（如 ActorContext）。",
-                    isBlocking: false);
+                    $"於操作契約明確標註 actorOrRole（須與權威角色列舉一致）或加入操作者身分上下文參數。",
+                    isBlocking: true);
             }
         }
 
         // ---------------------------------------------------------------------
-        // CHECK 4: StateLifecycles — undefined states, dead-end non-terminal states, rollback transition conflicts
+        // CHECK 5: Atomic Operation Coverage (Fine-grained operation inventory, NOT 1 op per capability!)
+        // ---------------------------------------------------------------------
+        if (!isSmall && bp.RequiredAtomicOperations.Length > 0)
+        {
+            foreach (var aop in bp.RequiredAtomicOperations.Where(x => x.IsCore && !x.HasUnresolvedRule))
+            {
+                var matchedOp = FindMatchingOperationContract(aop, bp.OperationContracts);
+                if (matchedOp is null)
+                {
+                    Add("MissingAtomicOperationContract", "MissingContract", "High",
+                        $"AtomicOp:{aop.Id} ({aop.Name} / {aop.CapabilityId})",
+                        aop.SourceEvidence,
+                        $"原需求盤點之核心原子操作「{aop.Id} {aop.Name}」（隸屬能力 {aop.CapabilityId}）缺少對應的結構化操作契約（不可因同能力已有其他操作如 Create 即宣稱完整）。",
+                        $"於 operationContracts 補齊「{aop.Name}」（atomicOperationId={aop.Id}）之負責模組、角色、輸入／回傳 DTO 與錯誤碼。",
+                        isBlocking: true);
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // CHECK 6: StateLifecycles — undefined states, duplicate triggers, dead-ends, rollback conflicts
         // ---------------------------------------------------------------------
         foreach (var sl in bp.StateLifecycles)
         {
             var declaredStates = new HashSet<string>(sl.States.Select(s => s.Trim()).Where(s => s.Length > 0), StringComparer.OrdinalIgnoreCase);
-            var transitions = new List<(string From, string To, bool IsRollback)>();
+            var transitions = new List<(string From, string To, string Trigger, bool IsRollback)>();
             foreach (var t in sl.Transitions)
             {
                 if (!string.IsNullOrWhiteSpace(t.FromState) && !string.IsNullOrWhiteSpace(t.ToState))
-                    transitions.Add((t.FromState.Trim(), t.ToState.Trim(), t.IsRollback));
+                    transitions.Add((t.FromState.Trim(), t.ToState.Trim(), (t.Trigger ?? "").Trim(), t.IsRollback));
             }
-            foreach (var raw in sl.AllowedTransitions)
+            if (transitions.Count == 0)
             {
-                foreach (Match tm in Regex.Matches(raw ?? "", @"([A-Za-z][A-Za-z0-9_]*)\s*(?:->|→)\s*([A-Za-z][A-Za-z0-9_]*)"))
-                    transitions.Add((tm.Groups[1].Value.Trim(), tm.Groups[2].Value.Trim(), false));
+                foreach (var raw in sl.AllowedTransitions)
+                {
+                    foreach (Match tm in Regex.Matches(raw ?? "", @"([A-Za-z][A-Za-z0-9_]*)\s*(?:->|→)\s*([A-Za-z][A-Za-z0-9_]*)(?:\s*[（(]([^）)]+)[）)])?"))
+                        transitions.Add((tm.Groups[1].Value.Trim(), tm.Groups[2].Value.Trim(), tm.Groups[3].Value.Trim(), false));
+                }
             }
 
-            // 4a. Undefined state referenced in transition
-            foreach (var (from, to, _) in transitions)
+            foreach (var (from, to, _, _) in transitions)
             {
                 if (declaredStates.Count > 0 && !declaredStates.Contains(from))
                 {
@@ -406,7 +639,24 @@ public static class DesignContractConsistencyValidator
                 }
             }
 
-            // 4b. Rollback target cited in ErrorOrFallbackStates MUST have a matching rollback transition in AllowedTransitions/Transitions!
+            // Catch chained ambiguous duplicate triggers (e.g. A -> B (X) AND B -> C (X) with identical trigger!)
+            foreach (var t1 in transitions.Where(t => !string.IsNullOrWhiteSpace(t.Trigger) && t.Trigger.Length >= 3))
+            {
+                var dupChain = transitions.FirstOrDefault(t2 =>
+                    t2.From.Equals(t1.To, StringComparison.OrdinalIgnoreCase) &&
+                    !t2.To.Equals(t1.From, StringComparison.OrdinalIgnoreCase) &&
+                    t2.Trigger.Equals(t1.Trigger, StringComparison.OrdinalIgnoreCase));
+                if (!string.IsNullOrEmpty(dupChain.From))
+                {
+                    Add("UndefinedStateOrTransition", "DesignContradiction", "High",
+                        $"StateLifecycle:{sl.EntityName} ({t1.From}->{t1.To}->{dupChain.To})",
+                        $"狀態機 {sl.EntityName}",
+                        $"狀態機「{sl.EntityName}」的連續轉換「{t1.From} -> {t1.To}」與「{dupChain.From} -> {dupChain.To}」共用完全相同的觸發條件「{t1.Trigger}」，造成狀態轉換語意歧義。",
+                        $"明確區分兩個轉換的觸發事件（或合併冗餘中間狀態），確保每個觸發事件對應唯一明確的目標狀態。",
+                        isBlocking: true);
+                }
+            }
+
             var fallbackText = sl.ErrorOrFallbackStates ?? "";
             foreach (Match rbm in Regex.Matches(fallbackText, @"(?:回退至|回滾至|退回至|回復至|revert\s+to|rollback\s+to|fall\s*back\s+to)\s*[「`""']?([A-Za-z][A-Za-z0-9_]*)[」`""']?", RegexOptions.IgnoreCase))
             {
@@ -429,13 +679,12 @@ public static class DesignContractConsistencyValidator
                             $"StateLifecycle:{sl.EntityName}.Transitions (missing -> {targetState})",
                             $"狀態機 {sl.EntityName}",
                             $"異常回退策略要求失敗時回退至「{targetState}」，但允許狀態轉換表中缺少任何指向「{targetState}」的合法回退轉換路徑。",
-                            $"於「{sl.EntityName}」的 transitions／allowedTransitions 明確補齊失敗回退轉換（例如 <InProgress/ConfirmedState> -> {targetState}，標記 isRollback=true）。",
+                            $"於「{sl.EntityName}」的 transitions／allowedTransitions 明確補齊失敗回退轉換（標記 isRollback=true）。",
                             isBlocking: true);
                     }
                 }
             }
 
-            // 4c. Non-terminal intermediate/abnormal states with zero outgoing transitions
             if (transitions.Count > 0)
             {
                 var fromSet = new HashSet<string>(transitions.Select(t => t.From), StringComparer.OrdinalIgnoreCase);
@@ -462,7 +711,7 @@ public static class DesignContractConsistencyValidator
         }
 
         // ---------------------------------------------------------------------
-        // CHECK 5: Rolling time-window invariants require a timestamped historical record entity
+        // CHECK 7: Rolling time-window invariants require a timestamped historical record entity
         // ---------------------------------------------------------------------
         var rollingWindowRegex = new Regex(@"(\d+\s*(?:天|日|小時|週|月|分鐘|days?|hours?|weeks?|months?)\s*(?:內|以內|滾動|滑動|累計|累積))|((?:rolling|sliding|past|last|within)\s+\d+\s*(?:day|hour|week|month)s?)", RegexOptions.IgnoreCase);
         var hasRollingWindowRule = bp.BusinessInvariants.Any(inv => inv.RequiresHistoricalLog || inv.Scope.Equals("PerTimeWindow", StringComparison.OrdinalIgnoreCase) || rollingWindowRegex.IsMatch(inv.RuleStatement))
@@ -494,7 +743,7 @@ public static class DesignContractConsistencyValidator
         }
 
         // ---------------------------------------------------------------------
-        // CHECK 6: Concurrency protection vs time-overlap & actor-scoped business invariants
+        // CHECK 8: Concurrency protection vs time-overlap & actor-scoped business invariants
         // ---------------------------------------------------------------------
         var intervalOverlapRegex = new Regex(@"(?:重疊|撞期|時間區間|時段.{0,8}不可|overlap|time[\s_-]*range|interval)", RegexOptions.IgnoreCase);
         var plainUniqueOnlyRegex = new Regex(@"(?:唯一索引|unique\s+index|unique\s+key)", RegexOptions.IgnoreCase);
@@ -525,7 +774,6 @@ public static class DesignContractConsistencyValidator
             }
         }
 
-        // Check actor-scoped invariant contradicted by global non-actor-scoped lock wording
         var hasPerActorCategoryInv = bp.BusinessInvariants.Any(i => i.Scope.Equals("PerActorAndCategory", StringComparison.OrdinalIgnoreCase));
         if (hasPerActorCategoryInv && !string.IsNullOrWhiteSpace(bp.SecurityPermissionsAndErrors))
         {
@@ -536,14 +784,14 @@ public static class DesignContractConsistencyValidator
                 Add("ConcurrencyConstraintMismatch", "DesignContradiction", "High",
                     "Section7:SecurityPermissionsAndErrors",
                     "業務不變條件 vs 第 7 節並發描述",
-                    "第 7 節並發規則寫成「防止同一時段同類型重複」，漏掉「同一使用者／操作者」作用域限制，與 PerActorAndCategory 業務不變條件矛盾（將錯誤阻擋不同使用者同時使用同類型不同資源）。",
+                    "第 7 節並發規則寫成「防止同一時段同類型重複」，漏掉「同一使用者／操作者」作用域限制，與 PerActorAndCategory 業務不變條件矛盾。",
                     "明確區分兩條獨立並發保護：(1) 同一資源實體同一時段不可重疊；(2) 同一操作者於同一時段同分類最多佔用上限。",
                     isBlocking: true);
             }
         }
 
         // ---------------------------------------------------------------------
-        // CHECK 7: External operation idempotency key collision across distinct mutating actions
+        // CHECK 9: External operation idempotency key collision & format consistency
         // ---------------------------------------------------------------------
         var externalOps = bp.OperationContracts
             .Where(op => adapterNames.Contains(op.OwnerModule) || sharedIfNames.Contains(op.OwnerModule))
@@ -568,7 +816,6 @@ public static class DesignContractConsistencyValidator
             }
         }
 
-        // Also detect bare single-ID idempotency key in SecurityPermissionsAndErrors when multiple external actions exist
         if (!string.IsNullOrWhiteSpace(bp.SecurityPermissionsAndErrors) && bp.SharedInterfaces.Length > 0)
         {
             var bareIdem = Regex.Match(bp.SecurityPermissionsAndErrors, @"冪等鍵(?:為|是|使用)\s*([A-Za-z][A-Za-z0-9_]*Id)\b(?![:\+\-\/\{])", RegexOptions.IgnoreCase);
@@ -586,14 +833,14 @@ public static class DesignContractConsistencyValidator
                 Add("IdempotencyRetryCollision", "DesignContradiction", "High",
                     $"Section7:IdempotencyKey ({bareKey})",
                     "第 7 節外部介面冪等設計",
-                    $"第 7 節將所有外部介面冪等鍵籠統設為單一裸識別碼「{bareKey}」，但同一共用介面包含多個不同狀態變更操作（如開啟／關閉或建立／取消），將導致不同操作間冪等鍵碰撞。",
-                    $"改為操作作用域複合冪等鍵（如 `{{{bareKey}}}:<operation>`），避免不同外部操作互相覆蓋或誤判重複。",
+                    $"第 7 節將所有外部介面冪等鍵籠統設為單一裸識別碼「{bareKey}」，但同一共用介面包含多個不同狀態變更操作，將導致不同操作間冪等鍵碰撞。",
+                    $"改為操作作用域複合冪等鍵（如 `{{{bareKey}}}:<Action>`），避免不同外部操作互相覆蓋。",
                     isBlocking: true);
             }
         }
 
         // ---------------------------------------------------------------------
-        // CHECK 8: Cross-section external verification & failure compensation contradictions
+        // CHECK 10: Cross-section contradictions — Unverified vs OpenRisks, AND Confirmed Decisions re-listed as OpenRisks!
         // ---------------------------------------------------------------------
         var openRisksText = string.Join(" ", bp.OpenQuestionsAndRisks);
         foreach (var si in bp.SharedInterfaces)
@@ -602,7 +849,6 @@ public static class DesignContractConsistencyValidator
                 si.UnverifiedCapabilities.All(u => string.IsNullOrWhiteSpace(u) || u.Trim() is "無" or "None" or "N/A");
             if (claimsNoneUnverified && !string.IsNullOrWhiteSpace(openRisksText))
             {
-                // Extract non-generic words from BusinessPurpose to check if OpenQuestionsAndRisks flags it as unverified
                 var purposeTokens = Regex.Matches(si.BusinessPurpose ?? "", @"[\u4e00-\u9fff]{2,4}|[A-Za-z]{4,}")
                     .Select(m => m.Value)
                     .Where(t => t is not ("抽象化" or "操作介面" or "系統" or "服務" or "企業" or "介面" or "契約" or "提供"))
@@ -621,8 +867,36 @@ public static class DesignContractConsistencyValidator
             }
         }
 
+        // Confirmed decisions MUST NOT reappear as undecided open risks in Section 9!
+        if (confirmedDecisions is { Count: > 0 } && bp.OpenQuestionsAndRisks.Length > 0)
+        {
+            var undecidedRiskRegex = new Regex(@"(?:待決定|尚未決定|進一步討論|待討論|需進一步確認|尚未確定|未定義.*策略|具體策略需)", RegexOptions.IgnoreCase);
+            foreach (var risk in bp.OpenQuestionsAndRisks)
+            {
+                if (string.IsNullOrWhiteSpace(risk) || !undecidedRiskRegex.IsMatch(risk)) continue;
+                var normRisk = risk.Replace(" ", "");
+                foreach (var (key, qText, ans) in confirmedDecisions)
+                {
+                    if (string.IsNullOrWhiteSpace(ans)) continue;
+                    var keyToken = key.StartsWith("ai:", StringComparison.OrdinalIgnoreCase) ? key[3..] : key;
+                    var qTokens = ExtractDecisionKeywords($"{qText} {ans} {keyToken}");
+                    var hitCount = qTokens.Count(t => normRisk.Contains(t, StringComparison.OrdinalIgnoreCase));
+                    if (hitCount >= 2 || normRisk.Contains(keyToken, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Add("ConfirmedDecisionContradictedByRisk", "DesignContradiction", "High",
+                            $"OpenQuestionsAndRisks vs ConfirmedDecision:{key}",
+                            $"已確認決策 {key} vs 第 9 節未決風險",
+                            $"第 9 節仍將「{Truncate(risk, 80)}」列為尚未決定的風險，但工程師已於決策「{key}」明確拍板，造成跨章節矛盾。",
+                            $"從 openQuestionsAndRisks 移除已拍板之決策項目「{key}」，僅保留真正尚未取得之外部規格或待核對事項。",
+                            isBlocking: true);
+                        break;
+                    }
+                }
+            }
+        }
+
         // ---------------------------------------------------------------------
-        // CHECK 9: Core capabilities & confirmed decisions must have operation contracts and acceptance assertions
+        // CHECK 11: Core capabilities & confirmed decisions must have operation contracts and acceptance assertions
         // ---------------------------------------------------------------------
         if (!isSmall && bp.RequiredCapabilities.Length > 0)
         {
@@ -682,18 +956,17 @@ public static class DesignContractConsistencyValidator
             }
         }
 
-        // Verify confirmed business decisions have acceptance assertion coverage
         if (!isSmall && confirmedDecisions is { Count: > 0 })
         {
             var allAssertionsText = string.Join("\n",
                 bp.AcceptanceAssertions.Select(a => $"{a.CapabilityOrDecisionRef} {a.Given} {a.When} {a.Then}")
                   .Concat(bp.AcceptanceTests));
+            var normAssert = allAssertionsText.Replace(" ", "");
             foreach (var (key, qText, ans) in confirmedDecisions)
             {
                 if (string.IsNullOrWhiteSpace(ans)) continue;
                 var keyToken = key.StartsWith("ai:", StringComparison.OrdinalIgnoreCase) ? key[3..] : key;
                 var decisionTokens = ExtractDecisionKeywords($"{ans} {keyToken}");
-                var normAssert = allAssertionsText.Replace(" ", "");
                 var covered = !string.IsNullOrWhiteSpace(normAssert) &&
                               (normAssert.Contains(key, StringComparison.OrdinalIgnoreCase) ||
                                normAssert.Contains(keyToken, StringComparison.OrdinalIgnoreCase) ||
@@ -713,10 +986,108 @@ public static class DesignContractConsistencyValidator
         return findings.ToArray();
     }
 
+    public static AiContractCoverageSummary EvaluateOverallCoverage(
+        AiDesignBlueprint bp,
+        IReadOnlyList<ContractModuleRef>? activeModules,
+        IReadOnlyList<(string Key, string QuestionText, string Answer)>? confirmedDecisions,
+        IReadOnlyList<AiContractConsistencyFinding> findings)
+    {
+        var isSmall = IsSmallSimpleCase(bp, activeModules);
+        var coreAtomicOps = bp.RequiredAtomicOperations.Where(x => x.IsCore && !x.HasUnresolvedRule).ToArray();
+        var coveredAtomicOps = coreAtomicOps.Count(aop => FindMatchingOperationContract(aop, bp.OperationContracts) is not null);
+
+        var referencedDtos = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var definedDtos = new HashSet<string>(bp.DtoContracts.Where(d => d.Fields.Length > 0).Select(d => d.Name.Trim()), StringComparer.OrdinalIgnoreCase);
+        var dataModels = new HashSet<string>(bp.CoreDataModels.Select(m => m.EntityName.Trim()), StringComparer.OrdinalIgnoreCase);
+        var enums = new HashSet<string>(bp.EnumContracts.Select(e => e.Name.Trim()), StringComparer.OrdinalIgnoreCase);
+        foreach (var d in definedDtos) referencedDtos.Add(d);
+        foreach (var op in bp.OperationContracts)
+        {
+            foreach (var t in op.Parameters.SelectMany(p => ExtractCustomTypeNames(p.Type)).Concat(ExtractCustomTypeNames(op.ReturnType)))
+            {
+                if (!dataModels.Contains(t) && !enums.Contains(t))
+                    referencedDtos.Add(t);
+            }
+        }
+        var definedReferencedDtos = referencedDtos.Count(r => definedDtos.Contains(r));
+
+        var enumStateDefects = findings.Count(f => f.Category is "EnumDefinitionDrift" or "UndefinedStateOrTransition" or "RollbackStateConflict");
+        var majorContradictions = findings.Count(f => f.IsBlocking && f.IssueKind == "DesignContradiction");
+
+        var confirmedCount = confirmedDecisions?.Count(d => !string.IsNullOrWhiteSpace(d.Answer)) ?? 0;
+        var uncoveredDecisions = findings.Count(f => f.Location.StartsWith("ConfirmedDecision:", StringComparison.OrdinalIgnoreCase));
+        var coveredDecisions = Math.Max(0, confirmedCount - uncoveredDecisions);
+
+        var missingCritical = new List<string>();
+        foreach (var aop in bp.RequiredAtomicOperations.Where(x => x.HasUnresolvedRule))
+            missingCritical.Add($"待確認原子操作規則：{aop.Id} {aop.Name}（{aop.SourceEvidence}）");
+        foreach (var si in bp.SharedInterfaces)
+        {
+            foreach (var uv in si.UnverifiedCapabilities.Where(u => !string.IsNullOrWhiteSpace(u) && u.Trim() is not ("無" or "None" or "N/A")))
+                missingCritical.Add($"待查證外部能力（{si.InterfaceName}）：{uv}");
+        }
+
+        var blockingFindingsCount = findings.Count(f => f.IsBlocking);
+        var atomicComplete = coreAtomicOps.Length == 0 || coveredAtomicOps == coreAtomicOps.Length;
+        var dtoComplete = isSmall || referencedDtos.Count == 0 || definedReferencedDtos == referencedDtos.Count;
+        var decisionsComplete = confirmedCount == 0 || coveredDecisions == confirmedCount;
+        var meetsGate = atomicComplete && dtoComplete && enumStateDefects == 0 && decisionsComplete && majorContradictions == 0 && blockingFindingsCount == 0;
+
+        var summary = $"原子操作覆蓋 {coveredAtomicOps}/{coreAtomicOps.Length}｜DTO 定義 {definedReferencedDtos}/{referencedDtos.Count}｜Enum/狀態機一致={(enumStateDefects == 0 ? "是" : $"否({enumStateDefects}項)")}｜已確認決策驗收 {coveredDecisions}/{confirmedCount}｜重大矛盾 {majorContradictions} 項";
+        return new AiContractCoverageSummary(
+            coreAtomicOps.Length,
+            coveredAtomicOps,
+            referencedDtos.Count,
+            definedReferencedDtos,
+            enumStateDefects == 0,
+            enumStateDefects,
+            confirmedCount,
+            coveredDecisions,
+            majorContradictions,
+            missingCritical.Distinct(StringComparer.Ordinal).Take(16).ToArray(),
+            meetsGate,
+            summary);
+    }
+
+    public static AiOperationContract? FindMatchingOperationContract(AiRequiredAtomicOperation aop, IReadOnlyList<AiOperationContract> ops)
+    {
+        var byId = ops.FirstOrDefault(o => !string.IsNullOrWhiteSpace(o.AtomicOperationId) && o.AtomicOperationId.Equals(aop.Id, StringComparison.OrdinalIgnoreCase));
+        if (byId is not null) return byId;
+        var normTarget = NormalizeOpName(aop.Name);
+        return ops.FirstOrDefault(o =>
+            NormalizeOpName(o.Name).Equals(normTarget, StringComparison.OrdinalIgnoreCase) &&
+            (string.IsNullOrWhiteSpace(aop.CapabilityId) || o.CapabilityIds.Length == 0 ||
+             o.CapabilityIds.Any(c => c.Equals(aop.CapabilityId, StringComparison.OrdinalIgnoreCase))));
+    }
+
+    private static string NormalizeOpName(string name)
+    {
+        var s = Regex.Replace(name ?? "", @"Async$", "", RegexOptions.IgnoreCase);
+        return new string(s.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+    }
+
+    private static string NormalizeEnumConceptKey(string raw)
+    {
+        var s = (raw ?? "").Trim();
+        if (s.EndsWith("Role", StringComparison.OrdinalIgnoreCase) || s.Equals("UserRole", StringComparison.OrdinalIgnoreCase) || s.Equals("ActorRole", StringComparison.OrdinalIgnoreCase))
+            return "Role";
+        return Regex.Replace(s, @"[^A-Za-z0-9]", "", RegexOptions.IgnoreCase);
+    }
+
+    private static HashSet<string> ParseEnumMembers(string rawList)
+    {
+        return rawList.Split([',', '|', '、', '/'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(x => x.Trim().Trim('"', '\'', '`'))
+            .Where(x => x.Length > 0 && Regex.IsMatch(x, @"^[A-Za-z0-9_]+$"))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
     private static IEnumerable<string> ExtractCustomTypeNames(string? typeExpr)
     {
         if (string.IsNullOrWhiteSpace(typeExpr)) yield break;
-        foreach (Match m in Regex.Matches(typeExpr, @"\b([A-Z][A-Za-z0-9_]{2,})\b"))
+        // Strip inline Enum(...) member names so enum values like Pending/Confirmed aren't treated as missing DTOs!
+        var cleaned = Regex.Replace(typeExpr, @"Enum\s*\([^)]*\)", "Enum", RegexOptions.IgnoreCase);
+        foreach (Match m in Regex.Matches(cleaned, @"\b([A-Z][A-Za-z0-9_]{2,})\b"))
         {
             var t = m.Groups[1].Value;
             if (BuiltInTypes.Contains(t)) continue;
@@ -741,13 +1112,22 @@ public static class DesignContractConsistencyValidator
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (Match m in Regex.Matches(text, @"[A-Za-z][A-Za-z0-9_-]{3,}|\d+\s*(?:分鐘|小時|天|點|次|%|MB|GB)"))
             set.Add(m.Value.Replace(" ", ""));
-        string[] genericSkip = ["系統應該", "如何處理", "原本已排定", "如果使用者", "未決事項", "尚未決定", "自動取消", "預約開始", "預約結束", "通知使用者", "人工確認"];
-        foreach (Match m in Regex.Matches(text, @"[\u4e00-\u9fff]{2,4}"))
+        string[] genericSkip = ["系統應該", "如何處理", "如果使用者", "未決事項", "尚未決定", "自動取消", "通知使用者", "人工確認", "應該如何", "系統"];
+        foreach (Match m in Regex.Matches(text, @"[\u4e00-\u9fff]{2,}"))
         {
-            var w = m.Value;
-            if (w.Length >= 2 && !genericSkip.Any(g => g.Contains(w, StringComparison.Ordinal)))
-                set.Add(w);
+            var seg = m.Value;
+            if (seg.Length <= 4)
+            {
+                if (!genericSkip.Any(g => g.Contains(seg, StringComparison.Ordinal))) set.Add(seg);
+            }
+            for (var k = 0; k <= seg.Length - 2; k++)
+            {
+                var bg = seg.Substring(k, 2);
+                if (!genericSkip.Any(g => g.Contains(bg, StringComparison.Ordinal))) set.Add(bg);
+            }
         }
-        return set.Take(12).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return set.Take(24).ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
+
+    private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "...";
 }

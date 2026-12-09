@@ -2682,6 +2682,146 @@ checks.Add(("QualityGate ContractConsistency: blocks NEEDS_REVISION and downgrad
     Assert(rep.QualityGate.CapabilityCoverageFindings[0].CoverageStatus == "Partial");
 }));
 
+checks.Add(("Atomic Operation Granularity & Overall Coverage Gate: 1 Create op CANNOT cover Query/Cancel/Modify, unresolved rule stays pending, and incomplete coverage blocks NEEDS_REVISION", () => {
+    var bp = new AiDesignBlueprint("多操作排程系統", "預約管理", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "流程", "架構",
+        [new AiSuggestedModule("OrderOrchestrator", "編排", "Create() -> Result<OrderDto>", "無", "編排", "待查證", "Internal") { ModuleRole = "Orchestrator" }],
+        "待查證", "RBAC", ["實作"], ["驗證"], [])
+    {
+        RequiredCapabilities = [new AiRequiredCapability("cap_01", "排程管理", "需求1", true, "Req->Order", "無", "衝突回錯", "可管理", false)],
+        EnumContracts = [new AiEnumContract("enum_01", "UserRole", ["Member", "Admin"], "需求1")],
+        RequiredAtomicOperations = [
+            new AiRequiredAtomicOperation("aop_01", "cap_01", "QuerySlots", "Member, Admin", "Date", "SlotList", true, false, "需求1.1"),
+            new AiRequiredAtomicOperation("aop_02", "cap_01", "CreateOrder", "Member, Admin", "OrderReq", "OrderDto", true, false, "需求1.2"),
+            new AiRequiredAtomicOperation("aop_03", "cap_01", "CancelOrder", "Member, Admin", "OrderId", "Bool", true, false, "需求1.3"),
+            new AiRequiredAtomicOperation("aop_04", "cap_01", "ExtendOrder", "Admin", "OrderId", "OrderDto", true, true, "需求1.4（延時上限待確認）")
+        ],
+        DtoContracts = [new AiDtoContract("dto_01", "OrderDto", [new("Id", "Guid", true)], "需求1")],
+        ErrorCodeCatalog = [new AiErrorCodeSpec("CONFLICT", "衝突", "Domain", false, "重選", "需求1")],
+        OperationContracts = [
+            new AiOperationContract("op_01", "OrderOrchestrator", "CreateOrder", "Member, Admin",
+                [new("id", "Guid", true)], "Result<OrderDto>", ["CONFLICT"], "", true, "需求1.2", ["cap_01"]) { AtomicOperationId = "aop_02" }
+        ],
+        AcceptanceAssertions = [new AiAcceptanceAssertionSpec("ac_01", "cap_01", "可用時段", "執行排程管理", "建立成功", "", "需求1")]
+    };
+    var (findings, cov) = DesignContractConsistencyValidator.ValidateWithCoverage(bp);
+    Assert(cov.RequiredAtomicOperationCount == 3 && cov.CoveredAtomicOperationCount == 1);
+    Assert(findings.Count(f => f.Category == "MissingAtomicOperationContract") == 2);
+    Assert(cov.MissingCriticalInfoItems.Any(m => m.Contains("ExtendOrder")));
+    Assert(!cov.MeetsCompleteCoreSpecGate);
+
+    var gateEval = DesignMaturityGateEvaluator.Evaluate(DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, [], [], [], [], false, findings, cov);
+    Assert(gateEval.Verdict == "NEEDS_REVISION" && gateEval.HasVerifiedBlocker);
+    return Task.CompletedTask;
+}));
+
+checks.Add(("Single Canonical Contract Baseline: catches Enum drift (InUse vs CheckedIn, Employee vs User without alias), duplicate IDs, bare DTO with error codes, chained duplicate state triggers, and confirmed decision re-listed as open risk", () => {
+    var bp = new AiDesignBlueprint("共用設備排程系統", "排程與維護", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "流程", "架構",
+        [new AiSuggestedModule("FlowOrchestrator", "編排", "Run() -> Result<ItemDto>", "無", "編排", "待查證", "Internal") { ModuleRole = "Orchestrator" }],
+        "待查證", "RBAC", ["實作"], ["驗證"], ["後續已排定預約處置的具體策略需進一步討論決定"])
+    {
+        RequiredCapabilities = [new AiRequiredCapability("cap_01", "排程", "需求1", true, "Req", "無", "回錯", "可排程", false)],
+        CoreDataModels = [
+            new AiDataModelSpec("Order", "Id: Guid, Status: Enum(Pending, Confirmed, InUse, Completed, Overtime)", "獨立實體", "Id 唯一") { Id = "dm_01" },
+            new AiDataModelSpec("Account", "Id: Guid, Role: Enum(Employee, Admin)", "獨立實體", "Id 唯一") { Id = "dm_02" }
+        ],
+        StateLifecycles = [
+            new AiStateLifecycleSpec("Order", ["Pending", "Confirmed", "InUse", "Completed", "Overtime"],
+                ["Pending -> Confirmed (刷卡成功)", "Confirmed -> InUse (刷卡成功)", "InUse -> Completed (完成)", "InUse -> Overtime (超時)", "Overtime -> Completed (人工確認)"],
+                "失敗保持 Pending") { Id = "sl_01" }
+        ],
+        DtoContracts = [
+            new AiDtoContract("dto_01", "OrderDto", [new("status", "Enum(Pending, Confirmed, CheckedIn, Completed)", true)], "需求1"),
+            new AiDtoContract("dto_01", "ActorContext", [new("role", "Enum(User, Admin, System)", true)], "需求1")
+        ],
+        ErrorCodeCatalog = [new AiErrorCodeSpec("ERR_X", "錯誤", "Domain", false, "提示", "需求1")],
+        OperationContracts = [
+            new AiOperationContract("op_01", "FlowOrchestrator", "Create", "Employee", [new("actor", "ActorContext", true)], "Result<OrderDto>", ["ERR_X"], "", true, "需求1", ["cap_01"]),
+            new AiOperationContract("op_01", "FlowOrchestrator", "Sweep", "User", [new("actor", "ActorContext", true)], "OrderDto", ["ERR_X"], "", true, "需求1", ["cap_01"])
+        ],
+        AcceptanceAssertions = [new AiAcceptanceAssertionSpec("ac_01", "cap_01", "已排定預約", "故障處置 24小時 取消與保留", "依決策執行", "", "決策")]
+    };
+    var confirmed = new List<(string, string, string)> { ("ai:fault_policy", "儀器故障時已排定未來預約如何處理？", "24小時內自動取消，24小時後保留由管理員改派") };
+    var (findings, cov) = DesignContractConsistencyValidator.ValidateWithCoverage(bp, confirmedDecisions: confirmed);
+    var cats = findings.Select(f => f.Category).ToHashSet(StringComparer.Ordinal);
+    Assert(cats.Contains("EnumDefinitionDrift"));
+    Assert(cats.Contains("DuplicateContractId"));
+    Assert(cats.Contains("SignatureDtoMismatch"));
+    Assert(cats.Contains("UndefinedStateOrTransition"));
+    Assert(cats.Contains("ConfirmedDecisionContradictedByRisk"));
+    Assert(!cov.EnumAndStateConsistent && cov.MajorContradictionCount >= 4 && !cov.MeetsCompleteCoreSpecGate);
+    return Task.CompletedTask;
+}));
+
+checks.Add(("Bounded Incremental Repair preserves stable existing contract IDs without re-sequencing when inserting new DTO/Op/Assertion deltas", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("開發單據審核系統，含建立與取消兩項核心原子操作。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var calls = 0;
+    var s1 = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "盤點", conclusion = "明確", severity = "Low", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "無" } },
+        designBlueprint = new {
+            requirementSummary = "單據建立與取消。",
+            userScenarios = "建立與取消",
+            requiredCapabilities = new[] { new { id = "cap_01", name = "單據管理", sourceEvidence = "需求1", isCore = true, inputsAndOutputs = "Req->Doc", externalDependency = "無", errorAndRecoveryBehavior = "衝突回錯", acceptanceCriteria = "可建可刪", hasUnresolvedBusinessRule = false } },
+            suggestedModules = Array.Empty<object>(),
+            clarifyingQuestions = Array.Empty<object>()
+        }
+    });
+    var s2 = System.Text.Json.JsonSerializer.Serialize(new {
+        systemArchitectureAndDataFlow = "分層",
+        enumContracts = new[] { new { id = "enum_01", name = "DocRole", values = new[] { "Staff", "Manager" }, sourceEvidence = "需求1" } },
+        requiredAtomicOperations = new[] {
+            new { id = "aop_01", capabilityId = "cap_01", name = "CreateDoc", allowedRoles = "Staff", expectedInputSummary = "Req", expectedOutputSummary = "DocDto", isCore = true, hasUnresolvedRule = false, sourceEvidence = "需求1" },
+            new { id = "aop_02", capabilityId = "cap_01", name = "CancelDoc", allowedRoles = "Staff, Manager", expectedInputSummary = "DocId", expectedOutputSummary = "CancelDto", isCore = true, hasUnresolvedRule = false, sourceEvidence = "需求1" }
+        },
+        suggestedModules = new[] {
+            new { name = "DocService", moduleRole = "CoreImplementation", responsibility = "管理單據", interfaceContract = "CreateDoc/CancelDoc", sharedInterface = "", dependencies = "無", replaceability = "核心", externalTechnology = "無", coveredCapabilities = new[] { "單據管理" }, splitRationale = "單一職責", reuseAssessment = "待查證", classification = "Internal" }
+        },
+        capabilityMappings = new[] { new { capabilityId = "cap_01", capabilityName = "單據管理", primaryModule = "DocService", collaboratingModules = Array.Empty<string>(), interfaceContract = "CreateDoc", acceptanceTest = "可建", coverageStatus = "Covered", remediationProposal = "" } },
+        dtoContracts = new[] { new { id = "dto_10", name = "DocDto", fields = new[] { new { name = "Id", type = "Guid", required = true, constraints = "" } }, sourceEvidence = "需求1" } },
+        errorCodeCatalog = new[] { new { code = "FORBIDDEN", meaning = "越權", category = "Security", retryable = false, recoveryAction = "拒絕", sourceEvidence = "需求1" } },
+        operationContracts = new[] {
+            new { id = "op_10", atomicOperationId = "aop_01", ownerModule = "DocService", name = "CreateDoc", actorOrRole = "Staff", parameters = new[] { new { name = "id", type = "Guid", required = true } }, returnType = "Result<DocDto>", errorCodes = new[] { "FORBIDDEN" }, idempotencyScope = "", isAsync = true, sourceEvidence = "aop_01", capabilityIds = new[] { "cap_01" } }
+        },
+        acceptanceAssertions = new[] { new { id = "ac_10", capabilityOrDecisionRef = "cap_01", given = "有效請求", when = "建立單據管理", then = "回傳 DocDto", expectedErrorCode = "", sourceEvidence = "需求1" } },
+        securityPermissionsAndErrors = "RBAC"
+    });
+    // Repair delta intentionally reuses colliding "dto_10" / "op_10" IDs for new items -> stable ID resolver MUST keep existing dto_10/op_10 untouched and assign dto_11/op_11 to new items!
+    var repair = System.Text.Json.JsonSerializer.Serialize(new {
+        repairedSections = new[] { "dtoContracts", "operationContracts" },
+        summary = "補齊 CancelDoc 操作與 CancelDto。",
+        dtoContracts = new[] { new { id = "dto_10", name = "CancelDto", fields = new[] { new { name = "Cancelled", type = "Boolean", required = true, constraints = "" } }, sourceEvidence = "aop_02" } },
+        operationContracts = new[] {
+            new { id = "op_10", atomicOperationId = "aop_02", ownerModule = "DocService", name = "CancelDoc", actorOrRole = "Staff, Manager", parameters = new[] { new { name = "docId", type = "Guid", required = true } }, returnType = "Result<CancelDto>", errorCodes = new[] { "FORBIDDEN" }, idempotencyScope = "", isAsync = true, sourceEvidence = "aop_02", capabilityIds = new[] { "cap_01" } }
+        }
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new FuncHttpHandler(_ => {
+        calls++;
+        var c = calls == 1 ? s1 : calls == 2 ? s2 : repair;
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK) {
+            Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = c } }), System.Text.Encoding.UTF8, "application/json")
+        };
+    }));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed && calls == 3);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var bp = rep.DesignBlueprint!;
+    Assert(bp.DtoContracts.Single(d => d.Name == "DocDto").Id == "dto_10");
+    Assert(bp.DtoContracts.Single(d => d.Name == "CancelDto").Id == "dto_11");
+    Assert(bp.OperationContracts.Single(o => o.Name == "CreateDoc").Id == "op_10");
+    Assert(bp.OperationContracts.Single(o => o.Name == "CancelDoc").Id == "op_11");
+    Assert(bp.ContractCoverage!.MeetsCompleteCoreSpecGate && bp.ContractCoverage.CoveredAtomicOperationCount == 2);
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {

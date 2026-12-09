@@ -202,8 +202,11 @@ public sealed record AiDesignBlueprint(
     public AiErrorCodeSpec[] ErrorCodeCatalog {get;init;}=[];
     public AiBusinessInvariantSpec[] BusinessInvariants {get;init;}=[];
     public AiAcceptanceAssertionSpec[] AcceptanceAssertions {get;init;}=[];
+    public AiRequiredAtomicOperation[] RequiredAtomicOperations {get;init;}=[];
+    public AiEnumContract[] EnumContracts {get;init;}=[];
     public AiContractConsistencyFinding[] ContractFindings {get;init;}=[];
     public AiContractRepairRecord[] ContractRepairHistory {get;init;}=[];
+    public AiContractCoverageSummary? ContractCoverage {get;init;}
     public string ArchitectureAnalysisMode {get;init;}="SinglePass";
 }
 
@@ -317,6 +320,7 @@ public sealed record AiDesignQualityReport(
     public string DesignScope {get;init;}="CoreWithMockableExternals";
     public string MaturityScopeDisclosure {get;init;}="";
     public AiContractConsistencyFinding[] ContractConsistencyFindings {get;init;}=[];
+    public AiContractCoverageSummary? ContractCoverage {get;init;}
 }
 
 public sealed record DesignMaturityEvaluation(
@@ -384,7 +388,8 @@ public static class DesignMaturityGateEvaluator
         IReadOnlyList<AiSpecGapFinding> specGaps,
         IReadOnlyList<AiCapabilityCoverageFinding> coverageFindings,
         bool hasUnbackedRawBlockers = false,
-        IReadOnlyList<AiContractConsistencyFinding>? contractFindings = null)
+        IReadOnlyList<AiContractConsistencyFinding>? contractFindings = null,
+        AiContractCoverageSummary? contractCoverage = null)
     {
         var scope = NormalizeScope(designScope);
         var normalizedGaps = new List<AiSpecGapFinding>(specGaps.Count);
@@ -479,7 +484,11 @@ public static class DesignMaturityGateEvaluator
                 AddReason($"契約一致性問題（{cf.Category}／{cf.IssueKind} @ {cf.Location}）：{cf.Description}");
         }
 
-        var hasVerifiedBlocker = blockingOverlaps.Length > 0 || blockingAnswers.Length > 0 || blockingGaps.Length > 0 || blockingCoverage.Length > 0 || blockingContracts.Length > 0;
+        var incompleteCoreCoverage = contractCoverage is not null && !contractCoverage.MeetsCompleteCoreSpecGate;
+        if (incompleteCoreCoverage && blockingContracts.Length == 0)
+            AddReason($"整體契約覆蓋未達完整門檻：{contractCoverage!.Summary}");
+
+        var hasVerifiedBlocker = blockingOverlaps.Length > 0 || blockingAnswers.Length > 0 || blockingGaps.Length > 0 || blockingCoverage.Length > 0 || blockingContracts.Length > 0 || incompleteCoreCoverage;
 
         string verdict;
         string disclosure = "";

@@ -358,6 +358,28 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             }
             sb.AppendLine();
         }
+        if(bp?.EnumContracts is {Length:>0}) {
+            sb.AppendLine("### 單一權威列舉定義（Canonical Enums — 全文件唯一基準）");
+            sb.AppendLine("| 識別 | 列舉名稱 | 權威成員集合 | 來源 |");
+            sb.AppendLine("| --- | --- | --- | --- |");
+            foreach(var ec in bp.EnumContracts)
+                sb.AppendLine($"| `{ec.Id}` | `{ec.Name}` | `{string.Join(" | ",ec.Values)}` | {ec.SourceEvidence} |");
+            sb.AppendLine();
+        }
+        if(bp?.RequiredAtomicOperations is {Length:>0}) {
+            sb.AppendLine("### 必要原子操作覆蓋對照表（Atomic Operation Coverage Matrix）");
+            sb.AppendLine("| 識別 | 所屬能力 | 原子操作名稱 | 允許角色 | 對應操作契約 | 負責模組 | 覆蓋狀態 | 來源 |");
+            sb.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- |");
+            foreach(var aop in bp.RequiredAtomicOperations) {
+                var matchedOp=DesignContractConsistencyValidator.FindMatchingOperationContract(aop,bp.OperationContracts);
+                var status=aop.HasUnresolvedRule?"`待確認`":(matchedOp is not null?"`Covered`":"`Missing`");
+                var opRef=matchedOp is not null?$"`{matchedOp.Id}` `{matchedOp.Name}`":"—";
+                var owner=matchedOp is not null?$"`{matchedOp.OwnerModule}`":"—";
+                var role=string.IsNullOrWhiteSpace(aop.AllowedRoles)?"—":aop.AllowedRoles;
+                sb.AppendLine($"| `{aop.Id}` | `{aop.CapabilityId}` | {aop.Name} | {role} | {opRef} | {owner} | {status} | {aop.SourceEvidence} |");
+            }
+            sb.AppendLine();
+        }
         if(bp?.CoreDataModels is {Length:>0}) {
             sb.AppendLine("### 核心資料模型與約束（Core Data Models）");
             sb.AppendLine("| 實體名稱 | 關鍵欄位與型別 | 關聯 | 檢核與並發約束 |");
@@ -436,7 +458,24 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             var clsLabel=m.ProposedClassification==ModuleClassification.SharedCandidate?"共用候選（尚未晉升正式共用）":"本案專用（Internal）";
             sb.AppendLine($"### 5.{idx+1} {m.Responsibility}");
             sb.AppendLine($"- **分類**：{clsLabel}");
-            sb.AppendLine($"- **輸入／輸出與介面契約**：{m.InterfaceContract}");
+            var authOps=(bp?.OperationContracts ?? []).Where(o=>o.OwnerModule.Equals(m.Responsibility,StringComparison.OrdinalIgnoreCase)).ToArray();
+            if(authOps.Length>0) {
+                sb.AppendLine("- **權威操作契約（單一契約基準）**：");
+                foreach(var aop in authOps) {
+                    var aps=string.Join(", ",aop.Parameters.Select(p=>$"{p.Name}: {p.Type}{(p.Required?"":"?")}"));
+                    var aErr=aop.ErrorCodes.Length>0?$" | Errors: {string.Join(", ",aop.ErrorCodes)}":"";
+                    var aRole=string.IsNullOrWhiteSpace(aop.ActorOrRole)?"":$" [Roles: {aop.ActorOrRole}]";
+                    sb.AppendLine($"  - `{aop.Id}` `{(aop.IsAsync?"async ":"")}{aop.Name}({aps}) -> {aop.ReturnType}`{aRole}{aErr}");
+                }
+                var freeTextMethods=System.Text.RegularExpressions.Regex.Matches(m.InterfaceContract ?? "",@"\b([A-Z][A-Za-z0-9_]{2,})\s*\(")
+                    .Select(mx=>mx.Groups[1].Value).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                var authNames=authOps.Select(o=>o.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var divergingNames=freeTextMethods.Where(fn=>!authNames.Contains(fn) && !authNames.Contains(fn.Replace("Async","",StringComparison.OrdinalIgnoreCase))).ToArray();
+                if(divergingNames.Length>0)
+                    sb.AppendLine($"- **⚠️ 自由敘述與權威契約差異揭露**：草稿原敘述提及 `{string.Join("、",divergingNames)}` 與上述權威操作契約不一致；**開發請以上述權威操作契約為準**（保留原敘述供核對：{m.InterfaceContract}）。");
+            } else {
+                sb.AppendLine($"- **輸入／輸出與介面契約**：{m.InterfaceContract}");
+            }
             sb.AppendLine($"- **設計考量與相依關係**：{m.ChangeReason}");
             if(aiModByName.TryGetValue(m.Responsibility,out var matchedMod)) {
                 if(!string.IsNullOrWhiteSpace(matchedMod.ModuleRole)) sb.AppendLine($"- **模組角色**：`{matchedMod.ModuleRole}`");
@@ -500,6 +539,18 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
                 sb.AppendLine($"- **已確認開發範圍**：{DesignMaturityGateEvaluator.FormatScopeLabel(preparation.DesignScope)}（`{preparation.DesignScope}`）");
             if(!string.IsNullOrWhiteSpace(preparation?.QualityGateDecisionNote))
                 sb.AppendLine($"- **工程師模組化決策紀錄**：{preparation.QualityGateDecisionNote}");
+            sb.AppendLine();
+        }
+        var covSummary=qg?.ContractCoverage ?? bp?.ContractCoverage;
+        if(covSummary is not null) {
+            sb.AppendLine("### 整體契約覆蓋核對（Overall Contract Coverage Gate）");
+            sb.AppendLine($"- **核對摘要**：{covSummary.Summary}");
+            sb.AppendLine($"- **核心契約完整門檻**：`{(covSummary.MeetsCompleteCoreSpecGate?"PASSED":"INCOMPLETE")}`");
+            if(covSummary.MissingCriticalInfoItems.Length>0) {
+                sb.AppendLine("- **尚未取得之關鍵資訊／待確認規則**：");
+                foreach(var mi in covSummary.MissingCriticalInfoItems)
+                    sb.AppendLine($"  - {mi}");
+            }
             sb.AppendLine();
         }
         if(bp?.ContractRepairHistory is {Length:>0}) {
