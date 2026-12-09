@@ -439,7 +439,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                  - `AiHypothesisOrRisk`（AI 推論或風險假設，例如在尚未確認是否並行操作前假設需要互斥鎖）：**一律設 `isBlocking=false`、`severity="Low"` 或 `"Medium"`（列為建議改善）**。
                  - `UserDecisionRequired`（真正需要使用者決定的關鍵業務／操作決策，如多個作業點依序或並行執行、關鍵業務規則、權限範圍或驗收門檻，且原始資料確實無法判斷）：若尚未決定且直接影響核心開發實作，設 `isBlocking=true`（維持 Fail-Closed）；否則列為 `UnresolvedRequirement`（`isBlocking=false`）。
                  - `UnresolvedRequirement`（不影響核心設計的待確認事項，例如非阻擋細節或「由 AI 建議」之次要假設）：設 `isBlocking=false` 列為待確認。
-                 - `MissingMandatorySpec`（確實阻礙開發的重大缺漏，例如無法實作的必要介面契約、核心能力遺漏或版本衝突）：設 `isBlocking=true`、`severity="High"` 或 `"Critical"`，並附上具體證據來源與修正方式。
+                 - `ExternalSpecPending`（外部系統／硬體閘道／第三方 API 的詳細欄位、認證方式或錯誤碼尚未取得，但核心業務規則與安全行為已確認，且外部依賴已透過共用抽象介面與獨立 Adapter 隔離，可先以 Mock 開發核心）：明確標記 `evidenceBasis="ExternalSpecPending"`、`hasPortAdapterIsolation=true|false`、`involvesUndefinedSafetyControl=true|false`（若安全行為本身未定義，必須設 `involvesUndefinedSafetyControl=true`）；最終是否阻擋由系統確定性政策依設計範圍決定。
+                 - `MissingMandatorySpec`（確實阻礙開發的重大缺漏，例如缺少核心介面契約、核心能力遺漏、高風險安全控制未定義或版本衝突）：設 `isBlocking=true`、`severity="High"` 或 `"Critical"`，並附上具體證據來源與修正方式。
               2. **模組化深度審查（絕不可只看模組名稱字串是否相同）**：綜合比較已選模組的「實際職責、I/O 契約、相依方向、在流程圖負責的節點」，精準找出：
                  - Duplicate（功能重複）、Overlap（職責重疊）、BoundaryCrossover（編排層包辦底層執行／工具呼叫，標記 High）、CircularDependency（循環相依，標記 High）、OverSplit（過度拆分）或 MissingCapability（缺少必要模組責任）。
                  - 若設計中並無重複與邊界衝突，不可硬湊問題；每個發現必須引用具體模組名稱與流程節點。
@@ -568,7 +569,9 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                   "specGaps": [
                     {
                       "category": "InterfaceContract|DataFormat|ErrorHandling|PassFailCriteria|DeviceResourceSafety|PermissionSecurity|AcceptanceTest|ReuseVerification",
-                      "evidenceBasis": "MissingMandatorySpec|UserDecisionRequired|UnresolvedRequirement|AiResolvedTechnical|AiRecommendedPendingAdoption|AiHypothesisOrRisk|DefinedFact",
+                      "evidenceBasis": "MissingMandatorySpec|ExternalSpecPending|UserDecisionRequired|UnresolvedRequirement|AiResolvedTechnical|AiRecommendedPendingAdoption|AiHypothesisOrRisk|DefinedFact",
+                      "hasPortAdapterIsolation": false,
+                      "involvesUndefinedSafetyControl": false,
                       "severity": "Low|Medium|High|Critical",
                       "title": "項目名稱",
                       "blockingReason": "依據實際證據說明影響（禁止僅憑假設拉高嚴重度）",
@@ -960,6 +963,69 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             catch { /* Ignore malformed optional input metadata; LLM findings remain intact */ }
         }
 
+        // Extract authoritative Quality Gate input ONCE upfront (Fail-Closed!) so both specGaps and coverageFindings use exact deterministic evidence.
+        var gateInput = ExtractQualityGateInputEvidence(request, store);
+
+        bool HasActivePortAdapterIsolationForExternalGap()
+        {
+            var hasAnyActiveAdapter = gateInput.SelectedByName.Values.Any(m =>
+                m.ResponsibilityAndDependencies.Contains("角色：ExternalAdapter", StringComparison.OrdinalIgnoreCase) ||
+                m.Name.Contains("Adapter", StringComparison.OrdinalIgnoreCase));
+
+            if (gateInput.SharedInterfaces.Count > 0)
+            {
+                if (gateInput.SharedInterfaces.Any(sif => sif.ConcreteAdapters.Any(a => gateInput.SelectedByName.ContainsKey(a.Trim()))))
+                    return true;
+                if (hasAnyActiveAdapter && gateInput.SharedInterfaces.Any(sif =>
+                    gateInput.SelectedByName.Values.Any(m => m.ResponsibilityAndDependencies.Contains(sif.InterfaceName, StringComparison.OrdinalIgnoreCase))))
+                    return true;
+            }
+            return hasAnyActiveAdapter && gateInput.SelectedByName.Values.Any(m => m.ResponsibilityAndDependencies.Contains("共用介面：", StringComparison.Ordinal));
+        }
+
+        bool IsExternalVendorSpecPendingGap(string category, string title, string reason, string evidenceSource)
+        {
+            if (category.Equals("DeviceResourceSafety", StringComparison.OrdinalIgnoreCase) ||
+                category.Equals("SafetyControl", StringComparison.OrdinalIgnoreCase))
+                return false;
+            var combined = $"{title} {reason} {evidenceSource}";
+            var mentionsExternalApi = combined.Contains("外部 API", StringComparison.OrdinalIgnoreCase) ||
+                                      combined.Contains("外部API", StringComparison.OrdinalIgnoreCase) ||
+                                      combined.Contains("API 規格", StringComparison.OrdinalIgnoreCase) ||
+                                      combined.Contains("API規格", StringComparison.OrdinalIgnoreCase) ||
+                                      combined.Contains("閘道 API", StringComparison.OrdinalIgnoreCase) ||
+                                      combined.Contains("閘道API", StringComparison.OrdinalIgnoreCase) ||
+                                      combined.Contains("第三方 API", StringComparison.OrdinalIgnoreCase) ||
+                                      combined.Contains("廠商 API", StringComparison.OrdinalIgnoreCase) ||
+                                      combined.Contains("介面詳細規格", StringComparison.OrdinalIgnoreCase);
+            var mentionsPendingDetails = combined.Contains("尚未取得", StringComparison.Ordinal) ||
+                                         combined.Contains("待查證", StringComparison.Ordinal) ||
+                                         combined.Contains("未提供", StringComparison.Ordinal) ||
+                                         combined.Contains("未定義", StringComparison.Ordinal) ||
+                                         combined.Contains("規格缺失", StringComparison.Ordinal) ||
+                                         combined.Contains("具體欄位", StringComparison.Ordinal) ||
+                                         combined.Contains("錯誤碼", StringComparison.Ordinal) ||
+                                         combined.Contains("驗證方式", StringComparison.Ordinal);
+            return mentionsExternalApi && mentionsPendingDetails;
+        }
+
+        bool IsUndefinedSafetyControlGap(string category, string title, string reason, bool llmSafetyFlag)
+        {
+            if (llmSafetyFlag) return true;
+            if (category.Equals("DeviceResourceSafety", StringComparison.OrdinalIgnoreCase) ||
+                category.Equals("SafetyControl", StringComparison.OrdinalIgnoreCase))
+            {
+                var combined = $"{title} {reason}";
+                return combined.Contains("安全", StringComparison.Ordinal) ||
+                       combined.Contains("斷電", StringComparison.Ordinal) ||
+                       combined.Contains("門禁", StringComparison.Ordinal) ||
+                       combined.Contains("緊急停止", StringComparison.Ordinal) ||
+                       combined.Contains("設備控制", StringComparison.Ordinal) ||
+                       combined.Contains("實體", StringComparison.Ordinal);
+            }
+            return false;
+        }
+
         var specGaps = new List<AiSpecGapFinding>();
         if (qg.TryGetProperty("specGaps", out var sgEl) && sgEl.ValueKind == JsonValueKind.Array)
         {
@@ -973,47 +1039,47 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 var cleanTitle = Truncate(title ?? blockingReason!, 200);
                 if (!seenGapTitles.Add(cleanTitle)) continue;
 
+                var category = Truncate(GetStr(item, "category", "type") ?? "InterfaceContract", 64);
+                var evSource = Truncate(GetStr(item, "evidenceSource", "source", "evidence") ?? "需求內容與流程圖節點", 400);
                 var rawBasis = (GetStr(item, "evidenceBasis", "basis", "classification") ?? "").Trim();
-                var basis = NormalizeEvidenceBasis(rawBasis);
+                var basis = rawBasis.Equals("ExternalSpecPending", StringComparison.OrdinalIgnoreCase) || rawBasis.Contains("ExternalSpec", StringComparison.OrdinalIgnoreCase) || rawBasis.Contains("ExternalApi", StringComparison.OrdinalIgnoreCase)
+                    ? "ExternalSpecPending"
+                    : NormalizeEvidenceBasis(rawBasis);
+                if (basis == "DefinedFact") continue;
+
                 var sev = NormalizeSeverity(GetStr(item, "severity"));
                 var isBlocking = item.TryGetProperty("isBlocking", out var blk) && blk.ValueKind == JsonValueKind.True;
+                var llmSafety = item.TryGetProperty("involvesUndefinedSafetyControl", out var sf) && sf.ValueKind == JsonValueKind.True;
+                var llmIsolated = item.TryGetProperty("hasPortAdapterIsolation", out var iso) && iso.ValueKind == JsonValueKind.True;
 
-                // Programmatic anti-inflation & anti-quiz guardrail:
-                // - DefinedFact cannot be treated as a blocking gap.
-                // - AiResolvedTechnical (technical knowledge AI can solve itself), AiRecommendedPendingAdoption,
-                //   and AiHypothesisOrRisk MUST remain non-blocking Advisory (severity <= Medium).
-                // - UserDecisionRequired (critical business choice) and MissingMandatorySpec keep blocking Fail-Closed!
-                if (basis == "DefinedFact")
+                var safetyGap = basis is not ("AiResolvedTechnical" or "AiRecommendedPendingAdoption" or "AiHypothesisOrRisk") &&
+                                IsUndefinedSafetyControlGap(category, cleanTitle, blockingReason ?? "", llmSafety);
+                if (!safetyGap && basis is "MissingMandatorySpec" or "UnresolvedRequirement" &&
+                    IsExternalVendorSpecPendingGap(category, cleanTitle, blockingReason ?? "", evSource))
                 {
-                    continue;
+                    basis = "ExternalSpecPending";
                 }
-                if (basis is "AiResolvedTechnical" or "AiRecommendedPendingAdoption" or "AiHypothesisOrRisk")
-                {
-                    isBlocking = false;
-                    if (sev is "Critical" or "High") sev = "Medium";
-                }
-                else if (basis is "MissingMandatorySpec" or "UserDecisionRequired" && sev is "Critical" or "High")
-                {
-                    isBlocking = true;
-                }
+
+                var hasIsolation = basis == "ExternalSpecPending" && (HasActivePortAdapterIsolationForExternalGap() || (llmIsolated && gateInput.SelectedByName.Count > 0));
 
                 specGaps.Add(new AiSpecGapFinding(
-                    Truncate(GetStr(item, "category", "type") ?? "InterfaceContract", 64),
+                    category,
                     sev,
                     cleanTitle,
                     Truncate(blockingReason ?? title!, 800),
                     Truncate(GetStr(item, "concreteFix", "fix", "suggestedFix") ?? "請於設計說明或模組契約補充明確規格與驗收條件。", 800),
-                    Truncate(GetStr(item, "evidenceSource", "source", "evidence") ?? "需求內容與流程圖節點", 400),
+                    evSource,
                     isBlocking)
                 {
-                    EvidenceBasis = basis
+                    EvidenceBasis = basis,
+                    HasPortAdapterIsolation = hasIsolation,
+                    InvolvesUndefinedSafetyControl = safetyGap
                 });
             }
         }
 
         // Parse capabilityCoverageFindings with deterministic evidence-based verification against active selectedModules & RequiredCapabilities.
         // Rules: NEVER default missing status to Covered; NEVER count rejected/unadopted modules; NEVER accept Covered without concrete contract/boundary evidence.
-        var gateInput = ExtractQualityGateInputEvidence(request, store);
         var coverageFindings = new List<AiCapabilityCoverageFinding>();
         var seenCap = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -1154,53 +1220,20 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
         }
 
-        // Programmatic verdict enforcement: NEVER allow PASS when real blocking gaps, high/critical overlaps, or OffTopic/Conflict exist,
-        // and NEVER inflate pure non-blocking AiHypothesisOrRisk items into NEEDS_REVISION!
-        var hasBlockingOverlap = overlaps.Any(o => o.Severity is "High" or "Critical" && o.OverlapType is "Duplicate" or "Overlap" or "BoundaryCrossover" or "CircularDependency");
-        var hasBlockingAnswerIssue = consistency.Any(c => c.FindingType is "OffTopic" or "Conflict" or "VersionConflict" or "Contradiction");
-        var hasBlockingGap = specGaps.Any(g => g.IsBlocking);
-
-        var blockingReasons = new List<string>();
-        void AddDistinctBlocker(string text)
-        {
-            var trimmed = Truncate(text.Trim(), 400);
-            if (string.IsNullOrWhiteSpace(trimmed)) return;
-            if (!blockingReasons.Any(r => r.Equals(trimmed, StringComparison.OrdinalIgnoreCase)))
-                blockingReasons.Add(trimmed);
-        }
-
-        if (hasBlockingOverlap)
-        {
-            foreach (var o in overlaps.Where(x => x.Severity is "High" or "Critical" && x.OverlapType is "Duplicate" or "Overlap" or "BoundaryCrossover" or "CircularDependency").Take(5))
-                AddDistinctBlocker($"模組化問題（{o.OverlapType}）：{string.Join("／", o.InvolvedModules)} — {o.Reason}");
-        }
-        if (hasBlockingAnswerIssue)
-        {
-            foreach (var c in consistency.Where(x => x.FindingType is "OffTopic" or "Conflict" or "VersionConflict" or "Contradiction").Take(5))
-                AddDistinctBlocker($"回答審查（{c.FindingType}）：{c.QuestionText} — {c.Explanation}");
-        }
-        if (hasBlockingGap)
-        {
-            foreach (var g in specGaps.Where(x => x.IsBlocking).Take(5))
-                AddDistinctBlocker($"必要規格缺漏（{g.Category}）：{g.Title} — {g.BlockingReason}");
-        }
-        // Final blockers MUST have traceable structured evidence (High/Critical module overlap or cycle,
-        // OffTopic/Conflict answer, or verified blocking SpecGap). NEVER block solely on unbacked raw LLM blockingReasons.
-        var hasVerifiedBlocker = hasBlockingOverlap || hasBlockingAnswerIssue || hasBlockingGap;
-
-        var rawVerdict = (GetStr(qg, "verdict", "status", "result") ?? "NEEDS_REVISION").Trim().ToUpperInvariant();
-        var verdict = rawVerdict is "PASS" or "NEEDS_REVISION" or "REVIEW_REQUIRED" ? rawVerdict : "REVIEW_REQUIRED";
-        if (hasVerifiedBlocker)
-            verdict = "NEEDS_REVISION";
-        else
-        {
-            var hasAdvisoryOrPending = specGaps.Count > 0 || overlaps.Count > 0 || consistency.Any(c => c.FindingType is "Unresolved" or "Ambiguous");
-            var hasUnbackedRawBlockers = GetStrArray(qg, "blockingReasons", "blockers").Length > 0;
-            if (verdict == "NEEDS_REVISION")
-                verdict = (hasAdvisoryOrPending || hasUnbackedRawBlockers) ? "REVIEW_REQUIRED" : "PASS";
-            else if (verdict == "PASS" && (hasAdvisoryOrPending || hasUnbackedRawBlockers))
-                verdict = "REVIEW_REQUIRED";
-        }
+        // Deterministic maturity verdict policy (Rules A, B, C, D, E):
+        // Final verdict is computed PURELY by DesignMaturityGateEvaluator from structured evidence + designScope (ignoring LLM verdict oscillation!).
+        var hasUnbackedRawBlockers = GetStrArray(qg, "blockingReasons", "blockers").Length > 0;
+        var maturityEval = DesignMaturityGateEvaluator.Evaluate(
+            gateInput.DesignScope,
+            overlaps,
+            consistency,
+            specGaps,
+            coverageFindings,
+            hasUnbackedRawBlockers);
+        var verdict = maturityEval.Verdict;
+        var blockingReasons = maturityEval.BlockingReasons.ToList();
+        specGaps = maturityEval.NormalizedSpecGaps.ToList();
+        var hasVerifiedBlocker = maturityEval.HasVerifiedBlocker;
 
         var reuseAssessment = EnforceHonestReuseWording(
             GetStr(qg, "reuseVerificationAssessment", "reuseAssessment")
@@ -1239,9 +1272,13 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
         }
 
+        var finalSummary = !string.IsNullOrWhiteSpace(maturityEval.MaturityScopeDisclosure) && !summary.Contains("不代表", StringComparison.Ordinal)
+            ? $"{summary.Trim()}（{maturityEval.MaturityScopeDisclosure}）"
+            : summary;
+
         return new AiDesignQualityReport(
             verdict,
-            Truncate(summary, 1500),
+            Truncate(finalSummary, 1500),
             blockingReasons.Distinct(StringComparer.Ordinal).Take(16).ToArray(),
             overlaps.ToArray(),
             plan,
@@ -1251,7 +1288,9 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             GetStrArray(qg, "engineerNextActions", "nextActions", "actions"))
         {
             CapabilityCoverageFindings = coverageFindings.ToArray(),
-            ArchitectureChecks = archChecks.ToArray()
+            ArchitectureChecks = archChecks.ToArray(),
+            DesignScope = gateInput.DesignScope,
+            MaturityScopeDisclosure = maturityEval.MaturityScopeDisclosure
         };
     }
 
@@ -1808,10 +1847,12 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             - 若你自檢發現某必要功能尚未被完整承接，請直接補足對應模組或於 `remediationProposal` 給出具體補齊方案，絕不可丟給工程師自己設計！
             - **開發級契約與一致性要求（供未參與討論之開發者直接實作）**：
               1. `nonGoals`：明確列出本系統**不做**的項目與外部系統邊界，避免範圍膨脹。
-              2. `coreDataModels`：列出核心資料實體、關鍵欄位與型別、關聯與約束條件（如唯一鍵、範圍限制、並發鎖定鍵）。
-              3. `stateLifecycles`：列出具狀態流轉之核心實體、所有合法狀態、允許轉換規則及失敗／異常回退狀態。
-              4. `interfaceContract` 與 `contractOperations` 必須寫出**具體方法簽章、主要參數、回傳資料結構與明確錯誤碼**（如 `Create(userId, itemId, start, end) -> Result<Record> | Errors: CONFLICT, FORBIDDEN`），不可只寫籠統敘述！
-              5. `dependencies` 中引用之所有內部模組或介面名稱，**必須與 `suggestedModules` 或 `sharedInterfaces` 名稱完全一致**，禁止引用不存在於清單中之幽靈模組！
+              2. `coreDataModels`：列出**所有**核心資料實體（凡關聯或權限規則引用到的主體如使用者／角色實體皆須明確定義，不可只出現在關聯欄位卻缺實體定義），包含關鍵欄位與型別、時區約定（如 UTC）、關聯及資料庫級唯一／並發約束。
+              3. `stateLifecycles`：列出具狀態流轉之核心實體、所有合法狀態、允許轉換規則及失敗／異常回退狀態；**每個異常或寬限狀態皆須明確定義後續恢復或終止轉換**，不可留下無出口的懸空狀態。
+              4. `interfaceContract` 與 `contractOperations` 必須寫出**具體方法簽章（涵蓋主流程、查詢、取消／修改、管理員維護與背景排程操作）、操作者身份／權限上下文（若有 RBAC）、主要 DTO 欄位與統一錯誤碼**（如 `Create(actor, itemId, startUtc, endUtc) -> Result<RecordDto{id,status}> | Errors: CONFLICT, FORBIDDEN, VALIDATION_ERROR`），不可只寫籠統敘述！
+              5. `dependencies` 中引用之所有內部模組或介面名稱，**必須與 `suggestedModules` 或 `sharedInterfaces` 名稱完全一致**；上層編排模組（`Orchestrator`）須依賴**抽象 `sharedInterfaces`（依賴反轉）**而非具體 `ExternalAdapter`，且禁止兩個模組重複宣告相同核心計算職責。
+              6. `securityPermissionsAndErrors`：不可只寫一句口號，必須具體列出：(a) 角色權限矩陣（RBAC）；(b) 並發競態與資料庫鎖定防護；(c) 外部呼叫逾時、重試／退避、冪等鍵與部分失敗補償策略；(d) 輸入檢核與稽核日誌關鍵欄位。
+              7. `acceptanceTests`：必須提供可對應單元／整合測試斷言的具體案例，涵蓋正常主流程、數值與時間邊界、並發競態、RBAC 越權拒絕、外部失敗復原與報表／資料正確性。
             - `reuseAssessment` 必須誠實：僅依授權目錄比對，未查得者標示「授權目錄未查得，待人工查證既有公司能力，不可假設不存在」。
 
             請以繁體中文輸出**嚴格單一 JSON 物件**（不要加 Markdown 圍欄或額外文字）：
@@ -1873,8 +1914,15 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 }
               ],
               "reuseAndModularityAssessment": "整體模組化設計、高內聚低耦合與授權目錄查證說明",
+              "securityPermissionsAndErrors": "具體條列：(1) RBAC 角色權限矩陣與操作者驗證方式；(2) 並發競態保護（資料庫唯一／排他約束或鎖定策略）；(3) 外部介面逾時、重試、冪等鍵與失敗回滾／補償策略；(4) 輸入安全驗證與稽核日誌欄位。",
               "developmentTasks": ["具體開發工作項目 1", "具體開發工作項目 2"],
-              "acceptanceTests": ["正常情境驗收：...", "異常與恢復情境驗收：..."]
+              "acceptanceTests": [
+                "正常主流程：Given ... When ... Then ...",
+                "邊界條件：驗證時間／數量／大小上下限邊界值",
+                "並發競態：多請求同時競爭同一資源時僅一筆成功且其餘回傳 CONFLICT",
+                "權限隔離：一般角色執行受限操作或操作他人資源時回傳 FORBIDDEN",
+                "外部異常與恢復：模擬外部介面失敗／逾時時不靜默失敗且狀態正確回退或可重試"
+              ]
             }
             """;
 
@@ -1966,6 +2014,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 var lifecycles = ParseStateLifecycleSpecs(rootEl);
                 var archFlow = GetStr(rootEl, "systemArchitectureAndDataFlow", "architecture", "dataFlow");
                 var reuseMod = GetStr(rootEl, "reuseAndModularityAssessment", "modularityAssessment", "reuseAssessment");
+                var secErr = GetStr(rootEl, "securityPermissionsAndErrors", "securityAndErrorHandling", "security");
                 var devTasks = GetStrArray(rootEl, "developmentTasks", "tasks", "workItems");
                 var accTests = GetStrArray(rootEl, "acceptanceTests", "testCases", "acceptanceCriteria");
 
@@ -1979,6 +2028,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     CoreDataModels = dataModels.Length > 0 ? dataModels : stage1.CoreDataModels,
                     StateLifecycles = lifecycles.Length > 0 ? lifecycles : stage1.StateLifecycles,
                     ReuseAndModularityAssessment = !string.IsNullOrWhiteSpace(reuseMod) ? Truncate(EnforceHonestReuseWording(reuseMod), 2500) : stage1.ReuseAndModularityAssessment,
+                    SecurityPermissionsAndErrors = !string.IsNullOrWhiteSpace(secErr) ? Truncate(secErr, 3500) : stage1.SecurityPermissionsAndErrors,
                     DevelopmentTasks = devTasks.Length > 0 ? devTasks : stage1.DevelopmentTasks,
                     AcceptanceTests = accTests.Length > 0 ? accTests : stage1.AcceptanceTests,
                     ArchitectureAnalysisMode = "TwoStage"
@@ -1996,10 +2046,13 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
     }
 
     private sealed record GateSelectedModuleEvidence(string Name, string InterfaceContract, string ResponsibilityAndDependencies);
+    private sealed record GateSharedInterfaceEvidence(string InterfaceName, string[] ConcreteAdapters, string[] UnverifiedCapabilities);
     private sealed record GateInputEvidence(
         bool HasSelectedModules,
         Dictionary<string, GateSelectedModuleEvidence> SelectedByName,
-        List<AiRequiredCapability> RequiredCapabilities);
+        List<AiRequiredCapability> RequiredCapabilities,
+        List<GateSharedInterfaceEvidence> SharedInterfaces,
+        string DesignScope);
 
     private static bool IsPlaceholderEvidence(string? text)
     {
@@ -2044,6 +2097,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
     {
         var selectedByName = new Dictionary<string, GateSelectedModuleEvidence>(StringComparer.OrdinalIgnoreCase);
         var reqCaps = new List<AiRequiredCapability>();
+        var sharedIfs = new List<GateSharedInterfaceEvidence>();
+        var designScope = DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals;
         var foundAuthoritative = false;
 
         foreach (var inp in request.Inputs)
@@ -2100,6 +2155,23 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                         "品質 Gate 權威輸入證據缺少必要陣列欄位 selectedModules，依 Fail-Closed 原則阻止本次品質檢查完成。");
 
                 foundAuthoritative = true;
+                var rawScope = GetStr(rootEl, "designScope", "scope");
+                if (!string.IsNullOrWhiteSpace(rawScope))
+                    designScope = DesignMaturityGateEvaluator.NormalizeScope(rawScope);
+
+                if (rootEl.TryGetProperty("sharedInterfaces", out var sifEl) && sifEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var sif in sifEl.EnumerateArray())
+                    {
+                        if (sif.ValueKind != JsonValueKind.Object) continue;
+                        var ifName = (GetStr(sif, "InterfaceName", "interfaceName", "name") ?? "").Trim();
+                        if (string.IsNullOrWhiteSpace(ifName)) continue;
+                        sharedIfs.Add(new GateSharedInterfaceEvidence(
+                            ifName,
+                            GetStrArray(sif, "ConcreteAdapters", "concreteAdapters", "adapters"),
+                            GetStrArray(sif, "UnverifiedCapabilities", "unverifiedCapabilities")));
+                    }
+                }
                 foreach (var m in smEl.EnumerateArray())
                 {
                     if (m.ValueKind != JsonValueKind.Object)
@@ -2145,7 +2217,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             throw new QualityGateEvidenceException(
                 "品質 Gate 缺少有效權威輸入證據（ai-quality-gate-input），依 Fail-Closed 原則阻止本次品質檢查完成，不得以模型自評替代。");
 
-        return new GateInputEvidence(true, selectedByName, reqCaps);
+        return new GateInputEvidence(true, selectedByName, reqCaps, sharedIfs, designScope);
     }
 
     private static List<string> EvaluateActiveModulesCoverageEvidence(

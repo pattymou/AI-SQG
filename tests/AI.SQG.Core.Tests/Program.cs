@@ -2032,6 +2032,129 @@ static AiInputReference PutValidGateInput(InMemoryArtifactStore store, ProjectId
     return new(pid, id, AiInputKind.DocumentText, new("phase1-dev", key), dig, "application/json", "ReadSuccess");
 }
 
+checks.Add(("DesignMaturityGateEvaluator Rule A: external API pending WITH Port/Adapter isolation under CoreWithMockableExternals yields REVIEW_REQUIRED with explicit disclosure (never pretends live integration passed)", () => {
+    var gaps = new[] {
+        new AiSpecGapFinding("InterfaceContract", "High", "外部閘道 API 規格待查證", "具體欄位與錯誤碼待向 IT 確認", "以 Port/Adapter 隔離並使用 Mock", "需求", true)
+        { EvidenceBasis = "ExternalSpecPending", HasPortAdapterIsolation = true, InvolvesUndefinedSafetyControl = false }
+    };
+    var eval1 = DesignMaturityGateEvaluator.Evaluate(DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, [], [], gaps, []);
+    var eval2 = DesignMaturityGateEvaluator.Evaluate(DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, [], [], gaps, []);
+    Assert(eval1.Verdict == "REVIEW_REQUIRED" && eval2.Verdict == "REVIEW_REQUIRED");
+    Assert(!eval1.HasVerifiedBlocker && eval1.BlockingReasons.Length == 0);
+    Assert(eval1.MaturityScopeDisclosure.Contains("Mock") && eval1.MaturityScopeDisclosure.Contains("不代表實際外部整合已通過"));
+    return Task.CompletedTask;
+}));
+
+checks.Add(("DesignMaturityGateEvaluator Rule C: external API pending under FullLiveIntegrationRequired OR without Port/Adapter isolation ALWAYS blocks as NEEDS_REVISION", () => {
+    var isolatedGap = new[] {
+        new AiSpecGapFinding("InterfaceContract", "Medium", "外部 API 規格尚未取得", "尚未取得欄位規格", "向 IT 取得契約", "需求", false)
+        { EvidenceBasis = "ExternalSpecPending", HasPortAdapterIsolation = true, InvolvesUndefinedSafetyControl = false }
+    };
+    var evalLive = DesignMaturityGateEvaluator.Evaluate(DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired, [], [], isolatedGap, []);
+    Assert(evalLive.Verdict == "NEEDS_REVISION" && evalLive.HasVerifiedBlocker && evalLive.BlockingReasons.Length == 1);
+
+    var unisolatedGap = new[] {
+        new AiSpecGapFinding("InterfaceContract", "Medium", "外部 API 規格尚未取得", "未透過 Port/Adapter 隔離", "先定義 Port 與 Adapter", "需求", false)
+        { EvidenceBasis = "ExternalSpecPending", HasPortAdapterIsolation = false, InvolvesUndefinedSafetyControl = false }
+    };
+    var evalNoIso = DesignMaturityGateEvaluator.Evaluate(DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, [], [], unisolatedGap, []);
+    Assert(evalNoIso.Verdict == "NEEDS_REVISION" && evalNoIso.HasVerifiedBlocker);
+    return Task.CompletedTask;
+}));
+
+checks.Add(("DesignMaturityGateEvaluator Rule D: undefined safety/physical-access/device-control behavior ALWAYS blocks as NEEDS_REVISION even when Port/Adapter exists", () => {
+    var safetyGap = new[] {
+        new AiSpecGapFinding("DeviceResourceSafety", "Medium", "高風險實體斷電安全行為未定義", "超時未定義是否允許強制斷電，恐損壞實體設備與樣品", "明確定義安全斷電規則", "需求", false)
+        { EvidenceBasis = "ExternalSpecPending", HasPortAdapterIsolation = true, InvolvesUndefinedSafetyControl = true }
+    };
+    var eval = DesignMaturityGateEvaluator.Evaluate(DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, [], [], safetyGap, []);
+    Assert(eval.Verdict == "NEEDS_REVISION" && eval.HasVerifiedBlocker && eval.MaturityScopeDisclosure.Contains("高風險操作"));
+    return Task.CompletedTask;
+}));
+
+checks.Add(("DesignMaturityGateEvaluator Rule B & Rule E: missing core business decision blocks (NEEDS_REVISION), while optional tech optimization stays Advisory (REVIEW_REQUIRED) and clean complete design yields PASS", () => {
+    // Rule B
+    var bizGap = new[] {
+        new AiSpecGapFinding("BusinessRule", "High", "核心逾期處置規則未決", "無法實作核心狀態流轉", "請使用者選擇明確規則", "需求", false)
+        { EvidenceBasis = "UserDecisionRequired" }
+    };
+    Assert(DesignMaturityGateEvaluator.Evaluate(null, [], [], bizGap, []).Verdict == "NEEDS_REVISION");
+
+    // Rule E
+    var optGap = new[] {
+        new AiSpecGapFinding("Performance", "High", "建議新增非必要快取層", "可選效能優化", "視需求評估", "AI", true)
+        { EvidenceBasis = "AiRecommendedPendingAdoption" }
+    };
+    var optEval = DesignMaturityGateEvaluator.Evaluate(null, [], [], optGap, []);
+    Assert(optEval.Verdict == "REVIEW_REQUIRED" && !optEval.HasVerifiedBlocker);
+
+    // Clean complete design -> PASS
+    var cleanEval = DesignMaturityGateEvaluator.Evaluate(DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired, [], [], [], [
+        new AiCapabilityCoverageFinding("核心預約", "需求1", "Covered", ["BookingCoreService"], "具完整契約", false)
+    ]);
+    Assert(cleanEval.Verdict == "PASS" && cleanEval.BlockingReasons.Length == 0);
+    return Task.CompletedTask;
+}));
+
+checks.Add(("DGX AI QualityGate deterministically yields identical REVIEW_REQUIRED regardless of whether LLM guesses PASS or NEEDS_REVISION for isolated ExternalSpecPending", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("核心設計完整但外部 API 欄位尚未向 IT 取得。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+
+    var giBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new {
+        schemaVersion = "ai-quality-gate-input/1.0",
+        designScope = "CoreWithMockableExternals",
+        selectedModules = new[] {
+            new { name = "CoreService", interfaceContract = "Run() -> Ok", responsibilityAndDependencies = "核心領域規則｜角色：CoreImplementation" },
+            new { name = "VendorApiAdapter", interfaceContract = "Call() -> Resp", responsibilityAndDependencies = "封裝外部 API｜角色：ExternalAdapter｜共用介面：IExternalPort" }
+        },
+        sharedInterfaces = new[] {
+            new { InterfaceName = "IExternalPort", ConcreteAdapters = new[] { "VendorApiAdapter" }, UnverifiedCapabilities = new[] { "外部 API 欄位待查證" } }
+        },
+        requiredCapabilities = Array.Empty<object>()
+    });
+    var giId = Guid.NewGuid();
+    var giKey = store.Put(pid.Value, iid, giId, ".json", giBytes);
+    var giDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(giBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        new(pid, giId, AiInputKind.DocumentText, new("phase1-dev", giKey), giDig, "application/json", "ReadSuccess")
+    ]);
+
+    foreach (var llmGuess in new[] { "NEEDS_REVISION", "REVIEW_REQUIRED", "PASS" })
+    {
+        var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
+            observations = new[] { new { topic = "外部規格待查證", conclusion = "已透過 Adapter 隔離。", severity = "Medium", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "補齊外部 API 欄位。" } },
+            qualityGate = new {
+                verdict = llmGuess,
+                verdictSummary = "核心架構完整，外部 API 規格待查證。",
+                blockingReasons = new[] { "外部 API 規格缺失" },
+                moduleOverlaps = Array.Empty<object>(),
+                consolidationPlan = new { keepModules = new[] { "CoreService", "VendorApiAdapter" }, mergeSuggestions = Array.Empty<object>(), splitSuggestions = Array.Empty<object>(), handoffMappings = Array.Empty<object>(), unifiedResourceManagement = "無", normalizedModules = Array.Empty<object>() },
+                answerConsistencyFindings = Array.Empty<object>(),
+                specGaps = new[] {
+                    new { category = "InterfaceContract", evidenceBasis = "MissingMandatorySpec", severity = "High", title = "外部 API 規格缺失", blockingReason = "具體欄位、驗證方式與錯誤碼尚未取得", concreteFix = "向 IT 取得 API 文件，核心先以 Mock 開發", evidenceSource = "需求", isBlocking = true }
+                },
+                reuseVerificationAssessment = "待人工查證。",
+                engineerNextActions = Array.Empty<string>()
+            }
+        });
+        var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+            model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = qgJson }
+        })));
+        var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+        Assert(res.Status == AdapterStatus.Completed);
+        var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+        Assert(rep.QualityGate!.Verdict == "REVIEW_REQUIRED");
+        Assert(rep.QualityGate.SpecGaps[0].EvidenceBasis == "ExternalSpecPending" && !rep.QualityGate.SpecGaps[0].IsBlocking);
+        Assert(rep.QualityGate.MaturityScopeDisclosure.Contains("不代表實際外部整合已通過"));
+    }
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {

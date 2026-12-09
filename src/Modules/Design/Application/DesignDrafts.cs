@@ -425,6 +425,8 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
         if(qg is not null) {
             sb.AppendLine("### AI 設計品質 Gate 與模組化審查摘要");
             sb.AppendLine($"- **品質 Gate 判定**：`{qg.Verdict}` — {qg.VerdictSummary}");
+            if(!string.IsNullOrWhiteSpace(qg.MaturityScopeDisclosure))
+                sb.AppendLine($"- **成熟度範圍揭露**：{qg.MaturityScopeDisclosure}");
             if(!string.IsNullOrWhiteSpace(qg.ConsolidationPlan.UnifiedResourceManagement))
                 sb.AppendLine($"- **統一資源／設備控制邊界**：{qg.ConsolidationPlan.UnifiedResourceManagement}");
             if(qg.ConsolidationPlan.MergeSuggestions.Length>0) {

@@ -69,7 +69,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         return map;
     }
 
-    private AiAnalysisRequest BuildDesignQualityGateRequest(IDataSession s,Guid p,Guid i,bool persistInput)
+    private AiAnalysisRequest BuildDesignQualityGateRequest(IDataSession s,Guid p,Guid i,bool persistInput,string designScope="CoreWithMockableExternals")
     {
         var draft=design.Read(s,p,i);
         var prep=preparation.Read(s,p,i);
@@ -146,6 +146,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
 
         var gatePayload=new{
             schemaVersion="ai-quality-gate-input/1.0",
+            designScope=DesignMaturityGateEvaluator.NormalizeScope(designScope),
             requirementText=draft.Text,
             userAttachments=prep.Documents.Where(d=>!d.IsSystemGenerated).OrderBy(d=>d.Id).Select(d=>new{
                 fileName=d.FileName,version=d.Version,digest=d.Digest,status=d.Status,
@@ -321,7 +322,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         }).OrderByDescending(x=>x.Report.CapturedAt).First();
     }
 
-    public async Task<DesignQualityGateSnapshot> RunDesignQualityGateAsync(Guid p,Guid i,CancellationToken ct)
+    public async Task<DesignQualityGateSnapshot> RunDesignQualityGateAsync(Guid p,Guid i,CancellationToken ct,string designScope="CoreWithMockableExternals")
     {
         authorization.Require(actor,WorkspaceAction.AuthorDraft);
         if(!ai.Availability.Available || !ai.Availability.IsRealModel)
@@ -335,7 +336,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             var prep=preparation.Read(s,p,i);
             if(prep.ProposalIds.Length==0 || prep.DesignText.Length<30)
                 throw new InvalidOperationException("請先完成設計草稿與模組選擇，再執行設計品質 Gate 檢查。");
-            request=BuildDesignQualityGateRequest(s,p,i,persistInput:true);
+            request=BuildDesignQualityGateRequest(s,p,i,persistInput:true,designScope:designScope);
             s.Commit();
         }
 

@@ -276,8 +276,10 @@ public sealed record AiSpecGapFinding(
     string EvidenceSource,
     bool IsBlocking)
 {
-    // DefinedFact | AiHypothesisOrRisk | UnresolvedRequirement | MissingMandatorySpec
+    // DefinedFact | AiResolvedTechnical | AiRecommendedPendingAdoption | AiHypothesisOrRisk | UnresolvedRequirement | ExternalSpecPending | UserDecisionRequired | MissingMandatorySpec
     public string EvidenceBasis {get;init;}="MissingMandatorySpec";
+    public bool HasPortAdapterIsolation {get;init;}
+    public bool InvolvesUndefinedSafetyControl {get;init;}
 }
 
 public sealed record AiDesignQualityReport(
@@ -293,6 +295,152 @@ public sealed record AiDesignQualityReport(
 {
     public AiCapabilityCoverageFinding[] CapabilityCoverageFindings {get;init;}=[];
     public AiArchitectureDimensionCheck[] ArchitectureChecks {get;init;}=[];
+    // CoreWithMockableExternals | FullLiveIntegrationRequired
+    public string DesignScope {get;init;}="CoreWithMockableExternals";
+    public string MaturityScopeDisclosure {get;init;}="";
+}
+
+public sealed record DesignMaturityEvaluation(
+    string Verdict,
+    string[] BlockingReasons,
+    AiSpecGapFinding[] NormalizedSpecGaps,
+    string MaturityScopeDisclosure,
+    bool HasVerifiedBlocker);
+
+// Pure deterministic maturity verdict policy (Rules A, B, C, D, E):
+// LLM supplies structured findings & evidence; final blocking/verdict rules are enforced deterministically here.
+public static class DesignMaturityGateEvaluator
+{
+    public const string ScopeCoreWithMockableExternals = "CoreWithMockableExternals";
+    public const string ScopeFullLiveIntegrationRequired = "FullLiveIntegrationRequired";
+
+    public static string NormalizeScope(string? scope) =>
+        string.Equals(scope?.Trim(), ScopeFullLiveIntegrationRequired, StringComparison.OrdinalIgnoreCase)
+            ? ScopeFullLiveIntegrationRequired
+            : ScopeCoreWithMockableExternals;
+
+    public static DesignMaturityEvaluation Evaluate(
+        string? designScope,
+        IReadOnlyList<AiModuleOverlapFinding> overlaps,
+        IReadOnlyList<AiAnswerConsistencyFinding> consistency,
+        IReadOnlyList<AiSpecGapFinding> specGaps,
+        IReadOnlyList<AiCapabilityCoverageFinding> coverageFindings,
+        bool hasUnbackedRawBlockers = false)
+    {
+        var scope = NormalizeScope(designScope);
+        var normalizedGaps = new List<AiSpecGapFinding>(specGaps.Count);
+        var hasExternalPendingMockable = false;
+
+        foreach (var g in specGaps)
+        {
+            var basis = (g.EvidenceBasis ?? "MissingMandatorySpec").Trim();
+            var sev = (g.Severity ?? "Medium").Trim();
+            var isBlocking = g.IsBlocking;
+
+            // Rule D: Undefined high-risk safety / physical access / physical device control behavior ALWAYS blocks!
+            if (g.InvolvesUndefinedSafetyControl)
+            {
+                isBlocking = true;
+                if (sev is "Low" or "Medium") sev = "High";
+            }
+            // Rule E: Optional technical optimization, style preference, AI-resolved tech, or unconfirmed risk hypothesis NEVER blocks!
+            else if (basis is "AiResolvedTechnical" or "AiRecommendedPendingAdoption" or "AiHypothesisOrRisk")
+            {
+                isBlocking = false;
+                if (sev is "Critical" or "High") sev = "Medium";
+            }
+            // Rule A vs Rule C: External API details unverified
+            else if (basis == "ExternalSpecPending")
+            {
+                if (scope == ScopeFullLiveIntegrationRequired || !g.HasPortAdapterIsolation)
+                {
+                    // Rule C: Scope demands live integration now OR lacks Port/Adapter isolation -> BLOCK!
+                    isBlocking = true;
+                    if (sev is "Low" or "Medium") sev = "High";
+                }
+                else
+                {
+                    // Rule A: Core design has explicit Port/Adapter isolation + Mockable contract -> non-blocking REVIEW_REQUIRED with explicit disclosure!
+                    isBlocking = false;
+                    hasExternalPendingMockable = true;
+                    if (sev is "Critical" or "High") sev = "Medium";
+                }
+            }
+            // Rule B: Missing business decision affecting core logic or missing mandatory core spec -> BLOCK when High/Critical or marked blocking!
+            else if (basis is "UserDecisionRequired" or "MissingMandatorySpec")
+            {
+                if (sev is "Critical" or "High")
+                    isBlocking = true;
+            }
+            // Non-blocking pending details
+            else if (basis == "UnresolvedRequirement")
+            {
+                isBlocking = false;
+            }
+
+            normalizedGaps.Add(g with { Severity = sev, IsBlocking = isBlocking });
+        }
+
+        var blockingOverlaps = overlaps
+            .Where(o => o.Severity is "High" or "Critical" && o.OverlapType is "Duplicate" or "Overlap" or "BoundaryCrossover" or "CircularDependency")
+            .ToArray();
+        var blockingAnswers = consistency
+            .Where(c => c.FindingType is "OffTopic" or "Conflict" or "VersionConflict" or "Contradiction")
+            .ToArray();
+        var blockingGaps = normalizedGaps.Where(g => g.IsBlocking).ToArray();
+        var blockingCoverage = coverageFindings.Where(c => c.IsBlocking).ToArray();
+
+        var blockingReasons = new List<string>();
+        void AddReason(string text)
+        {
+            var t = text.Trim();
+            if (t.Length > 400) t = t[..400];
+            if (!string.IsNullOrWhiteSpace(t) && !blockingReasons.Any(r => r.Equals(t, StringComparison.OrdinalIgnoreCase)))
+                blockingReasons.Add(t);
+        }
+
+        foreach (var o in blockingOverlaps.Take(6))
+            AddReason($"模組化問題（{o.OverlapType}）：{string.Join("／", o.InvolvedModules)} — {o.Reason}");
+        foreach (var c in blockingAnswers.Take(6))
+            AddReason($"回答審查（{c.FindingType}）：{c.QuestionText} — {c.Explanation}");
+        foreach (var g in blockingGaps.Take(8))
+            AddReason($"必要規格缺漏（{g.Category}）：{g.Title} — {g.BlockingReason}");
+        foreach (var cov in blockingCoverage.Take(6))
+        {
+            if (!blockingReasons.Any(r => r.Contains(cov.CapabilityName, StringComparison.OrdinalIgnoreCase)))
+                AddReason($"核心能力覆蓋缺漏（{cov.CoverageStatus}）：{cov.CapabilityName} — {cov.Reason}");
+        }
+
+        var hasVerifiedBlocker = blockingOverlaps.Length > 0 || blockingAnswers.Length > 0 || blockingGaps.Length > 0 || blockingCoverage.Length > 0;
+
+        string verdict;
+        string disclosure = "";
+        if (hasVerifiedBlocker)
+        {
+            verdict = "NEEDS_REVISION";
+            if (scope == ScopeFullLiveIntegrationRequired && blockingGaps.Any(g => g.EvidenceBasis == "ExternalSpecPending"))
+                disclosure = "本案設計範圍要求完成實際外部系統／設備整合，必要外部 API 契約尚未取得，依 Fail-Closed 原則維持 NEEDS_REVISION，不得假裝整合已就緒。";
+            else if (blockingGaps.Any(g => g.InvolvesUndefinedSafetyControl))
+                disclosure = "偵測到安全、門禁或實體設備控制等高風險操作之安全行為／必要規格未定義，已阻擋受影響範圍之封存。";
+        }
+        else
+        {
+            var hasAdvisoryOrPending = normalizedGaps.Count > 0 || overlaps.Count > 0 ||
+                                       consistency.Any(c => c.FindingType is "Unresolved" or "Ambiguous") ||
+                                       coverageFindings.Any(c => c.CoverageStatus != "Covered") ||
+                                       hasUnbackedRawBlockers;
+            verdict = hasAdvisoryOrPending ? "REVIEW_REQUIRED" : "PASS";
+            if (verdict == "REVIEW_REQUIRED" && hasExternalPendingMockable)
+                disclosure = "限定範圍之核心設計可先以明確標示之 Mock 啟動開發（外部依賴已透過共用介面與 Adapter 隔離）；未取得之外部 API 規格仍待查證，本判定不代表實際外部整合已通過。";
+        }
+
+        return new DesignMaturityEvaluation(
+            verdict,
+            blockingReasons.Distinct(StringComparer.Ordinal).Take(16).ToArray(),
+            normalizedGaps.ToArray(),
+            disclosure,
+            hasVerifiedBlocker);
+    }
 }
 
 // Model output is a proposal, never an ApprovalReceipt. Citations must resolve to exact inputs.
