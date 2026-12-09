@@ -228,6 +228,11 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             sb.AppendLine(bp.UserScenarios.Trim());
             sb.AppendLine();
         }
+        if(bp?.NonGoals is {Length:>0}) {
+            sb.AppendLine("### 系統範圍邊界與非目標（Non-Goals）");
+            foreach(var ng in bp.NonGoals) sb.AppendLine($"- {ng}");
+            sb.AppendLine();
+        }
         // Build complete Q&A metadata map: historical AI reports (chronological) overlaid with PreparationState.QuestionCatalog so q2/q3 NEVER lose full question text & source!
         var qaMetaMap=new Dictionary<string,SavedQuestionMetadata>(StringComparer.OrdinalIgnoreCase);
         foreach(var cand in aiCandidates.OrderBy(x=>x.Report.CapturedAt))
@@ -350,6 +355,24 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
                 sb.AppendLine($"  - **可替換性邊界**：{sif.ReplaceabilityBoundary}");
                 if(sif.UnverifiedCapabilities.Length>0)
                     sb.AppendLine($"  - **待查證外部能力**：{string.Join("；",sif.UnverifiedCapabilities)}");
+            }
+            sb.AppendLine();
+        }
+        if(bp?.CoreDataModels is {Length:>0}) {
+            sb.AppendLine("### 核心資料模型與約束（Core Data Models）");
+            sb.AppendLine("| 實體名稱 | 關鍵欄位與型別 | 關聯 | 檢核與並發約束 |");
+            sb.AppendLine("| --- | --- | --- | --- |");
+            foreach(var dm in bp.CoreDataModels)
+                sb.AppendLine($"| `{dm.EntityName}` | {dm.KeyFields} | {dm.Relationships} | {dm.ValidationAndConstraints} |");
+            sb.AppendLine();
+        }
+        if(bp?.StateLifecycles is {Length:>0}) {
+            sb.AppendLine("### 核心實體狀態與生命週期（State Lifecycles）");
+            foreach(var sl in bp.StateLifecycles) {
+                sb.AppendLine($"- **`{sl.EntityName}`**（狀態：`{string.Join(" | ",sl.States)}`）");
+                if(sl.AllowedTransitions.Length>0)
+                    sb.AppendLine($"  - **允許狀態轉換**：{string.Join("；",sl.AllowedTransitions)}");
+                sb.AppendLine($"  - **異常／失敗回退策略**：{sl.ErrorOrFallbackStates}");
             }
             sb.AppendLine();
         }
@@ -505,8 +528,10 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
                 if(!risks.Any(x=>x.Equals(item,StringComparison.Ordinal))) risks.Add(item);
             }
         }
+        var suppressLegacyGenericPending = bp?.RequiredCapabilities is {Length:>0} && !string.IsNullOrWhiteSpace(bp.SecurityPermissionsAndErrors) && bp.AcceptanceTests.Length>0;
         if(preparation?.PendingItems.Length>0)
             foreach(var pItem in preparation.PendingItems) {
+                if(suppressLegacyGenericPending && (pItem.StartsWith("權限與資料安全：尚未提供") || pItem.StartsWith("成功與失敗案例：尚未提供"))) continue;
                 var resolvedItem=pItem;
                 foreach(var kv in qaMetaMap) {
                     if(kv.Key.StartsWith("ai:",StringComparison.Ordinal)) {

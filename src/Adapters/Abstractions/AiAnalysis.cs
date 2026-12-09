@@ -87,6 +87,18 @@ public sealed record AiSharedInterfaceContract(
     string ReplaceabilityBoundary,
     string[] UnverifiedCapabilities);
 
+public sealed record AiDataModelSpec(
+    string EntityName,
+    string KeyFields,
+    string Relationships,
+    string ValidationAndConstraints);
+
+public sealed record AiStateLifecycleSpec(
+    string EntityName,
+    string[] States,
+    string[] AllowedTransitions,
+    string ErrorOrFallbackStates);
+
 public sealed record AiCapabilityModuleMapping(
     string CapabilityId,
     string CapabilityName,
@@ -172,6 +184,9 @@ public sealed record AiDesignBlueprint(
     public AiRequiredCapability[] RequiredCapabilities {get;init;}=[];
     public AiSharedInterfaceContract[] SharedInterfaces {get;init;}=[];
     public AiCapabilityModuleMapping[] CapabilityMappings {get;init;}=[];
+    public string[] NonGoals {get;init;}=[];
+    public AiDataModelSpec[] CoreDataModels {get;init;}=[];
+    public AiStateLifecycleSpec[] StateLifecycles {get;init;}=[];
     public string ArchitectureAnalysisMode {get;init;}="SinglePass";
 }
 

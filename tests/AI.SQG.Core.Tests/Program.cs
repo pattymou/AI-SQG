@@ -821,7 +821,8 @@ checks.Add(("DGX AI DesignQualityGate parses overlaps, consolidation, answer con
     var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
     var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
     var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
-        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        PutValidGateInput(store, pid, iid)
     ]);
     var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
         observations = new[] {
@@ -879,7 +880,8 @@ checks.Add(("DGX AI DesignQualityGate fails visibly without masquerading as PASS
     var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
     var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
     var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
-        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        PutValidGateInput(store, pid, iid)
     ]);
     var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.ServiceUnavailable, "{\"error\":\"model busy\"}"));
     var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
@@ -1051,7 +1053,8 @@ checks.Add(("DGX AI QualityGate classifies 待確認/不知道 as Unresolved (ne
     var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
     var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
     var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
-        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        PutValidGateInput(store, pid, iid)
     ]);
     var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
         observations = new[] {
@@ -1096,7 +1099,8 @@ checks.Add(("DGX AI QualityGate ConsolidationPlan self-consistency validator rec
     var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
     var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
     var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
-        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        PutValidGateInput(store, pid, iid)
     ]);
     var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
         observations = new[] {
@@ -1144,7 +1148,8 @@ checks.Add(("DGX AI QualityGate classifies mixed non-blocking AiHypothesisOrRisk
     var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
     var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
     var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
-        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        PutValidGateInput(store, pid, iid)
     ]);
     var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
         observations = new[] {
@@ -1194,7 +1199,8 @@ checks.Add(("DGX AI QualityGate refuses blocking solely on unbacked raw LLM bloc
     var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
     var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
     var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
-        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        PutValidGateInput(store, pid, iid)
     ]);
     var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
         observations = new[] {
@@ -1232,7 +1238,8 @@ checks.Add(("DGX AI QualityGate still enforces NEEDS_REVISION when mixed non-blo
         var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
         var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
         var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
-            new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+            new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+            PutValidGateInput(store, pid, iid)
         ]);
         var allGaps = new object[] {
             new { category = "DeviceResourceSafety", evidenceBasis = "AiHypothesisOrRisk", severity = "Medium", title = "假設風險", blockingReason = "非阻擋", concreteFix = "先確認", evidenceSource = "AI", isBlocking = false },
@@ -1280,7 +1287,8 @@ checks.Add(("DGX AI QualityGate enforces NEEDS_REVISION when a core flowchart ca
     var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
     var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
     var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
-        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        PutValidGateInput(store, pid, iid, ("共用調度模組", "Dispatch(Job) -> State", "流程排程與分派"), ("資料持久化模組", "Save(Result) -> Id", "負責結果儲存與匯出"))
     ]);
     var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
         observations = new[] { new { topic = "功能覆蓋缺漏", conclusion = "僅採納抽象調度模組，缺少具體工具執行與前置初始化模組。", severity = "High", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "selectedModules" } }, improvement = "恢復候選模組或明確指派實作責任。" } },
@@ -1336,7 +1344,8 @@ checks.Add(("DGX AI QualityGate does NOT false-positive when all core capabiliti
     var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
     var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
     var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
-        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        PutValidGateInput(store, pid, iid, ("執行引擎模組", "Exec() -> Ok", "執行核心工作"), ("報表歸檔模組", "Save() -> Path", "記錄結果並產出報表"))
     ]);
     var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
         observations = new[] { new { topic = "功能完整覆蓋", conclusion = "所有核心能力皆已由正規化模組承接。", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "selectedModules" } }, improvement = "無" } },
@@ -1456,7 +1465,8 @@ checks.Add(("DGX AI QualityGate never blocks on AiResolvedTechnical/AiRecommende
     var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
     var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
     var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
-        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        PutValidGateInput(store, pid, iid)
     ]);
     var qgAdvisoryJson = System.Text.Json.JsonSerializer.Serialize(new {
         observations = new[] { new { topic = "技術已解與假設揭露", conclusion = "無實質阻擋，但有 AI 建議假設待確認。", severity = "Low", certainty = "Inferred", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "核對假設。" } },
@@ -1642,7 +1652,8 @@ checks.Add(("DGX AI QualityGate parses 9-dimension ArchitectureChecks, supports 
     var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
     var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
     var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
-        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        PutValidGateInput(store, pid, iid)
     ]);
     var tenMods = Enumerable.Range(1, 10).Select(i => new {
         name = $"Module{i}", moduleRole = i == 1 ? "Orchestrator" : "ExternalAdapter",
@@ -1844,6 +1855,183 @@ checks.Add(("DGX AI explicitly reports capacity overflow (>32 modules) instead o
     Assert(res.Status == AdapterStatus.Failed && res.Message!.Contains("超過系統安全處理容量上限"));
 }));
 
+checks.Add(("DGX AI QualityGate Fail-Closed: rejects missing authoritative ai-quality-gate-input (never falls back to model PASS)", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("缺少權威證據時不得允許模型自評 PASS。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var passJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "模型自評", conclusion = "OK", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "無" } },
+        qualityGate = new { verdict = "PASS", verdictSummary = "自評 PASS", blockingReasons = Array.Empty<string>(), moduleOverlaps = Array.Empty<object>(), consolidationPlan = new { keepModules = Array.Empty<string>(), mergeSuggestions = Array.Empty<object>(), splitSuggestions = Array.Empty<object>(), handoffMappings = Array.Empty<object>(), unifiedResourceManagement = "", normalizedModules = Array.Empty<object>() }, answerConsistencyFindings = Array.Empty<object>(), specGaps = Array.Empty<object>(), reuseVerificationAssessment = "", engineerNextActions = Array.Empty<string>() }
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = passJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Failed && res.Message!.Contains("缺少有效權威輸入證據"));
+}));
+
+checks.Add(("DGX AI QualityGate Fail-Closed: rejects corrupted JSON, digest mismatch, invalid schema, and missing selectedModules", async () => {
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("損壞證據測試。");
+    var reqId = Guid.NewGuid();
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var stubOk = new StubHttpHandler(System.Net.HttpStatusCode.OK, "{}");
+
+    // 1) Corrupted JSON
+    {
+        var store = new InMemoryArtifactStore();
+        var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+        var badBytes = System.Text.Encoding.UTF8.GetBytes("{ broken json !!!");
+        var giId = Guid.NewGuid();
+        var giKey = store.Put(pid.Value, iid, giId, ".json", badBytes);
+        var giDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(badBytes));
+        var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+            new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+            new(pid, giId, AiInputKind.DocumentText, new("phase1-dev", giKey), giDig, "application/json", "ReadSuccess")
+        ]);
+        var res = await new DgxOllamaAiAnalysis(store, dgxCfg, stubOk).AnalyzeAsync(req, CancellationToken.None);
+        Assert(res.Status == AdapterStatus.Failed && res.Message!.Contains("JSON 格式損壞"));
+    }
+
+    // 2) Digest mismatch / tampered artifact
+    {
+        var store = new InMemoryArtifactStore();
+        var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+        var okBytes = System.Text.Encoding.UTF8.GetBytes("{\"schemaVersion\":\"ai-quality-gate-input/1.0\",\"selectedModules\":[]}");
+        var giId = Guid.NewGuid();
+        var giKey = store.Put(pid.Value, iid, giId, ".json", okBytes);
+        var fakeDig = new string('a', 64);
+        var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+            new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+            new(pid, giId, AiInputKind.DocumentText, new("phase1-dev", giKey), fakeDig, "application/json", "ReadSuccess")
+        ]);
+        var res = await new DgxOllamaAiAnalysis(store, dgxCfg, stubOk).AnalyzeAsync(req, CancellationToken.None);
+        Assert(res.Status == AdapterStatus.Failed && res.Message!.Contains("雜湊"));
+    }
+
+    // 3) Invalid schemaVersion
+    {
+        var store = new InMemoryArtifactStore();
+        var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+        var badSchema = System.Text.Encoding.UTF8.GetBytes("{\"schemaVersion\":\"unknown/0.1\",\"selectedModules\":[]}");
+        var giId = Guid.NewGuid();
+        var giKey = store.Put(pid.Value, iid, giId, ".json", badSchema);
+        var giDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(badSchema));
+        var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+            new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+            new(pid, giId, AiInputKind.DocumentText, new("phase1-dev", giKey), giDig, "application/json", "ReadSuccess")
+        ]);
+        var res = await new DgxOllamaAiAnalysis(store, dgxCfg, stubOk).AnalyzeAsync(req, CancellationToken.None);
+        Assert(res.Status == AdapterStatus.Failed && res.Message!.Contains("schemaVersion 不合法"));
+    }
+
+    // 4) Missing selectedModules required field
+    {
+        var store = new InMemoryArtifactStore();
+        var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+        var noMods = System.Text.Encoding.UTF8.GetBytes("{\"schemaVersion\":\"ai-quality-gate-input/1.0\"}");
+        var giId = Guid.NewGuid();
+        var giKey = store.Put(pid.Value, iid, giId, ".json", noMods);
+        var giDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(noMods));
+        var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+            new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+            new(pid, giId, AiInputKind.DocumentText, new("phase1-dev", giKey), giDig, "application/json", "ReadSuccess")
+        ]);
+        var res = await new DgxOllamaAiAnalysis(store, dgxCfg, stubOk).AnalyzeAsync(req, CancellationToken.None);
+        Assert(res.Status == AdapterStatus.Failed && res.Message!.Contains("selectedModules"));
+    }
+}));
+
+checks.Add(("DGX AI QualityGate Fail-Closed: NEVER swallows UnauthorizedAccessException when reading authoritative evidence", async () => {
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqId = Guid.NewGuid();
+    var giId = Guid.NewGuid();
+    var reqDig = new string('1', 64);
+    var giDig = new string('2', 64);
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", $"{pid.Value:D}/{iid:D}/r.txt"), reqDig, "text/plain", "ReadSuccess"),
+        new(pid, giId, AiInputKind.DocumentText, new("phase1-dev", $"{pid.Value:D}/{iid:D}/g.json"), giDig, "application/json", "ReadSuccess")
+    ]);
+    var denied = false;
+    try
+    {
+        await new DgxOllamaAiAnalysis(new DenyReadStore(), dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, "{}")).AnalyzeAsync(req, CancellationToken.None);
+    }
+    catch (UnauthorizedAccessException)
+    {
+        denied = true;
+    }
+    Assert(denied);
+}));
+
+checks.Add(("DGX AI Stage 2 parses NonGoals, CoreDataModels, and StateLifecycles into DesignBlueprint", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("資產預約系統需求。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var s1 = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "盤點", conclusion = "完成", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "無" } },
+        designBlueprint = new {
+            requirementSummary = "預約系統。",
+            userScenarios = "員工預約。",
+            requiredCapabilities = new[] { new { id = "cap_01", name = "預約建立", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "Req -> Booking", externalDependency = "無", errorAndRecoveryBehavior = "衝突拒絕", acceptanceCriteria = "成功建立", hasUnresolvedBusinessRule = false } },
+            suggestedModules = Array.Empty<object>(),
+            clarifyingQuestions = Array.Empty<object>()
+        }
+    });
+    var s2 = System.Text.Json.JsonSerializer.Serialize(new {
+        systemArchitectureAndDataFlow = "分層單體架構。",
+        nonGoals = new[] { "不負責硬體實體配電施工", "不替代企業財務分攤系統" },
+        coreDataModels = new[] { new { entityName = "Booking", keyFields = "BookingId: Guid, Status: BookingStatus, StartUtc: DateTimeOffset", relationships = "N:1 Resource", validationAndConstraints = "同一資源時段不可重疊" } },
+        stateLifecycles = new[] { new { entityName = "Booking", states = new[] { "Scheduled", "Active", "Completed", "Cancelled" }, allowedTransitions = new[] { "Scheduled -> Active（簽到）", "Active -> Completed（簽退）" }, errorOrFallbackStates = "異常時維持原狀態並記錄稽核" } },
+        suggestedModules = new[] { new { name = "BookingService", moduleRole = "CoreImplementation", responsibility = "處理預約建立與衝突驗證", interfaceContract = "Reserve(userId, resId, start, end) -> Result<Booking> | Errors: CONFLICT", sharedInterface = "", dependencies = "無", replaceability = "純領域邏輯", externalTechnology = "無", coveredCapabilities = new[] { "預約建立" }, splitRationale = "單一職責", reuseAssessment = "待人工查證", classification = "Internal" } },
+        capabilityMappings = new[] { new { capabilityId = "cap_01", capabilityName = "預約建立", primaryModule = "BookingService", collaboratingModules = Array.Empty<string>(), interfaceContract = "Reserve(userId, resId, start, end) -> Result<Booking>", acceptanceTest = "重疊時段回傳 CONFLICT", coverageStatus = "Covered", remediationProposal = "" } }
+    });
+    var calls = 0;
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new FuncHttpHandler(_ => {
+        calls++;
+        var content = calls == 1 ? s1 : s2;
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK) {
+            Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content } }), System.Text.Encoding.UTF8, "application/json")
+        };
+    }));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed && calls == 2);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var bp = rep.DesignBlueprint!;
+    Assert(bp.NonGoals.Length == 2 && bp.CoreDataModels.Length == 1 && bp.StateLifecycles.Length == 1);
+    Assert(bp.CoreDataModels[0].EntityName == "Booking" && bp.StateLifecycles[0].States.Length == 4);
+}));
+
+
+static AiInputReference PutValidGateInput(InMemoryArtifactStore store, ProjectId pid, Guid iid, params (string Name, string Contract, string Resp)[] mods)
+{
+    var bytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new {
+        schemaVersion = "ai-quality-gate-input/1.0",
+        selectedModules = mods.Select(m => new { name = m.Name, interfaceContract = m.Contract, responsibilityAndDependencies = m.Resp }).ToArray(),
+        requiredCapabilities = Array.Empty<object>()
+    });
+    var id = Guid.NewGuid();
+    var key = store.Put(pid.Value, iid, id, ".json", bytes);
+    var dig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+    return new(pid, id, AiInputKind.DocumentText, new("phase1-dev", key), dig, "application/json", "ReadSuccess");
+}
+
 var failed = 0;
 foreach (var check in checks)
 {
@@ -2021,6 +2209,13 @@ sealed class FakeTokenHttpHandler(Func<HttpRequestMessage, Task<HttpResponseMess
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => handler(request);
 }
 
+
+
+sealed class DenyReadStore : IArtifactStore
+{
+    public string Put(Guid project, Guid intake, Guid artifact, string extension, byte[] content) => throw new UnauthorizedAccessException("Access denied.");
+    public byte[] Read(string key, string expectedDigest) => throw new UnauthorizedAccessException("RLS/ACL access denied.");
+}
 
 sealed class FuncHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> fn) : HttpMessageHandler
 {

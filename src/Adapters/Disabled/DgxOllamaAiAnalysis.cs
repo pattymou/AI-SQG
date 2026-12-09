@@ -162,6 +162,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
 
         try
         {
+            if (request.Task == AiAnalysisTask.DesignQualityGate)
+                _ = ExtractQualityGateInputEvidence(request, store);
             var (systemPrompt, userPrompt, images, sentRasterImages, unparsedVisualFiles) = BuildPromptPayload(request);
             const int maxAttempts = 2;
             string usedModel = selectedModel;
@@ -334,7 +336,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 config.Provider, selectedModel, request.InputDigest, null,
                 "DGX AI 輸出格式不完整：回應內容非合法 JSON，系統未採用不完整結果，請稍後重試。");
         }
-        catch (CapacityLimitExceededException ex)
+        catch (Exception ex) when (ex is CapacityLimitExceededException or QualityGateEvidenceException)
         {
             return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
                 config.Provider, selectedModel, request.InputDigest, null, ex.Message);
@@ -1269,6 +1271,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
     private const int MaxSupportedCapabilities = 60;
 
     private sealed class CapacityLimitExceededException(string message) : InvalidOperationException(message);
+    private sealed class QualityGateEvidenceException(string message) : InvalidOperationException(message);
 
     private static readonly Regex UncertaintyAnswerRegex = new(
         @"^(?:待確認|待定|未定|不知道|不曉得|不清楚|不確定|尚未決定|尚未確認|暫定|由\s*AI\s*建議|採用\s*AI\s*建議|無|空白|tbd|unknown|undecided|n/a|none)[。！!.:：\s（(].*$|^(?:待確認|待定|未定|不知道|不曉得|不清楚|不確定|尚未決定|尚未確認|由\s*AI\s*建議|採用\s*AI\s*建議|tbd|unknown|undecided|n/a)$",
@@ -1662,6 +1665,44 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         return list.ToArray();
     }
 
+    private static AiDataModelSpec[] ParseDataModelSpecs(JsonElement container)
+    {
+        var list = new List<AiDataModelSpec>();
+        if (!container.TryGetProperty("coreDataModels", out var el) || el.ValueKind != JsonValueKind.Array)
+            return [];
+        foreach (var item in el.EnumerateArray().Take(24))
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var name = GetStr(item, "entityName", "name", "model");
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            list.Add(new AiDataModelSpec(
+                Truncate(name.Trim(), 120),
+                Truncate(GetStrOrJoinedArray(item, "keyFields", "fields") ?? "待補主鍵與欄位", 800),
+                Truncate(GetStrOrJoinedArray(item, "relationships", "relations") ?? "獨立實體", 500),
+                Truncate(GetStrOrJoinedArray(item, "validationAndConstraints", "constraints") ?? "依業務規則檢核", 600)));
+        }
+        return list.ToArray();
+    }
+
+    private static AiStateLifecycleSpec[] ParseStateLifecycleSpecs(JsonElement container)
+    {
+        var list = new List<AiStateLifecycleSpec>();
+        if (!container.TryGetProperty("stateLifecycles", out var el) || el.ValueKind != JsonValueKind.Array)
+            return [];
+        foreach (var item in el.EnumerateArray().Take(16))
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var name = GetStr(item, "entityName", "name", "entity");
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            list.Add(new AiStateLifecycleSpec(
+                Truncate(name.Trim(), 120),
+                GetStrArray(item, "states"),
+                GetStrArray(item, "allowedTransitions", "transitions"),
+                Truncate(GetStr(item, "errorOrFallbackStates", "fallback", "errorHandling") ?? "異常時保留原狀態並記錄稽核", 600)));
+        }
+        return list.ToArray();
+    }
+
     private static AiSharedInterfaceContract[] ParseSharedInterfaces(JsonElement container)
     {
         var list = new List<AiSharedInterfaceContract>();
@@ -1765,11 +1806,34 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             - 第一階段 `requiredCapabilities` 中的**每一項能力**，都必須在 `capabilityMappings` 中有明確對照（`primaryModule` 必須完全對應 `suggestedModules` 中的模組名稱）。
             - 確認沒有遺漏任何必要功能、沒有把「流程調度」誤當成「具體執行」、沒有無法解釋的循環相依、原本已定義的錯誤恢復行為皆有負責模組。
             - 若你自檢發現某必要功能尚未被完整承接，請直接補足對應模組或於 `remediationProposal` 給出具體補齊方案，絕不可丟給工程師自己設計！
+            - **開發級契約與一致性要求（供未參與討論之開發者直接實作）**：
+              1. `nonGoals`：明確列出本系統**不做**的項目與外部系統邊界，避免範圍膨脹。
+              2. `coreDataModels`：列出核心資料實體、關鍵欄位與型別、關聯與約束條件（如唯一鍵、範圍限制、並發鎖定鍵）。
+              3. `stateLifecycles`：列出具狀態流轉之核心實體、所有合法狀態、允許轉換規則及失敗／異常回退狀態。
+              4. `interfaceContract` 與 `contractOperations` 必須寫出**具體方法簽章、主要參數、回傳資料結構與明確錯誤碼**（如 `Create(userId, itemId, start, end) -> Result<Record> | Errors: CONFLICT, FORBIDDEN`），不可只寫籠統敘述！
+              5. `dependencies` 中引用之所有內部模組或介面名稱，**必須與 `suggestedModules` 或 `sharedInterfaces` 名稱完全一致**，禁止引用不存在於清單中之幽靈模組！
             - `reuseAssessment` 必須誠實：僅依授權目錄比對，未查得者標示「授權目錄未查得，待人工查證既有公司能力，不可假設不存在」。
 
             請以繁體中文輸出**嚴格單一 JSON 物件**（不要加 Markdown 圍欄或額外文字）：
             {
               "systemArchitectureAndDataFlow": "完整系統分層架構、抽象邊界與資料流向說明（2～4 句）",
+              "nonGoals": ["明確非目標項目 1（不涵蓋之系統責任）", "明確非目標項目 2"],
+              "coreDataModels": [
+                {
+                  "entityName": "核心資料實體名稱",
+                  "keyFields": "主鍵與主要欄位（含型別，如 Id: Guid, Status: Enum, CreatedAtUtc: DateTime）",
+                  "relationships": "與其他實體的關聯（1:N / N:1）",
+                  "validationAndConstraints": "必填、唯一鍵、時間重疊約束或並發鎖定規則"
+                }
+              ],
+              "stateLifecycles": [
+                {
+                  "entityName": "具狀態機之實體名稱",
+                  "states": ["InitialState", "ActiveState", "CompletedState", "FailedOrCancelledState"],
+                  "allowedTransitions": ["InitialState -> ActiveState（觸發條件與權限）", "ActiveState -> CompletedState（觸發條件）"],
+                  "errorOrFallbackStates": "外部呼叫失敗、逾時或異常時之狀態保留／回退策略"
+                }
+              ],
               "sharedInterfaces": [
                 {
                   "interfaceName": "共用抽象介面名稱（若本案無多實作替換邊界可為空陣列 []）",
@@ -1897,6 +1961,9 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 }
                 var sharedIfs = ParseSharedInterfaces(rootEl);
                 var mappings = ParseCapabilityMappings(rootEl);
+                var nonGoals = GetStrArray(rootEl, "nonGoals", "outOfScope");
+                var dataModels = ParseDataModelSpecs(rootEl);
+                var lifecycles = ParseStateLifecycleSpecs(rootEl);
                 var archFlow = GetStr(rootEl, "systemArchitectureAndDataFlow", "architecture", "dataFlow");
                 var reuseMod = GetStr(rootEl, "reuseAndModularityAssessment", "modularityAssessment", "reuseAssessment");
                 var devTasks = GetStrArray(rootEl, "developmentTasks", "tasks", "workItems");
@@ -1908,6 +1975,9 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     SuggestedModules = mods,
                     SharedInterfaces = sharedIfs,
                     CapabilityMappings = mappings,
+                    NonGoals = nonGoals.Length > 0 ? nonGoals : stage1.NonGoals,
+                    CoreDataModels = dataModels.Length > 0 ? dataModels : stage1.CoreDataModels,
+                    StateLifecycles = lifecycles.Length > 0 ? lifecycles : stage1.StateLifecycles,
                     ReuseAndModularityAssessment = !string.IsNullOrWhiteSpace(reuseMod) ? Truncate(EnforceHonestReuseWording(reuseMod), 2500) : stage1.ReuseAndModularityAssessment,
                     DevelopmentTasks = devTasks.Length > 0 ? devTasks : stage1.DevelopmentTasks,
                     AcceptanceTests = accTests.Length > 0 ? accTests : stage1.AcceptanceTests,
@@ -1974,36 +2044,79 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
     {
         var selectedByName = new Dictionary<string, GateSelectedModuleEvidence>(StringComparer.OrdinalIgnoreCase);
         var reqCaps = new List<AiRequiredCapability>();
-        var hasSelected = false;
+        var foundAuthoritative = false;
 
         foreach (var inp in request.Inputs)
         {
             if (inp.Kind != AiInputKind.DocumentText || !inp.MediaType.Contains("json", StringComparison.OrdinalIgnoreCase)) continue;
+
+            byte[] bytes;
             try
             {
-                var bytes = store.Read(inp.Location.ObjectKey, inp.ContentDigest);
-                using var doc = JsonDocument.Parse(bytes);
-                var rootEl = doc.RootElement;
-                if (rootEl.ValueKind != JsonValueKind.Object) continue;
-                var sv = GetStr(rootEl, "schemaVersion") ?? "";
-                if (!sv.StartsWith("ai-quality-gate-input/", StringComparison.OrdinalIgnoreCase)) continue;
+                bytes = store.Read(inp.Location.ObjectKey, inp.ContentDigest);
+            }
+            catch (UnauthorizedAccessException) { throw; }
+            catch (System.Security.SecurityException) { throw; }
+            catch (Exception ex)
+            {
+                throw new QualityGateEvidenceException(
+                    $"品質 Gate 權威輸入證據讀取或雜湊（Digest）驗證失敗（{ex.GetType().Name}），依 Fail-Closed 原則阻止本次品質檢查完成，不得以模型自評替代。");
+            }
 
-                if (rootEl.TryGetProperty("selectedModules", out var smEl) && smEl.ValueKind == JsonValueKind.Array)
+            // Defense-in-depth digest check even if a custom IArtifactStore did not verify content digest.
+            var actualDigest = Convert.ToHexStringLower(SHA256.HashData(bytes));
+            if (!actualDigest.Equals(inp.ContentDigest, StringComparison.OrdinalIgnoreCase))
+                throw new QualityGateEvidenceException(
+                    "品質 Gate 權威輸入證據雜湊（Digest）不符，疑似內容損壞或遭竄改，依 Fail-Closed 原則阻止本次品質檢查完成。");
+
+            JsonDocument doc;
+            try
+            {
+                doc = JsonDocument.Parse(bytes);
+            }
+            catch (JsonException)
+            {
+                throw new QualityGateEvidenceException(
+                    "品質 Gate 權威輸入證據 JSON 格式損壞，依 Fail-Closed 原則阻止本次品質檢查完成，不得以模型自評替代。");
+            }
+
+            using (doc)
+            {
+                var rootEl = doc.RootElement;
+                if (rootEl.ValueKind != JsonValueKind.Object)
+                    throw new QualityGateEvidenceException(
+                        "品質 Gate 權威輸入證據根節點必須為 JSON 物件，依 Fail-Closed 原則阻止本次品質檢查完成。");
+
+                var sv = (GetStr(rootEl, "schemaVersion") ?? "").Trim();
+                // Skip non-gate design context snapshots if ever attached alongside gate input.
+                if (sv.StartsWith("ai-design-context/", StringComparison.OrdinalIgnoreCase)) continue;
+
+                if (!sv.StartsWith("ai-quality-gate-input/", StringComparison.OrdinalIgnoreCase))
+                    throw new QualityGateEvidenceException(
+                        $"品質 Gate 權威輸入證據 schemaVersion 不合法（實際值：「{(string.IsNullOrEmpty(sv) ? "缺漏" : sv)}」），依 Fail-Closed 原則阻止完成。");
+
+                if (!rootEl.TryGetProperty("selectedModules", out var smEl) || smEl.ValueKind != JsonValueKind.Array)
+                    throw new QualityGateEvidenceException(
+                        "品質 Gate 權威輸入證據缺少必要陣列欄位 selectedModules，依 Fail-Closed 原則阻止本次品質檢查完成。");
+
+                foundAuthoritative = true;
+                foreach (var m in smEl.EnumerateArray())
                 {
-                    hasSelected = true;
-                    foreach (var m in smEl.EnumerateArray())
-                    {
-                        if (m.ValueKind != JsonValueKind.Object) continue;
-                        var name = (GetStr(m, "name") ?? "").Trim();
-                        if (string.IsNullOrWhiteSpace(name)) continue;
-                        selectedByName[name] = new GateSelectedModuleEvidence(
-                            name,
-                            GetStr(m, "interfaceContract") ?? "",
-                            GetStr(m, "responsibilityAndDependencies") ?? "");
-                    }
+                    if (m.ValueKind != JsonValueKind.Object)
+                        throw new QualityGateEvidenceException("品質 Gate 權威輸入證據 selectedModules 包含非物件項目，結構不合法。");
+                    var name = (GetStr(m, "name") ?? "").Trim();
+                    if (string.IsNullOrWhiteSpace(name))
+                        throw new QualityGateEvidenceException("品質 Gate 權威輸入證據 selectedModules 包含缺少名稱之模組項目，結構不合法。");
+                    selectedByName[name] = new GateSelectedModuleEvidence(
+                        name,
+                        GetStr(m, "interfaceContract") ?? "",
+                        GetStr(m, "responsibilityAndDependencies") ?? "");
                 }
-                if (rootEl.TryGetProperty("requiredCapabilities", out var rcEl) && rcEl.ValueKind == JsonValueKind.Array)
+
+                if (rootEl.TryGetProperty("requiredCapabilities", out var rcEl))
                 {
+                    if (rcEl.ValueKind != JsonValueKind.Array)
+                        throw new QualityGateEvidenceException("品質 Gate 權威輸入證據 requiredCapabilities 必須為陣列，結構不合法。");
                     foreach (var c in rcEl.EnumerateArray())
                     {
                         if (c.ValueKind != JsonValueKind.Object) continue;
@@ -2026,9 +2139,13 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     }
                 }
             }
-            catch { }
         }
-        return new GateInputEvidence(hasSelected, selectedByName, reqCaps);
+
+        if (!foundAuthoritative)
+            throw new QualityGateEvidenceException(
+                "品質 Gate 缺少有效權威輸入證據（ai-quality-gate-input），依 Fail-Closed 原則阻止本次品質檢查完成，不得以模型自評替代。");
+
+        return new GateInputEvidence(true, selectedByName, reqCaps);
     }
 
     private static List<string> EvaluateActiveModulesCoverageEvidence(
