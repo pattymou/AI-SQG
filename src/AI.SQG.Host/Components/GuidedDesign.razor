@@ -910,9 +910,11 @@
                         var blockingGaps = qg.SpecGaps.Where(g => g.IsBlocking).ToArray();
                         var pendingGaps = qg.SpecGaps.Where(g => !g.IsBlocking && g.EvidenceBasis == "UnresolvedRequirement").ToArray();
                         var advisoryGaps = qg.SpecGaps.Where(g => !g.IsBlocking && g.EvidenceBasis != "UnresolvedRequirement").ToArray();
-                        var mustFixCount = blockingOverlaps.Length + blockingAnswers.Length + blockingGaps.Length;
+                        var blockingContracts = qg.ContractConsistencyFindings.Where(c => c.IsBlocking).ToArray();
+                        var advisoryContracts = qg.ContractConsistencyFindings.Where(c => !c.IsBlocking).ToArray();
+                        var mustFixCount = blockingOverlaps.Length + blockingAnswers.Length + blockingGaps.Length + blockingContracts.Length;
                         var pendingCount = unresolvedAnswers.Length + pendingGaps.Length;
-                        var advisoryCount = advisoryOverlaps.Length + advisoryGaps.Length;
+                        var advisoryCount = advisoryOverlaps.Length + advisoryGaps.Length + advisoryContracts.Length;
 
                         <div class="banner @verdictTone mb-14">
                             <strong>判定摘要（@qg.Verdict）· 開發範圍：@DesignMaturityGateEvaluator.FormatScopeLabel(qg.DesignScope) · 必須修正 @mustFixCount 項 · 待確認 @pendingCount 項 · 建議改善 @advisoryCount 項</strong>
@@ -926,6 +928,18 @@
                         @if (mustFixCount > 0)
                         {
                             <h3>① 必須修正（阻擋封存，共 @mustFixCount 項）</h3>
+                            @foreach (var cf in blockingContracts)
+                            {
+                                <article class="finding-card @WorkbenchLabels.SeverityTone(cf.Severity)">
+                                    <div class="finding-head">
+                                        <h4>[契約一致性／@cf.Category／@cf.IssueKind] @cf.Location</h4>
+                                        <span class="badge @WorkbenchLabels.SeverityTone(cf.Severity)">@cf.Severity · @cf.VerifiedBy</span>
+                                    </div>
+                                    <p>@cf.Description</p>
+                                    <p class="mb-0"><strong>建議修正：</strong>@cf.SuggestedFix</p>
+                                    <small class="muted">來源證據：@cf.SourceEvidence</small>
+                                </article>
+                            }
                             @foreach (var ov in blockingOverlaps)
                             {
                                 <article class="finding-card @WorkbenchLabels.SeverityTone(ov.Severity)">

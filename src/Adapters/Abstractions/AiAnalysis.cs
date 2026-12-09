@@ -91,13 +91,23 @@ public sealed record AiDataModelSpec(
     string EntityName,
     string KeyFields,
     string Relationships,
-    string ValidationAndConstraints);
+    string ValidationAndConstraints)
+{
+    public string Id {get;init;}="";
+    public string[] ReferencedEntities {get;init;}=[];
+    public string SourceEvidence {get;init;}="";
+}
 
 public sealed record AiStateLifecycleSpec(
     string EntityName,
     string[] States,
     string[] AllowedTransitions,
-    string ErrorOrFallbackStates);
+    string ErrorOrFallbackStates)
+{
+    public string Id {get;init;}="";
+    public AiStateTransition[] Transitions {get;init;}=[];
+    public string SourceEvidence {get;init;}="";
+}
 
 public sealed record AiCapabilityModuleMapping(
     string CapabilityId,
@@ -187,6 +197,13 @@ public sealed record AiDesignBlueprint(
     public string[] NonGoals {get;init;}=[];
     public AiDataModelSpec[] CoreDataModels {get;init;}=[];
     public AiStateLifecycleSpec[] StateLifecycles {get;init;}=[];
+    public AiDtoContract[] DtoContracts {get;init;}=[];
+    public AiOperationContract[] OperationContracts {get;init;}=[];
+    public AiErrorCodeSpec[] ErrorCodeCatalog {get;init;}=[];
+    public AiBusinessInvariantSpec[] BusinessInvariants {get;init;}=[];
+    public AiAcceptanceAssertionSpec[] AcceptanceAssertions {get;init;}=[];
+    public AiContractConsistencyFinding[] ContractFindings {get;init;}=[];
+    public AiContractRepairRecord[] ContractRepairHistory {get;init;}=[];
     public string ArchitectureAnalysisMode {get;init;}="SinglePass";
 }
 
@@ -299,6 +316,7 @@ public sealed record AiDesignQualityReport(
     // CoreWithMockableExternals | FullLiveIntegrationRequired
     public string DesignScope {get;init;}="CoreWithMockableExternals";
     public string MaturityScopeDisclosure {get;init;}="";
+    public AiContractConsistencyFinding[] ContractConsistencyFindings {get;init;}=[];
 }
 
 public sealed record DesignMaturityEvaluation(
@@ -365,7 +383,8 @@ public static class DesignMaturityGateEvaluator
         IReadOnlyList<AiAnswerConsistencyFinding> consistency,
         IReadOnlyList<AiSpecGapFinding> specGaps,
         IReadOnlyList<AiCapabilityCoverageFinding> coverageFindings,
-        bool hasUnbackedRawBlockers = false)
+        bool hasUnbackedRawBlockers = false,
+        IReadOnlyList<AiContractConsistencyFinding>? contractFindings = null)
     {
         var scope = NormalizeScope(designScope);
         var normalizedGaps = new List<AiSpecGapFinding>(specGaps.Count);
@@ -451,7 +470,16 @@ public static class DesignMaturityGateEvaluator
                 AddReason($"核心能力覆蓋缺漏（{cov.CoverageStatus}）：{cov.CapabilityName} — {cov.Reason}");
         }
 
-        var hasVerifiedBlocker = blockingOverlaps.Length > 0 || blockingAnswers.Length > 0 || blockingGaps.Length > 0 || blockingCoverage.Length > 0;
+        var blockingContracts = (contractFindings ?? [])
+            .Where(c => c.IsBlocking && c.Severity is "High" or "Critical")
+            .ToArray();
+        foreach (var cf in blockingContracts)
+        {
+            if (!blockingReasons.Any(r => r.Contains(cf.Location, StringComparison.OrdinalIgnoreCase)))
+                AddReason($"契約一致性問題（{cf.Category}／{cf.IssueKind} @ {cf.Location}）：{cf.Description}");
+        }
+
+        var hasVerifiedBlocker = blockingOverlaps.Length > 0 || blockingAnswers.Length > 0 || blockingGaps.Length > 0 || blockingCoverage.Length > 0 || blockingContracts.Length > 0;
 
         string verdict;
         string disclosure = "";
@@ -475,6 +503,7 @@ public static class DesignMaturityGateEvaluator
             var hasAdvisoryOrPending = normalizedGaps.Count > 0 || overlaps.Count > 0 ||
                                        consistency.Any(c => c.FindingType is "Unresolved" or "Ambiguous") ||
                                        coverageFindings.Any(c => c.CoverageStatus != "Covered") ||
+                                       (contractFindings is { Count: > 0 }) ||
                                        hasUnbackedRawBlockers;
             verdict = hasAdvisoryOrPending ? "REVIEW_REQUIRED" : "PASS";
             if (verdict == "REVIEW_REQUIRED" && hasExternalPendingMockable)

@@ -370,10 +370,48 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             sb.AppendLine("### 核心實體狀態與生命週期（State Lifecycles）");
             foreach(var sl in bp.StateLifecycles) {
                 sb.AppendLine($"- **`{sl.EntityName}`**（狀態：`{string.Join(" | ",sl.States)}`）");
-                if(sl.AllowedTransitions.Length>0)
+                if(sl.Transitions is {Length:>0}) {
+                    sb.AppendLine("  - **結構化狀態轉換**：");
+                    foreach(var tr in sl.Transitions) {
+                        var roleTag=string.IsNullOrWhiteSpace(tr.AllowedRoles)?"":$"｜角色：{tr.AllowedRoles}";
+                        var rbTag=tr.IsRollback?"｜**[失敗回退]**":"";
+                        sb.AppendLine($"    - `{tr.FromState}` → `{tr.ToState}`（觸發：{tr.Trigger}{roleTag}{rbTag}）");
+                    }
+                } else if(sl.AllowedTransitions.Length>0) {
                     sb.AppendLine($"  - **允許狀態轉換**：{string.Join("；",sl.AllowedTransitions)}");
+                }
                 sb.AppendLine($"  - **異常／失敗回退策略**：{sl.ErrorOrFallbackStates}");
             }
+            sb.AppendLine();
+        }
+        if(bp?.DtoContracts is {Length:>0}) {
+            sb.AppendLine("### 核心 DTO 與欄位契約（DTO Contracts）");
+            foreach(var dto in bp.DtoContracts) {
+                var idTag=string.IsNullOrWhiteSpace(dto.Id)?"":$"`{dto.Id}` ";
+                sb.AppendLine($"- **{idTag}`{dto.Name}`**（來源：{dto.SourceEvidence}）");
+                if(dto.Fields.Length>0) {
+                    sb.AppendLine("  | 欄位 | 型別 | 必填 | 約束 |");
+                    sb.AppendLine("  | --- | --- | --- | --- |");
+                    foreach(var f in dto.Fields)
+                        sb.AppendLine($"  | `{f.Name}` | `{f.Type}` | {(f.Required?"是":"否")} | {(string.IsNullOrWhiteSpace(f.Constraints)?"—":f.Constraints)} |");
+                }
+            }
+            sb.AppendLine();
+        }
+        if(bp?.ErrorCodeCatalog is {Length:>0}) {
+            sb.AppendLine("### 統一錯誤碼與失敗語意（Error Code Catalog）");
+            sb.AppendLine("| 錯誤碼 | 分類 | 可重試 | 語意說明 | 恢復動作 | 來源 |");
+            sb.AppendLine("| --- | --- | --- | --- | --- | --- |");
+            foreach(var ec in bp.ErrorCodeCatalog)
+                sb.AppendLine($"| `{ec.Code}` | `{ec.Category}` | {(ec.Retryable?"是":"否")} | {ec.Meaning} | {ec.RecoveryAction} | {ec.SourceEvidence} |");
+            sb.AppendLine();
+        }
+        if(bp?.BusinessInvariants is {Length:>0}) {
+            sb.AppendLine("### 業務不變條件與並發保護契約（Business Invariants & Concurrency）");
+            sb.AppendLine("| 識別 | 作用域 | 業務不變規則 | 並發保護策略 | 需歷史紀錄 | 來源 |");
+            sb.AppendLine("| --- | --- | --- | --- | --- | --- |");
+            foreach(var inv in bp.BusinessInvariants)
+                sb.AppendLine($"| `{inv.Id}` | `{inv.Scope}` | {inv.RuleStatement} | {inv.ConcurrencyProtection} | {(inv.RequiresHistoricalLog?"是":"否")} | {inv.SourceEvidence} |");
             sb.AppendLine();
         }
         var aiArch=bp?.SystemArchitectureAndDataFlow?.Trim() ?? "";
@@ -412,6 +450,22 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             sb.AppendLine();
         }
 
+        if(bp?.OperationContracts is {Length:>0}) {
+            sb.AppendLine("### 方法／API 操作契約總表（Operation Contracts）");
+            sb.AppendLine("| 識別 | 所屬模組 | 操作與參數 | 回傳型別 | 允許角色 | 錯誤碼 | 冪等鍵範圍 | 對應能力 |");
+            sb.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- |");
+            foreach(var op in bp.OperationContracts) {
+                var ps=string.Join(", ",op.Parameters.Select(p=>$"{p.Name}: {p.Type}{(p.Required?"":"?")}"));
+                var asyncPrefix=op.IsAsync?"async ":"";
+                var errs=op.ErrorCodes.Length>0?string.Join(", ",op.ErrorCodes):"—";
+                var idem=string.IsNullOrWhiteSpace(op.IdempotencyScope)?"—":$"`{op.IdempotencyScope}`";
+                var caps=op.CapabilityIds.Length>0?string.Join(", ",op.CapabilityIds):"—";
+                var role=string.IsNullOrWhiteSpace(op.ActorOrRole)?"—":op.ActorOrRole;
+                sb.AppendLine($"| `{op.Id}` | `{op.OwnerModule}` | `{asyncPrefix}{op.Name}({ps})` | `{op.ReturnType}` | {role} | `{errs}` | {idem} | {caps} |");
+            }
+            sb.AppendLine();
+        }
+
         // 6. 重用及模組化評估
         sb.AppendLine("## 6. 重用及模組化評估");
         sb.AppendLine();
@@ -446,6 +500,18 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
                 sb.AppendLine($"- **已確認開發範圍**：{DesignMaturityGateEvaluator.FormatScopeLabel(preparation.DesignScope)}（`{preparation.DesignScope}`）");
             if(!string.IsNullOrWhiteSpace(preparation?.QualityGateDecisionNote))
                 sb.AppendLine($"- **工程師模組化決策紀錄**：{preparation.QualityGateDecisionNote}");
+            sb.AppendLine();
+        }
+        if(bp?.ContractRepairHistory is {Length:>0}) {
+            sb.AppendLine("### 契約一致性檢查與有界自動修正紀錄");
+            foreach(var rep in bp.ContractRepairHistory)
+                sb.AppendLine($"- **第 {rep.PassNumber} 輪增量修正**：針對 {rep.TargetedFindingIds.Length} 項契約問題修補 [{string.Join("、",rep.RepairedSections)}]，已解決 {rep.ResolvedCount} 項、剩餘 {rep.RemainingCount} 項 — {rep.Summary}");
+            sb.AppendLine();
+        }
+        if(qg?.ContractConsistencyFindings is {Length:>0}) {
+            sb.AppendLine("### 跨章節契約一致性檢查結果");
+            foreach(var cf in qg.ContractConsistencyFindings)
+                sb.AppendLine($"- **[{(cf.IsBlocking?"阻擋":"建議")}／{cf.Category}／{cf.IssueKind}／{cf.VerifiedBy}]** `{cf.Location}`：{cf.Description}｜修正方式：{cf.SuggestedFix}（來源：{cf.SourceEvidence}）");
             sb.AppendLine();
         }
         if(bp?.CapabilityMappings is {Length:>0}) {
@@ -509,6 +575,14 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
         else {
             sb.AppendLine("### 開發工作項目");
             foreach(var m in proposals) sb.AppendLine($"- 實作並驗證模組「{m.Responsibility}」之介面契約與錯誤處理。");
+            sb.AppendLine();
+        }
+        if(bp?.AcceptanceAssertions is {Length:>0}) {
+            sb.AppendLine("### 結構化可執行驗收斷言（Given / When / Then）");
+            sb.AppendLine("| 識別 | 對應能力／決策 | Given（前置條件） | When（操作觸發） | Then（預期結果） | 預期錯誤碼 |");
+            sb.AppendLine("| --- | --- | --- | --- | --- | --- |");
+            foreach(var a in bp.AcceptanceAssertions)
+                sb.AppendLine($"| `{a.Id}` | {a.CapabilityOrDecisionRef} | {a.Given} | {a.When} | {a.Then} | {(string.IsNullOrWhiteSpace(a.ExpectedErrorCode)?"—":$"`{a.ExpectedErrorCode}`")} |");
             sb.AppendLine();
         }
         if(bp?.AcceptanceTests.Length>0)

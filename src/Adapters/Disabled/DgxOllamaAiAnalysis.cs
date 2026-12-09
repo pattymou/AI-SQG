@@ -59,7 +59,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             bearerToken = LoadDpapiSecret(repositoryRoot, this.config.CredentialDpapiFile);
         }
         http = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
-        http.Timeout = TimeSpan.FromSeconds(Math.Min(600, Math.Max(this.config.TimeoutSeconds, 300)));
+        http.Timeout = TimeSpan.FromSeconds(Math.Min(600, Math.Max(this.config.TimeoutSeconds, 480)));
     }
 
     public AiAvailability Availability => new(true, true, [])
@@ -273,6 +273,11 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             else if (request.Task == AiAnalysisTask.Design && blueprint is not null && blueprint.RequiredCapabilities.Length > 0)
             {
                 blueprint = ReconcileBlueprintTraceability(blueprint);
+                var spConfirmed = ExtractConcreteAnsweredQuestions(request, store);
+                var spFindings = DesignContractConsistencyValidator.Validate(blueprint, confirmedDecisions: spConfirmed);
+                blueprint = spFindings.Any(f => f.IsBlocking)
+                    ? await RunBoundedContractRepairAsync(blueprint, spFindings, spConfirmed, config.TextModel, bearerToken, cancellationToken)
+                    : blueprint with { ContractFindings = spFindings };
             }
 
             var validated = new AiAnalysisOutput(request, request.InputDigest, config.Provider, usedModel, observations);
@@ -397,7 +402,9 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
             else
             {
-                var text = DecodeSafeUtf8(bytes, remaining);
+                var text = request.Task == AiAnalysisTask.DesignQualityGate && input.MediaType.Contains("json", StringComparison.OrdinalIgnoreCase)
+                    ? CompactQualityGateInputForPrompt(bytes, remaining)
+                    : DecodeSafeUtf8(bytes, remaining);
                 text = MaskSecrets(text);
                 remaining = Math.Max(0, remaining - Encoding.UTF8.GetByteCount(text));
                 sb.AppendLine(text);
@@ -1382,7 +1389,65 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
         }
 
-        // Deterministic maturity verdict policy (Rules A, B, C, D, E):
+        // Deterministic C# contract consistency checks + optional DGX semantic contract findings
+        var contractFindings = new List<AiContractConsistencyFinding>();
+        if (gateInput.ContractBlueprint is not null)
+        {
+            var activeModRefs = gateInput.SelectedByName.Values
+                .Select(m => new ContractModuleRef(m.Name, m.Role, m.DeclaredSharedInterface, m.DeclaredDependencies, m.InterfaceContract))
+                .ToArray();
+            contractFindings.AddRange(DesignContractConsistencyValidator.Validate(
+                gateInput.ContractBlueprint, activeModRefs, gateInput.ConfirmedDecisions));
+        }
+        if (qg.TryGetProperty("contractConsistencyFindings", out var ccfEl) && ccfEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in ccfEl.EnumerateArray().Take(16))
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var desc = (GetStr(item, "description", "reason") ?? "").Trim();
+                var loc = (GetStr(item, "location") ?? "跨章節語意審查").Trim();
+                if (string.IsNullOrWhiteSpace(desc)) continue;
+                var cat = Truncate(GetStr(item, "category") ?? "BusinessRuleContradiction", 64);
+                var kind = (GetStr(item, "issueKind") ?? "DesignContradiction").Trim();
+                if (kind is not ("MissingData" or "MissingContract" or "DesignContradiction")) kind = "DesignContradiction";
+                var sev = NormalizeSeverity(GetStr(item, "severity"));
+                var blk = item.TryGetProperty("isBlocking", out var bProp) && bProp.ValueKind == JsonValueKind.True && sev is "High" or "Critical";
+                var evSrc = Truncate(GetStr(item, "evidenceSource", "sourceEvidence") ?? "DGX 語意審查", 300);
+                if (!contractFindings.Any(x => x.Location.Equals(loc, StringComparison.OrdinalIgnoreCase) && x.Category.Equals(cat, StringComparison.OrdinalIgnoreCase)))
+                {
+                    contractFindings.Add(new AiContractConsistencyFinding(
+                        $"SEM-{contractFindings.Count + 1:D3}", cat, kind, sev, Truncate(loc, 160), evSrc,
+                        Truncate(desc, 600),
+                        Truncate(GetStr(item, "suggestedFix", "fix") ?? "請修正跨章節語意矛盾並重新檢查。", 500),
+                        "DgxSemanticAnalysis", blk));
+                }
+            }
+        }
+
+        // Major design contradictions CANNOT remain marked Covered in CapabilityCoverageFindings!
+        var blockingContradictions = contractFindings.Where(c => c.IsBlocking && c.IssueKind == "DesignContradiction").ToArray();
+        if (blockingContradictions.Length > 0)
+        {
+            for (var ci = 0; ci < coverageFindings.Count; ci++)
+            {
+                var cf = coverageFindings[ci];
+                if (cf.CoverageStatus != "Covered") continue;
+                var hit = blockingContradictions.FirstOrDefault(bc =>
+                    bc.Location.Contains(cf.CapabilityName, StringComparison.OrdinalIgnoreCase) ||
+                    cf.CoveredByModules.Any(m => bc.Location.Contains(m, StringComparison.OrdinalIgnoreCase)));
+                if (hit is not null)
+                {
+                    coverageFindings[ci] = cf with
+                    {
+                        CoverageStatus = "Partial",
+                        Reason = $"{cf.Reason}；但偵測到重大設計矛盾（{hit.Category} @ {hit.Location}），不得標記為 Covered。",
+                        IsBlocking = true
+                    };
+                }
+            }
+        }
+
+        // Deterministic maturity verdict policy (Rules A, B, C, D, E) + Contract Consistency Gate:
         // Final verdict is computed PURELY by DesignMaturityGateEvaluator from structured evidence + designScope (ignoring LLM verdict oscillation!).
         var hasUnbackedRawBlockers = GetStrArray(qg, "blockingReasons", "blockers").Length > 0;
         var maturityEval = DesignMaturityGateEvaluator.Evaluate(
@@ -1391,7 +1456,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             consistency,
             specGaps,
             coverageFindings,
-            hasUnbackedRawBlockers);
+            hasUnbackedRawBlockers,
+            contractFindings);
         var verdict = maturityEval.Verdict;
         var blockingReasons = maturityEval.BlockingReasons.ToList();
         specGaps = maturityEval.NormalizedSpecGaps.ToList();
@@ -1452,7 +1518,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             CapabilityCoverageFindings = coverageFindings.ToArray(),
             ArchitectureChecks = archChecks.ToArray(),
             DesignScope = gateInput.DesignScope,
-            MaturityScopeDisclosure = maturityEval.MaturityScopeDisclosure
+            MaturityScopeDisclosure = maturityEval.MaturityScopeDisclosure,
+            ContractConsistencyFindings = contractFindings.ToArray()
         };
     }
 
@@ -1869,7 +1936,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
     private static AiDataModelSpec[] ParseDataModelSpecs(JsonElement container)
     {
         var list = new List<AiDataModelSpec>();
-        if (!container.TryGetProperty("coreDataModels", out var el) || el.ValueKind != JsonValueKind.Array)
+        if (!TryGetPropCI(container, "coreDataModels", out var el) || el.ValueKind != JsonValueKind.Array)
             return [];
         foreach (var item in el.EnumerateArray().Take(24))
         {
@@ -1880,7 +1947,12 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 Truncate(name.Trim(), 120),
                 Truncate(GetStrOrJoinedArray(item, "keyFields", "fields") ?? "待補主鍵與欄位", 800),
                 Truncate(GetStrOrJoinedArray(item, "relationships", "relations") ?? "獨立實體", 500),
-                Truncate(GetStrOrJoinedArray(item, "validationAndConstraints", "constraints") ?? "依業務規則檢核", 600)));
+                Truncate(GetStrOrJoinedArray(item, "validationAndConstraints", "constraints") ?? "依業務規則檢核", 600))
+            {
+                Id = Truncate(GetStr(item, "id") ?? $"dm_{list.Count + 1:00}", 40),
+                ReferencedEntities = GetStrArray(item, "referencedEntities", "references"),
+                SourceEvidence = Truncate(GetStr(item, "sourceEvidence", "source") ?? "", 240)
+            });
         }
         return list.ToArray();
     }
@@ -1888,18 +1960,188 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
     private static AiStateLifecycleSpec[] ParseStateLifecycleSpecs(JsonElement container)
     {
         var list = new List<AiStateLifecycleSpec>();
-        if (!container.TryGetProperty("stateLifecycles", out var el) || el.ValueKind != JsonValueKind.Array)
+        if (!TryGetPropCI(container, "stateLifecycles", out var el) || el.ValueKind != JsonValueKind.Array)
             return [];
         foreach (var item in el.EnumerateArray().Take(16))
         {
             if (item.ValueKind != JsonValueKind.Object) continue;
             var name = GetStr(item, "entityName", "name", "entity");
             if (string.IsNullOrWhiteSpace(name)) continue;
+            var structuredTransitions = new List<AiStateTransition>();
+            if (TryGetPropCI(item, "transitions", out var trEl) && trEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var tr in trEl.EnumerateArray().Take(40))
+                {
+                    if (tr.ValueKind != JsonValueKind.Object) continue;
+                    var from = (GetStr(tr, "fromState", "from") ?? "").Trim();
+                    var to = (GetStr(tr, "toState", "to") ?? "").Trim();
+                    if (string.IsNullOrWhiteSpace(from) || string.IsNullOrWhiteSpace(to)) continue;
+                    var isRb = TryGetPropCI(tr, "isRollback", out var rbp) && rbp.ValueKind == JsonValueKind.True;
+                    structuredTransitions.Add(new AiStateTransition(
+                        Truncate(from, 60),
+                        Truncate(to, 60),
+                        Truncate(GetStr(tr, "trigger", "condition") ?? "系統事件", 200),
+                        Truncate(GetStr(tr, "allowedRoles", "roles") ?? "", 120),
+                        isRb));
+                }
+            }
+            var allowedStrs = GetStrArray(item, "allowedTransitions");
+            if (allowedStrs.Length == 0 && structuredTransitions.Count > 0)
+                allowedStrs = structuredTransitions.Select(t => $"{t.FromState} -> {t.ToState} ({t.Trigger})").ToArray();
+
             list.Add(new AiStateLifecycleSpec(
                 Truncate(name.Trim(), 120),
                 GetStrArray(item, "states"),
-                GetStrArray(item, "allowedTransitions", "transitions"),
-                Truncate(GetStr(item, "errorOrFallbackStates", "fallback", "errorHandling") ?? "異常時保留原狀態並記錄稽核", 600)));
+                allowedStrs,
+                Truncate(GetStr(item, "errorOrFallbackStates", "fallback", "errorHandling") ?? "異常時保留原狀態並記錄稽核", 600))
+            {
+                Id = Truncate(GetStr(item, "id") ?? $"sl_{list.Count + 1:00}", 40),
+                Transitions = structuredTransitions.ToArray(),
+                SourceEvidence = Truncate(GetStr(item, "sourceEvidence", "source") ?? "", 240)
+            });
+        }
+        return list.ToArray();
+    }
+
+    private static AiDtoContract[] ParseDtoContracts(JsonElement container)
+    {
+        var list = new List<AiDtoContract>();
+        if (!TryGetPropCI(container, "dtoContracts", out var el) || el.ValueKind != JsonValueKind.Array)
+            return [];
+        foreach (var item in el.EnumerateArray().Take(32))
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var name = (GetStr(item, "name", "dtoName") ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            var fields = new List<AiFieldSpec>();
+            if (TryGetPropCI(item, "fields", out var fEl) && fEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var f in fEl.EnumerateArray().Take(24))
+                {
+                    if (f.ValueKind != JsonValueKind.Object) continue;
+                    var fn = (GetStr(f, "name", "field") ?? "").Trim();
+                    var ft = (GetStr(f, "type", "dataType") ?? "").Trim();
+                    if (string.IsNullOrWhiteSpace(fn) || string.IsNullOrWhiteSpace(ft)) continue;
+                    var req = !(TryGetPropCI(f, "required", out var rp) && rp.ValueKind == JsonValueKind.False);
+                    fields.Add(new AiFieldSpec(Truncate(fn, 80), Truncate(ft, 80), req, Truncate(GetStr(f, "constraints", "validation") ?? "", 200)));
+                }
+            }
+            list.Add(new AiDtoContract(
+                Truncate(GetStr(item, "id") ?? $"dto_{list.Count + 1:00}", 40),
+                Truncate(name, 100),
+                fields.ToArray(),
+                Truncate(GetStr(item, "sourceEvidence", "source") ?? "介面契約", 240)));
+        }
+        return list.ToArray();
+    }
+
+    private static AiOperationContract[] ParseOperationContracts(JsonElement container)
+    {
+        var list = new List<AiOperationContract>();
+        if (!TryGetPropCI(container, "operationContracts", out var el) || el.ValueKind != JsonValueKind.Array)
+            return [];
+        foreach (var item in el.EnumerateArray().Take(48))
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var name = (GetStr(item, "name", "operation") ?? "").Trim();
+            var owner = (GetStr(item, "ownerModule", "module", "owner") ?? "").Trim();
+            if (!string.IsNullOrWhiteSpace(owner) && name.StartsWith(owner + ".", StringComparison.OrdinalIgnoreCase))
+                name = name[(owner.Length + 1)..].Trim();
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            var parameters = new List<AiParameterSpec>();
+            if (TryGetPropCI(item, "parameters", out var pEl) && pEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var p in pEl.EnumerateArray().Take(12))
+                {
+                    if (p.ValueKind != JsonValueKind.Object) continue;
+                    var pn = (GetStr(p, "name") ?? "").Trim();
+                    var pt = (GetStr(p, "type") ?? "").Trim();
+                    if (string.IsNullOrWhiteSpace(pn) || string.IsNullOrWhiteSpace(pt)) continue;
+                    var req = !(TryGetPropCI(p, "required", out var rp) && rp.ValueKind == JsonValueKind.False);
+                    parameters.Add(new AiParameterSpec(Truncate(pn, 80), Truncate(pt, 100), req));
+                }
+            }
+            var isAsync = !(TryGetPropCI(item, "isAsync", out var ap) && ap.ValueKind == JsonValueKind.False);
+            list.Add(new AiOperationContract(
+                Truncate(GetStr(item, "id") ?? $"op_{list.Count + 1:00}", 40),
+                Truncate(owner, 120),
+                Truncate(name, 120),
+                Truncate(GetStr(item, "actorOrRole", "roles", "actor") ?? "", 120),
+                parameters.ToArray(),
+                Truncate(GetStr(item, "returnType", "returns") ?? "Result<bool>", 160),
+                GetStrArray(item, "errorCodes", "errors"),
+                Truncate(GetStr(item, "idempotencyScope", "idempotencyKey") ?? "", 120),
+                isAsync,
+                Truncate(GetStr(item, "sourceEvidence", "source") ?? "需求與能力清單", 240),
+                GetStrArray(item, "capabilityIds", "capabilities")));
+        }
+        return list.ToArray();
+    }
+
+    private static AiErrorCodeSpec[] ParseErrorCodeCatalog(JsonElement container)
+    {
+        var list = new List<AiErrorCodeSpec>();
+        if (!TryGetPropCI(container, "errorCodeCatalog", out var el) || el.ValueKind != JsonValueKind.Array)
+            return [];
+        foreach (var item in el.EnumerateArray().Take(40))
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var code = (GetStr(item, "code", "name") ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(code)) continue;
+            var retryable = TryGetPropCI(item, "retryable", out var rp) && rp.ValueKind == JsonValueKind.True;
+            list.Add(new AiErrorCodeSpec(
+                Truncate(code, 64),
+                Truncate(GetStr(item, "meaning", "description") ?? code, 240),
+                Truncate(GetStr(item, "category", "httpStatus") ?? "Domain", 64),
+                retryable,
+                Truncate(GetStr(item, "recoveryAction", "recovery") ?? "向呼叫端回傳結構化錯誤並記錄日誌", 240),
+                Truncate(GetStr(item, "sourceEvidence", "source") ?? "業務與異常規則", 200)));
+        }
+        return list.ToArray();
+    }
+
+    private static AiBusinessInvariantSpec[] ParseBusinessInvariants(JsonElement container)
+    {
+        var list = new List<AiBusinessInvariantSpec>();
+        if (!TryGetPropCI(container, "businessInvariants", out var el) || el.ValueKind != JsonValueKind.Array)
+            return [];
+        foreach (var item in el.EnumerateArray().Take(24))
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var stmt = (GetStr(item, "ruleStatement", "rule", "statement") ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(stmt)) continue;
+            var reqHist = TryGetPropCI(item, "requiresHistoricalLog", out var hp) && hp.ValueKind == JsonValueKind.True;
+            list.Add(new AiBusinessInvariantSpec(
+                Truncate(GetStr(item, "id") ?? $"inv_{list.Count + 1:00}", 40),
+                Truncate(stmt, 400),
+                Truncate(GetStr(item, "scope") ?? "PerEntity", 48),
+                Truncate(GetStr(item, "concurrencyProtection", "concurrency") ?? "", 300),
+                reqHist,
+                Truncate(GetStr(item, "sourceEvidence", "source") ?? "業務需求與決策", 240)));
+        }
+        return list.ToArray();
+    }
+
+    private static AiAcceptanceAssertionSpec[] ParseAcceptanceAssertions(JsonElement container)
+    {
+        var list = new List<AiAcceptanceAssertionSpec>();
+        if (!TryGetPropCI(container, "acceptanceAssertions", out var el) || el.ValueKind != JsonValueKind.Array)
+            return [];
+        foreach (var item in el.EnumerateArray().Take(32))
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var given = (GetStr(item, "given") ?? "").Trim();
+            var when = (GetStr(item, "when") ?? "").Trim();
+            var then = (GetStr(item, "then") ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(when) && string.IsNullOrWhiteSpace(then)) continue;
+            list.Add(new AiAcceptanceAssertionSpec(
+                Truncate(GetStr(item, "id") ?? $"ac_{list.Count + 1:00}", 40),
+                Truncate(GetStr(item, "capabilityOrDecisionRef", "ref", "capabilityId") ?? "核心功能", 120),
+                Truncate(given, 300),
+                Truncate(when, 300),
+                Truncate(then, 300),
+                Truncate(GetStr(item, "expectedErrorCode", "errorCode") ?? "", 64),
+                Truncate(GetStr(item, "sourceEvidence", "source") ?? "需求與已確認決策", 200)));
         }
         return list.ToArray();
     }
@@ -2075,8 +2317,62 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                   "remediationProposal": "若非 Covered 時由 AI 提出之具體補齊方案（Covered 時為空字串）"
                 }
               ],
+              "dtoContracts": [
+                {
+                  "id": "dto_01",
+                  "name": "具體 DTO 名稱（小型無複雜契約案件可為空陣列 []）",
+                  "fields": [{ "name": "Id", "type": "Guid", "required": true, "constraints": "非空" }],
+                  "sourceEvidence": "對應需求或操作契約"
+                }
+              ],
+              "errorCodeCatalog": [
+                {
+                  "code": "CONFLICT",
+                  "meaning": "資源競態或規則衝突",
+                  "category": "Domain",
+                  "retryable": false,
+                  "recoveryAction": "提示呼叫端調整參數或重選時段",
+                  "sourceEvidence": "業務規則"
+                }
+              ],
+              "operationContracts": [
+                {
+                  "id": "op_01",
+                  "ownerModule": "負責模組或共用介面名稱",
+                  "name": "操作方法名稱",
+                  "actorOrRole": "允許角色（無 RBAC 可空字串）",
+                  "parameters": [{ "name": "actor", "type": "ActorContext", "required": true }],
+                  "returnType": "Result<具體Dto名稱>",
+                  "errorCodes": ["CONFLICT", "FORBIDDEN"],
+                  "idempotencyScope": "外部變更操作須含操作識別如 {EntityId}:ActionName，純查詢空字串",
+                  "isAsync": true,
+                  "sourceEvidence": "對應需求或決策",
+                  "capabilityIds": ["cap_01"]
+                }
+              ],
+              "businessInvariants": [
+                {
+                  "id": "inv_01",
+                  "ruleStatement": "不可違反之核心業務不變條件",
+                  "scope": "PerEntity|PerActorAndCategory|PerTimeWindow|Global",
+                  "concurrencyProtection": "對應此規則的資料庫排他約束（EXCLUDE/鎖定）或交易策略",
+                  "requiresHistoricalLog": false,
+                  "sourceEvidence": "需求或已確認決策"
+                }
+              ],
+              "acceptanceAssertions": [
+                {
+                  "id": "ac_01",
+                  "capabilityOrDecisionRef": "cap_01 或已確認決策鍵",
+                  "given": "前置狀態與測試資料",
+                  "when": "觸發操作與邊界輸入",
+                  "then": "可驗證之狀態變化或回傳結果",
+                  "expectedErrorCode": "預期錯誤碼（正常情境空字串）",
+                  "sourceEvidence": "需求或已確認決策"
+                }
+              ],
               "reuseAndModularityAssessment": "整體模組化設計、高內聚低耦合與授權目錄查證說明",
-              "securityPermissionsAndErrors": "具體條列：(1) RBAC 角色權限矩陣與操作者驗證方式；(2) 並發競態保護（資料庫唯一／排他約束或鎖定策略）；(3) 外部介面逾時、重試、冪等鍵與失敗回滾／補償策略；(4) 輸入安全驗證與稽核日誌欄位。",
+              "securityPermissionsAndErrors": "具體條列：(1) RBAC 角色權限矩陣與操作者驗證方式；(2) 並發競態保護（區間重疊須用排他約束／悲觀鎖而非單純唯一索引）；(3) 外部介面逾時、重試、含操作範圍之複合冪等鍵與分情境補償策略；(4) 輸入安全驗證與稽核日誌欄位。",
               "developmentTasks": ["具體開發工作項目 1", "具體開發工作項目 2"],
               "acceptanceTests": [
                 "正常主流程：Given ... When ... Then ...",
@@ -2086,6 +2382,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 "外部異常與恢復：模擬外部介面失敗／逾時時不靜默失敗且狀態正確回退或可重試"
               ]
             }
+            註：小型單純案件（無資料庫、狀態機或外部系統）之 dtoContracts/businessInvariants/stateLifecycles 可保持空陣列 []，無需強湊複雜契約。
             """;
 
         var stage1SummaryJson = JsonSerializer.Serialize(new
@@ -2179,6 +2476,11 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 var secErr = GetStr(rootEl, "securityPermissionsAndErrors", "securityAndErrorHandling", "security");
                 var devTasks = GetStrArray(rootEl, "developmentTasks", "tasks", "workItems");
                 var accTests = GetStrArray(rootEl, "acceptanceTests", "testCases", "acceptanceCriteria");
+                var dtos = ParseDtoContracts(rootEl);
+                var ops = ParseOperationContracts(rootEl);
+                var errCodes = ParseErrorCodeCatalog(rootEl);
+                var invariants = ParseBusinessInvariants(rootEl);
+                var assertions = ParseAcceptanceAssertions(rootEl);
 
                 var merged = stage1 with
                 {
@@ -2189,13 +2491,31 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     NonGoals = nonGoals.Length > 0 ? nonGoals : stage1.NonGoals,
                     CoreDataModels = dataModels.Length > 0 ? dataModels : stage1.CoreDataModels,
                     StateLifecycles = lifecycles.Length > 0 ? lifecycles : stage1.StateLifecycles,
+                    DtoContracts = dtos.Length > 0 ? dtos : stage1.DtoContracts,
+                    OperationContracts = ops.Length > 0 ? ops : stage1.OperationContracts,
+                    ErrorCodeCatalog = errCodes.Length > 0 ? errCodes : stage1.ErrorCodeCatalog,
+                    BusinessInvariants = invariants.Length > 0 ? invariants : stage1.BusinessInvariants,
+                    AcceptanceAssertions = assertions.Length > 0 ? assertions : stage1.AcceptanceAssertions,
                     ReuseAndModularityAssessment = !string.IsNullOrWhiteSpace(reuseMod) ? Truncate(EnforceHonestReuseWording(reuseMod), 2500) : stage1.ReuseAndModularityAssessment,
                     SecurityPermissionsAndErrors = !string.IsNullOrWhiteSpace(secErr) ? Truncate(secErr, 3500) : stage1.SecurityPermissionsAndErrors,
                     DevelopmentTasks = devTasks.Length > 0 ? devTasks : stage1.DevelopmentTasks,
                     AcceptanceTests = accTests.Length > 0 ? accTests : stage1.AcceptanceTests,
                     ArchitectureAnalysisMode = "TwoStage"
                 };
-                return (ReconcileBlueprintTraceability(merged), null);
+                var reconciled = ReconcileBlueprintTraceability(merged);
+                var confirmedAnswers = ExtractConcreteAnsweredQuestions(request, store);
+                var currentFindings = DesignContractConsistencyValidator.Validate(reconciled, confirmedDecisions: confirmedAnswers);
+                for (var repairPass = 1; repairPass <= 2 && currentFindings.Any(f => f.IsBlocking); repairPass++)
+                {
+                    var prevRemaining = currentFindings.Count(f => f.IsBlocking);
+                    reconciled = await RunBoundedContractRepairAsync(reconciled, currentFindings, confirmedAnswers, textModel, bearerToken, cancellationToken, repairPass);
+                    currentFindings = reconciled.ContractFindings;
+                    if (currentFindings.Count(f => f.IsBlocking) >= prevRemaining && repairPass >= 1 && reconciled.ContractRepairHistory.LastOrDefault()?.RepairedSections.Length == 0)
+                        break;
+                }
+                if (reconciled.ContractRepairHistory.Length == 0)
+                    reconciled = reconciled with { ContractFindings = currentFindings };
+                return (reconciled, null);
             }
             catch (JsonException)
             {
@@ -2205,6 +2525,270 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
         }
         return (null, lastErr ?? "DGX AI 第二階段模組架構分析失敗。");
+    }
+
+    // Bounded targeted AI self-repair (max 1 delta pass): repairs ONLY affected contract sections
+    // without regenerating the entire architecture or altering confirmed module boundaries/decisions.
+    private async Task<AiDesignBlueprint> RunBoundedContractRepairAsync(
+        AiDesignBlueprint bp,
+        AiContractConsistencyFinding[] initialFindings,
+        List<(string Key, string Question, string Answer)> confirmedAnswers,
+        string textModel,
+        string? bearerToken,
+        CancellationToken cancellationToken,
+        int passNumber = 1)
+    {
+        var blockingFindings = initialFindings.Where(f => f.IsBlocking).Take(16).ToArray();
+        if (blockingFindings.Length == 0)
+            return bp with { ContractFindings = initialFindings };
+
+        const string repairSystemPrompt = """
+            你是軟體契約一致性增量修補專家。你正在對一份已完成架構模組劃分的設計藍圖執行「有界增量修補」。
+            嚴格規範：
+            1. **禁止重新設計整份架構、禁止更名或刪除既有模組、禁止自行捏造未確認的使用者業務決策**（若屬 MissingData 缺使用者決策，僅標記待確認，不得杜撰規則）。
+            2. **僅針對下方列出的契約缺漏或矛盾（findings），輸出受影響章節的增量補丁（delta patches）**；未受影響之章節留空陣列 [] 或空字串。
+            3. 每個補齊的 DTO 必須有完整欄位與型別；每個補齊的操作必須有正確的 ownerModule（name 勿重複冠上模組前綴）、參數、回傳型別（凡引用之新 DTO 皆須同步定義於 dtoContracts！）、capabilityIds（精確對應 cap_XX）、錯誤碼（同步列入 errorCodeCatalog）、含操作名稱之複合冪等鍵。
+            4. 若有狀態回退衝突，於 stateLifecycles 補齊明確的回退轉換（isRollback=true）與非終止狀態出口。
+            5. 若有滾動時間視窗，於 coreDataModels 補齊帶時間戳記的獨立明細紀錄實體（非純量計數）。
+            6. 若有 Orchestrator 直接耦合具體 Adapter，於 moduleDependencyPatches 將其改為依賴抽象介面名稱。
+            7. 若並發保護誤用單純唯一索引處理區間重疊或作用域矛盾，於 businessInvariants 與 securityPermissionsAndErrorsPatch 修正為區間排他約束（如 EXCLUDE USING gist）或悲觀鎖，並區分單一資源與單一操作者作用域。
+            8. 所有已確認業務決策皆須有對應之 acceptanceAssertions（Given/When/Then）。
+
+            請以繁體中文輸出嚴格單一 JSON 物件：
+            {
+              "repairedSections": ["dtoContracts", "operationContracts"],
+              "summary": "簡述本次增量修補項目（1 句）",
+              "dtoContracts": [],
+              "errorCodeCatalog": [],
+              "operationContracts": [],
+              "coreDataModels": [],
+              "stateLifecycles": [],
+              "businessInvariants": [],
+              "acceptanceAssertions": [],
+              "moduleDependencyPatches": [{ "moduleName": "Orchestrator名稱", "dependencies": "修正後單向相依清單（僅依賴抽象介面）" }],
+              "securityPermissionsAndErrorsPatch": ""
+            }
+            """;
+
+        var jsonOpt = new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+        var needLifecycle = blockingFindings.Any(f => f.Category is "RollbackStateConflict" or "UndefinedStateOrTransition");
+        var needConcurrency = blockingFindings.Any(f => f.Category is "ConcurrencyConstraintMismatch" or "IdempotencyRetryCollision" or "BusinessRuleContradiction");
+        var repairUserPrompt = JsonSerializer.Serialize(new
+        {
+            findings = blockingFindings.Select(f => new { f.Id, f.Category, f.IssueKind, f.Location, f.Description, f.SuggestedFix }),
+            existingModules = bp.SuggestedModules.Select(m => new { m.Name, m.ModuleRole, m.SharedInterface, m.Dependencies }),
+            sharedInterfaces = bp.SharedInterfaces.Select(s => new { s.InterfaceName, s.ContractOperations }),
+            requiredCapabilities = bp.RequiredCapabilities.Select(c => new { c.Id, c.Name, c.IsCore }),
+            confirmedDecisions = confirmedAnswers.Select(a => new { key = a.Key, answer = a.Answer }),
+            existingNames = new
+            {
+                dataModels = bp.CoreDataModels.Select(m => m.EntityName),
+                dtos = bp.DtoContracts.Select(d => d.Name),
+                errorCodes = bp.ErrorCodeCatalog.Select(e => e.Code),
+                operations = bp.OperationContracts.Select(o => $"{o.OwnerModule}.{o.Name}")
+            },
+            stateLifecycles = needLifecycle ? bp.StateLifecycles : [],
+            businessInvariants = needConcurrency ? bp.BusinessInvariants : [],
+            securitySummary = needConcurrency ? bp.SecurityPermissionsAndErrors : ""
+        }, jsonOpt);
+
+        try
+        {
+            var payload = new Dictionary<string, object?>
+            {
+                ["model"] = textModel,
+                ["stream"] = false,
+                ["think"] = false,
+                ["format"] = "json",
+                ["options"] = new Dictionary<string, object> { ["temperature"] = 0, ["num_predict"] = 3072 },
+                ["messages"] = new object[]
+                {
+                    new Dictionary<string, object?> { ["role"] = "system", ["content"] = repairSystemPrompt },
+                    new Dictionary<string, object?> { ["role"] = "user", ["content"] = $"請僅針對下列契約一致性問題輸出增量修補 JSON：\n{repairUserPrompt}" }
+                }
+            };
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{config.Endpoint}/api/chat")
+            {
+                Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrEmpty(bearerToken))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+
+            using var resp = await http.SendAsync(req, cancellationToken);
+            if (!resp.IsSuccessStatusCode)
+                return bp with { ContractFindings = initialFindings };
+
+            var body = await resp.Content.ReadAsStringAsync(cancellationToken);
+            using var outer = JsonDocument.Parse(body);
+            var content = outer.RootElement.TryGetProperty("message", out var msg) &&
+                          msg.TryGetProperty("content", out var cp) && cp.ValueKind == JsonValueKind.String
+                ? cp.GetString() ?? "" : "";
+            if (string.IsNullOrWhiteSpace(content))
+                return bp with { ContractFindings = initialFindings };
+
+            using var patchDoc = JsonDocument.Parse(StripJsonFence(content));
+            var root = patchDoc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return bp with { ContractFindings = initialFindings };
+
+            var repairedSections = new List<string>();
+            // Upsert deltas (never delete untouched confirmed modules/contracts!)
+            var dtoMap = bp.DtoContracts.ToDictionary(x => x.Name, StringComparer.OrdinalIgnoreCase);
+            var patchedDtos = ParseDtoContracts(root);
+            if (patchedDtos.Length > 0)
+            {
+                foreach (var d in patchedDtos) dtoMap[d.Name] = d;
+                repairedSections.Add("dtoContracts");
+            }
+
+            var errMap = bp.ErrorCodeCatalog.ToDictionary(x => x.Code, StringComparer.OrdinalIgnoreCase);
+            var patchedErrs = ParseErrorCodeCatalog(root);
+            if (patchedErrs.Length > 0)
+            {
+                foreach (var e in patchedErrs) errMap[e.Code] = e;
+                repairedSections.Add("errorCodeCatalog");
+            }
+
+            var opMap = bp.OperationContracts.ToDictionary(x => $"{x.OwnerModule}.{x.Name}", StringComparer.OrdinalIgnoreCase);
+            var patchedOps = ParseOperationContracts(root);
+            if (patchedOps.Length > 0)
+            {
+                foreach (var o in patchedOps) opMap[$"{o.OwnerModule}.{o.Name}"] = o;
+                repairedSections.Add("operationContracts");
+            }
+
+            var dmMap = bp.CoreDataModels.ToDictionary(x => x.EntityName, StringComparer.OrdinalIgnoreCase);
+            var patchedDms = ParseDataModelSpecs(root);
+            if (patchedDms.Length > 0)
+            {
+                foreach (var m in patchedDms) dmMap[m.EntityName] = m;
+                repairedSections.Add("coreDataModels");
+            }
+
+            var slMap = bp.StateLifecycles.ToDictionary(x => x.EntityName, StringComparer.OrdinalIgnoreCase);
+            var patchedSls = ParseStateLifecycleSpecs(root);
+            if (patchedSls.Length > 0)
+            {
+                foreach (var s in patchedSls) slMap[s.EntityName] = s;
+                repairedSections.Add("stateLifecycles");
+            }
+
+            var invMap = bp.BusinessInvariants.ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
+            var patchedInvs = ParseBusinessInvariants(root);
+            if (patchedInvs.Length > 0)
+            {
+                foreach (var inv in patchedInvs) invMap[inv.Id] = inv;
+                repairedSections.Add("businessInvariants");
+            }
+
+            var acMap = bp.AcceptanceAssertions.ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
+            var patchedAcs = ParseAcceptanceAssertions(root);
+            if (patchedAcs.Length > 0)
+            {
+                foreach (var a in patchedAcs) acMap[a.Id] = a;
+                repairedSections.Add("acceptanceAssertions");
+            }
+
+            var updatedModules = bp.SuggestedModules.ToArray();
+            if (root.TryGetProperty("moduleDependencyPatches", out var depEl) && depEl.ValueKind == JsonValueKind.Array)
+            {
+                var changedDep = false;
+                foreach (var depItem in depEl.EnumerateArray())
+                {
+                    if (depItem.ValueKind != JsonValueKind.Object) continue;
+                    var mn = (GetStr(depItem, "moduleName", "name") ?? "").Trim();
+                    var newDeps = (GetStr(depItem, "dependencies") ?? "").Trim();
+                    if (string.IsNullOrWhiteSpace(mn) || string.IsNullOrWhiteSpace(newDeps)) continue;
+                    for (var idx = 0; idx < updatedModules.Length; idx++)
+                    {
+                        if (updatedModules[idx].Name.Equals(mn, StringComparison.OrdinalIgnoreCase))
+                        {
+                            updatedModules[idx] = updatedModules[idx] with { Dependencies = Truncate(newDeps, 500) };
+                            changedDep = true;
+                        }
+                    }
+                }
+                if (changedDep) repairedSections.Add("moduleDependencies");
+            }
+
+            var secPatch = GetStr(root, "securityPermissionsAndErrorsPatch", "securityPermissionsAndErrors");
+            var finalSec = bp.SecurityPermissionsAndErrors;
+            if (!string.IsNullOrWhiteSpace(secPatch) && secPatch.Length >= 20)
+            {
+                finalSec = Truncate(secPatch, 3500);
+                repairedSections.Add("securityPermissionsAndErrors");
+            }
+
+            var repairedBp = bp with
+            {
+                SuggestedModules = updatedModules,
+                DtoContracts = dtoMap.Values.Select((x, idx) => x with { Id = $"dto_{idx + 1:00}" }).ToArray(),
+                ErrorCodeCatalog = errMap.Values.ToArray(),
+                OperationContracts = opMap.Values.Select((x, idx) => x with { Id = $"op_{idx + 1:00}" }).ToArray(),
+                CoreDataModels = dmMap.Values.Select((x, idx) => x with { Id = $"dm_{idx + 1:00}" }).ToArray(),
+                StateLifecycles = slMap.Values.Select((x, idx) => x with { Id = $"sl_{idx + 1:00}" }).ToArray(),
+                BusinessInvariants = invMap.Values.Select((x, idx) => x with { Id = $"inv_{idx + 1:00}" }).ToArray(),
+                AcceptanceAssertions = acMap.Values.Select((x, idx) => x with { Id = $"ac_{idx + 1:00}" }).ToArray(),
+                SecurityPermissionsAndErrors = finalSec
+            };
+
+            var postFindings = DesignContractConsistencyValidator.Validate(repairedBp, confirmedDecisions: confirmedAnswers);
+            var resolvedCount = Math.Max(0, blockingFindings.Length - postFindings.Count(f => f.IsBlocking));
+            var repairRecord = new AiContractRepairRecord(
+                passNumber,
+                blockingFindings.Select(f => f.Id).ToArray(),
+                repairedSections.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+                resolvedCount,
+                postFindings.Count(f => f.IsBlocking),
+                Truncate(GetStr(root, "summary") ?? $"完成第 1 輪契約增量修補，解決 {resolvedCount} 項阻擋問題。", 400));
+
+            // Downgrade any CapabilityMappings affected by remaining blocking DesignContradictions (cannot stay Covered!)
+            var updatedMappings = repairedBp.CapabilityMappings.ToArray();
+            var remainingContradictions = postFindings.Where(f => f.IsBlocking && f.IssueKind == "DesignContradiction").ToArray();
+            if (remainingContradictions.Length > 0)
+            {
+                for (var i = 0; i < updatedMappings.Length; i++)
+                {
+                    var m = updatedMappings[i];
+                    if (m.CoverageStatus != "Covered") continue;
+                    var hit = remainingContradictions.FirstOrDefault(c =>
+                        c.Location.Contains(m.CapabilityId, StringComparison.OrdinalIgnoreCase) ||
+                        c.Location.Contains(m.PrimaryModule, StringComparison.OrdinalIgnoreCase) ||
+                        c.Description.Contains(m.CapabilityName, StringComparison.OrdinalIgnoreCase));
+                    if (hit is not null)
+                    {
+                        updatedMappings[i] = m with
+                        {
+                            CoverageStatus = "Partial",
+                            RemediationProposal = $"存在重大設計矛盾（{hit.Category} @ {hit.Location}）：{hit.SuggestedFix}"
+                        };
+                    }
+                }
+            }
+
+            return repairedBp with
+            {
+                CapabilityMappings = updatedMappings,
+                ContractFindings = postFindings,
+                ContractRepairHistory = bp.ContractRepairHistory.Append(repairRecord).ToArray()
+            };
+        }
+        catch (Exception ex)
+        {
+            // Fail-safe: keep original blueprint with deterministic findings & diagnostic repair record surfaced cleanly.
+            var diag = new AiContractRepairRecord(
+                passNumber,
+                blockingFindings.Select(f => f.Id).ToArray(),
+                [],
+                0,
+                blockingFindings.Length,
+                $"第 1 輪契約增量修補未完成（{ex.GetType().Name}），已保留原始藍圖並如實保留 {blockingFindings.Length} 項一致性問題。");
+            return bp with
+            {
+                ContractFindings = initialFindings,
+                ContractRepairHistory = bp.ContractRepairHistory.Append(diag).ToArray()
+            };
+        }
     }
 
     private sealed record GateSelectedModuleEvidence(
@@ -2225,7 +2809,9 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         Dictionary<string, GateSelectedModuleEvidence> SelectedByName,
         List<AiRequiredCapability> RequiredCapabilities,
         List<GateSharedInterfaceEvidence> SharedInterfaces,
-        string DesignScope);
+        string DesignScope,
+        AiDesignBlueprint? ContractBlueprint = null,
+        List<(string Key, string Question, string Answer)>? ConfirmedDecisions = null);
 
     private static bool IsPlaceholderEvidence(string? text)
     {
@@ -2289,6 +2875,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         var reqCaps = new List<AiRequiredCapability>();
         var sharedIfs = new List<GateSharedInterfaceEvidence>();
         var designScope = DesignMaturityGateEvaluator.ScopeUnconfirmed;
+        AiDesignBlueprint? contractBp = null;
+        var confirmedQa = new List<(string Key, string Question, string Answer)>();
         var foundAuthoritative = false;
 
         foreach (var inp in request.Inputs)
@@ -2409,6 +2997,49 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                             hasUnr));
                     }
                 }
+
+                // Extract authoritative structured contracts & confirmed Q&A for deterministic C# consistency verification
+                if (rootEl.TryGetProperty("qaRecords", out var qaEl) && qaEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var q in qaEl.EnumerateArray())
+                    {
+                        if (q.ValueKind != JsonValueKind.Object) continue;
+                        var qk = (GetStr(q, "questionKey", "key") ?? "").Trim();
+                        var qt = (GetStr(q, "questionText", "question") ?? "").Trim();
+                        var ea = (GetStr(q, "engineerAnswer", "answer") ?? "").Trim();
+                        if (!string.IsNullOrWhiteSpace(ea) && !UncertaintyAnswerRegex.IsMatch(ea))
+                            confirmedQa.Add((qk, qt, ea));
+                    }
+                }
+                var cDms = ParseDataModelSpecs(rootEl);
+                var cSls = ParseStateLifecycleSpecs(rootEl);
+                var cDtos = ParseDtoContracts(rootEl);
+                var cOps = ParseOperationContracts(rootEl);
+                var cErrs = ParseErrorCodeCatalog(rootEl);
+                var cInvs = ParseBusinessInvariants(rootEl);
+                var cAsserts = ParseAcceptanceAssertions(rootEl);
+                var cAccTests = GetStrArray(rootEl, "acceptanceTests");
+                var cSec = GetStr(rootEl, "securityPermissionsAndErrors") ?? "";
+                var cRisks = GetStrArray(rootEl, "openQuestionsAndRisks");
+                var cReqSummary = GetStr(rootEl, "requirementText") ?? "";
+                if (cDms.Length > 0 || cSls.Length > 0 || cDtos.Length > 0 || cOps.Length > 0 || cErrs.Length > 0 || cInvs.Length > 0 || cAsserts.Length > 0 || !string.IsNullOrWhiteSpace(cSec))
+                {
+                    var sIfContracts = sharedIfs.Select(s => new AiSharedInterfaceContract(s.InterfaceName, s.BusinessPurpose, s.ContractOperations, s.ConcreteAdapters, "", s.UnverifiedCapabilities)).ToArray();
+                    contractBp = new AiDesignBlueprint(
+                        cReqSummary, "", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+                        "", "", [], "", cSec, [], cAccTests, cRisks)
+                    {
+                        RequiredCapabilities = reqCaps.ToArray(),
+                        SharedInterfaces = sIfContracts,
+                        CoreDataModels = cDms,
+                        StateLifecycles = cSls,
+                        DtoContracts = cDtos,
+                        OperationContracts = cOps,
+                        ErrorCodeCatalog = cErrs,
+                        BusinessInvariants = cInvs,
+                        AcceptanceAssertions = cAsserts
+                    };
+                }
             }
         }
 
@@ -2416,7 +3047,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             throw new QualityGateEvidenceException(
                 "品質 Gate 缺少有效權威輸入證據（ai-quality-gate-input），依 Fail-Closed 原則阻止本次品質檢查完成，不得以模型自評替代。");
 
-        return new GateInputEvidence(true, selectedByName, reqCaps, sharedIfs, designScope);
+        return new GateInputEvidence(true, selectedByName, reqCaps, sharedIfs, designScope, contractBp, confirmedQa);
     }
 
     private static List<string> EvaluateActiveModulesCoverageEvidence(
@@ -2848,6 +3479,42 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         return sb.Length == 0 ? "[ZIP 中未發現可讀取的 UTF-8 原始碼檔案]" : sb.ToString();
     }
 
+    private static string CompactQualityGateInputForPrompt(byte[] bytes, int maxBytes)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(bytes);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return DecodeSafeUtf8(bytes, maxBytes);
+            var sv = GetStr(doc.RootElement, "schemaVersion") ?? "";
+            if (!sv.StartsWith("ai-quality-gate-input/", StringComparison.OrdinalIgnoreCase))
+                return DecodeSafeUtf8(bytes, maxBytes);
+
+            var filtered = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+            var summaryParts = new List<string>();
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (prop.Name is "dtoContracts" or "operationContracts" or "errorCodeCatalog" or "acceptanceAssertions")
+                {
+                    var cnt = prop.Value.ValueKind == JsonValueKind.Array ? prop.Value.GetArrayLength() : 0;
+                    summaryParts.Add($"{prop.Name}={cnt}");
+                    continue;
+                }
+                filtered[prop.Name] = prop.Value;
+            }
+            var compactJson = JsonSerializer.Serialize(new
+            {
+                structuredContractSummary = string.Join(", ", summaryParts) + "（完整結構化契約已由確定性 C# 驗證器直接從權威輸入逐項核對）",
+                payload = filtered
+            }, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+            return compactJson.Length > maxBytes ? compactJson[..maxBytes] : compactJson;
+        }
+        catch
+        {
+            return DecodeSafeUtf8(bytes, maxBytes);
+        }
+    }
+
     private static string DecodeSafeUtf8(byte[] bytes, int maxBytes)
     {
         var slice = bytes.Length > maxBytes ? bytes.AsSpan(0, maxBytes).ToArray() : bytes;
@@ -2888,11 +3555,29 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         return arr.Length > 0 ? string.Join("、", arr) : null;
     }
 
+    private static bool TryGetPropCI(JsonElement el, string name, out JsonElement value)
+    {
+        if (el.ValueKind == JsonValueKind.Object)
+        {
+            if (el.TryGetProperty(name, out value)) return true;
+            foreach (var p in el.EnumerateObject())
+            {
+                if (p.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = p.Value;
+                    return true;
+                }
+            }
+        }
+        value = default;
+        return false;
+    }
+
     private static string? GetStr(JsonElement el, params string[] names)
     {
         foreach (var n in names)
         {
-            if (el.TryGetProperty(n, out var v))
+            if (TryGetPropCI(el, n, out var v))
             {
                 if (v.ValueKind == JsonValueKind.String)
                 {
@@ -2912,7 +3597,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
     {
         foreach (var n in names)
         {
-            if (!el.TryGetProperty(n, out var v)) continue;
+            if (!TryGetPropCI(el, n, out var v)) continue;
             if (v.ValueKind == JsonValueKind.Array)
             {
                 var list = new List<string>();

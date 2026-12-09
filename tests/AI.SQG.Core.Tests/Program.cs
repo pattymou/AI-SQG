@@ -1600,7 +1600,7 @@ checks.Add(("DGX AI Two-Stage modular architecture runs Stage 1 RequiredCapabili
     });
     var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, seqHandler);
     var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
-    Assert(res.Status == AdapterStatus.Completed && callCount == 2);
+    Assert(res.Status == AdapterStatus.Completed && callCount is >= 2 and <= 3);
     var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
     var bp = rep.DesignBlueprint!;
     Assert(bp.ArchitectureAnalysisMode == "TwoStage");
@@ -1997,7 +1997,7 @@ checks.Add(("DGX AI Stage 2 parses NonGoals, CoreDataModels, and StateLifecycles
     var s2 = System.Text.Json.JsonSerializer.Serialize(new {
         systemArchitectureAndDataFlow = "分層單體架構。",
         nonGoals = new[] { "不負責硬體實體配電施工", "不替代企業財務分攤系統" },
-        coreDataModels = new[] { new { entityName = "Booking", keyFields = "BookingId: Guid, Status: BookingStatus, StartUtc: DateTimeOffset", relationships = "N:1 Resource", validationAndConstraints = "同一資源時段不可重疊" } },
+        coreDataModels = new[] { new { entityName = "Booking", keyFields = "BookingId: Guid, Status: BookingStatus, StartUtc: DateTimeOffset", relationships = "N:1 Resource", validationAndConstraints = "同一資源時段不可重疊" }, new { entityName = "Resource", keyFields = "ResourceId: Guid, Name: String", relationships = "1:N Booking", validationAndConstraints = "Name 唯一" } },
         stateLifecycles = new[] { new { entityName = "Booking", states = new[] { "Scheduled", "Active", "Completed", "Cancelled" }, allowedTransitions = new[] { "Scheduled -> Active（簽到）", "Active -> Completed（簽退）" }, errorOrFallbackStates = "異常時維持原狀態並記錄稽核" } },
         suggestedModules = new[] { new { name = "BookingService", moduleRole = "CoreImplementation", responsibility = "處理預約建立與衝突驗證", interfaceContract = "Reserve(userId, resId, start, end) -> Result<Booking> | Errors: CONFLICT", sharedInterface = "", dependencies = "無", replaceability = "純領域邏輯", externalTechnology = "無", coveredCapabilities = new[] { "預約建立" }, splitRationale = "單一職責", reuseAssessment = "待人工查證", classification = "Internal" } },
         capabilityMappings = new[] { new { capabilityId = "cap_01", capabilityName = "預約建立", primaryModule = "BookingService", collaboratingModules = Array.Empty<string>(), interfaceContract = "Reserve(userId, resId, start, end) -> Result<Booking>", acceptanceTest = "重疊時段回傳 CONFLICT", coverageStatus = "Covered", remediationProposal = "" } }
@@ -2014,7 +2014,7 @@ checks.Add(("DGX AI Stage 2 parses NonGoals, CoreDataModels, and StateLifecycles
     Assert(res.Status == AdapterStatus.Completed && calls == 2);
     var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
     var bp = rep.DesignBlueprint!;
-    Assert(bp.NonGoals.Length == 2 && bp.CoreDataModels.Length == 1 && bp.StateLifecycles.Length == 1);
+    Assert(bp.NonGoals.Length == 2 && bp.CoreDataModels.Length == 2 && bp.StateLifecycles.Length == 1);
     Assert(bp.CoreDataModels[0].EntityName == "Booking" && bp.StateLifecycles[0].States.Length == 4);
 }));
 
@@ -2388,6 +2388,298 @@ checks.Add(("DesignScope Consistency: canonical scope validation, labels, and re
     Assert(DesignMaturityGateEvaluator.FormatScopeLabel(DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired).Contains("真實外部系統整合"));
     Assert(DesignMaturityGateEvaluator.FormatScopeLabel(null).Contains("尚未確認"));
     return Task.CompletedTask;
+}));
+
+checks.Add(("DesignContractConsistencyValidator: catches all 9 structural defect classes deterministically (DTO, Op, RollingWindow, OverlapUniqueIndex, RollbackState, IdempotencyCollision, DIP, DanglingEntity, DecisionAssertion)", () => {
+    var bp = new AiDesignBlueprint(
+        "共用資源排程系統：同一使用者同分類同時段最多 1 筆，30 天內累計滿 3 次違規停權 7 天。",
+        "員工預約與管理員維護",
+        new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "簡化流程", "分層架構",
+        [
+            new AiSuggestedModule("ScheduleOrchestrator", "主流程編排", "Create() -> Result<ScheduleDto>", "CoreRuleService、ExternalGateAdapter", "編排", "待查證", "Internal") { ModuleRole = "Orchestrator" },
+            new AiSuggestedModule("CoreRuleService", "核心衝突規則", "Validate() -> Result<bool>", "無", "核心", "待查證", "Internal") { ModuleRole = "CoreImplementation" },
+            new AiSuggestedModule("ExternalGateAdapter", "外部閘道控制", "SwitchOn/SwitchOff -> Result<bool>", "HttpClient", "外部隔離", "待查證", "Internal") { ModuleRole = "ExternalAdapter", SharedInterface = "IExternalGatePort" }
+        ],
+        "待查證",
+        "(1) RBAC 權限；(2) 使用資料庫唯一索引防止同一時段同類型資源重複預約；(3) 外部介面冪等鍵為 ScheduleId，失敗時回滾狀態。",
+        ["實作核心"], ["正常預約測試"], ["外部通知 SMTP 設定尚未確認"])
+    {
+        RequiredCapabilities = [
+            new AiRequiredCapability("cap_01", "建立排程", "需求1", true, "排程請求", "無", "衝突回錯", "可建立", false),
+            new AiRequiredCapability("cap_02", "取消排程", "需求2", true, "排程ID", "無", "越權回錯", "可取消", false)
+        ],
+        SharedInterfaces = [
+            new AiSharedInterfaceContract("IExternalGatePort", "外部閘道控制", "SwitchOn(id) -> Result<bool>, SwitchOff(id) -> Result<bool>", ["ExternalGateAdapter"], "可替換", ["端點待查證"]),
+            new AiSharedInterfaceContract("INotifyPort", "外部通知推送", "Send(to, msg) -> Result<bool>", ["NotifyAdapter"], "可替換", [])
+        ],
+        CoreDataModels = [
+            new AiDataModelSpec("Resource", "Id: Guid, Name: String, Category: String", "1:N 與 GhostTicket", "Name 唯一"),
+            new AiDataModelSpec("Schedule", "Id: Guid, ResourceId: Guid, UserId: Guid, StartUtc: DateTime, EndUtc: DateTime", "N:1 與 Resource", "同一資源同一時段不可重疊（資料庫唯一索引）"),
+            new AiDataModelSpec("Account", "Id: Guid, Role: Enum(User, Admin), ViolationPoints: Int", "1:N 與 Schedule", "AccountId 唯一")
+        ],
+        StateLifecycles = [
+            new AiStateLifecycleSpec("Schedule", ["Pending", "Confirmed", "Active", "Completed", "Overtime"],
+                ["Pending -> Confirmed", "Confirmed -> Active", "Active -> Completed", "Active -> Overtime"],
+                "外部開啟失敗時回退至 Pending")
+        ],
+        DtoContracts = [
+            new AiDtoContract("dto_01", "EmptyDto", [], "契約")
+        ],
+        ErrorCodeCatalog = [
+            new AiErrorCodeSpec("CONFLICT", "衝突", "Domain", false, "重選", "需求")
+        ],
+        OperationContracts = [
+            new AiOperationContract("op_01", "ScheduleOrchestrator", "CreateSchedule", "User",
+                [new AiParameterSpec("req", "UndefinedCreateDto", true)], "Result<ScheduleDto>",
+                ["CONFLICT", "UNLISTED_ERR"], "", true, "cap_01", ["cap_01"]),
+            new AiOperationContract("op_02", "ExternalGateAdapter", "SwitchOn", "",
+                [new AiParameterSpec("id", "Guid", true)], "Result<bool>", [], "ScheduleId", true, "cap_01", ["cap_01"]),
+            new AiOperationContract("op_03", "ExternalGateAdapter", "SwitchOff", "",
+                [new AiParameterSpec("id", "Guid", true)], "Result<bool>", [], "ScheduleId", true, "cap_01", ["cap_01"])
+        ],
+        BusinessInvariants = [
+            new AiBusinessInvariantSpec("inv_01", "同一使用者同分類同時段不可重疊", "PerActorAndCategory", "使用資料庫唯一索引防止重疊", false, "需求1"),
+            new AiBusinessInvariantSpec("inv_02", "30 天內累計滿 3 點違規停權 7 天", "PerTimeWindow", "資料庫交易", true, "決策1")
+        ],
+        AcceptanceAssertions = [
+            new AiAcceptanceAssertionSpec("ac_01", "cap_01", "有效時段", "建立排程", "成功建立", "", "需求1")
+        ]
+    };
+
+    var confirmed = new List<(string, string, string)> { ("ai:grace_rule", "超時寬限處理？", "禁止自動強制中止，提供 15 分鐘寬限期並發送通知") };
+    var findings = DesignContractConsistencyValidator.Validate(bp, confirmedDecisions: confirmed);
+    var cats = findings.Select(f => f.Category).ToHashSet(StringComparer.Ordinal);
+    Assert(cats.Contains("OrchestratorAdapterCoupling"));
+    Assert(cats.Contains("MissingEntityOrDto"));
+    Assert(cats.Contains("MissingErrorCodeDefinition"));
+    Assert(cats.Contains("RollbackStateConflict"));
+    Assert(cats.Contains("UndefinedStateOrTransition"));
+    Assert(cats.Contains("HistoricalWindowModelMissing"));
+    Assert(cats.Contains("ConcurrencyConstraintMismatch"));
+    Assert(cats.Contains("IdempotencyRetryCollision"));
+    Assert(cats.Contains("BusinessRuleContradiction"));
+    Assert(cats.Contains("MissingCapabilityContractOrAssertion"));
+    Assert(findings.All(f => f.VerifiedBy == "DeterministicCSharp"));
+    return Task.CompletedTask;
+}));
+
+checks.Add(("DesignContractConsistencyValidator Cross-Domain: Web/API, DeviceControl/DataPipeline pass when consistent, and Small Simple Case needs 0 DB/REST/StateMachine contracts", () => {
+    // 1) Web/API domain (Subscription Billing + Payment Gateway)
+    var webBp = new AiDesignBlueprint("SaaS 訂閱計費與付款 API", "租戶訂閱", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "簡化", "分層",
+        [
+            new AiSuggestedModule("SubscriptionOrchestrator", "訂閱與扣款流程編排", "Charge() -> Result<InvoiceDto>", "BillingPolicyService、IPaymentGateway", "編排", "待查證", "Internal") { ModuleRole = "Orchestrator" },
+            new AiSuggestedModule("BillingPolicyService", "費率與重試次數判斷", "CanRetry() -> bool", "無", "核心", "待查證", "Internal") { ModuleRole = "CoreImplementation" },
+            new AiSuggestedModule("StripeGatewayAdapter", "封裝外部支付 API", "Charge/Refund -> Result<ReceiptDto>", "HttpClient", "外部隔離", "待查證", "Internal") { ModuleRole = "ExternalAdapter", SharedInterface = "IPaymentGateway" }
+        ],
+        "待查證",
+        "(1) RBAC：TenantAdmin 僅能操作自家訂閱；(2) 使用 PostgreSQL 悲觀鎖 (SELECT FOR UPDATE) 保護同一帳單扣款；(3) 外部付款逾時 5 秒重試 2 次，冪等鍵為 {InvoiceId}:Charge 與 {InvoiceId}:Refund。",
+        ["實作計費"], ["正常扣款"], [])
+    {
+        RequiredCapabilities = [new AiRequiredCapability("cap_01", "訂閱扣款", "需求1", true, "InvoiceId", "外部支付 API", "失敗重試", "成功出帳", false)],
+        SharedInterfaces = [new AiSharedInterfaceContract("IPaymentGateway", "支付閘道", "Charge(id, key) -> Result<ReceiptDto>, Refund(id, key) -> Result<ReceiptDto>", ["StripeGatewayAdapter"], "可替換支付商", ["Webhook 驗簽待查證"])],
+        CoreDataModels = [
+            new AiDataModelSpec("Invoice", "Id: Guid, TenantId: Guid, Amount: Decimal, Status: Enum(Draft, Charging, Paid, Failed)", "1:N 與 PaymentAttemptRecord", "Amount > 0"),
+            new AiDataModelSpec("PaymentAttemptRecord", "Id: Guid, InvoiceId: Guid, AttemptedAtUtc: DateTime, Outcome: String", "N:1 與 Invoice", "記錄 30 天內扣款重試歷史")
+        ],
+        StateLifecycles = [
+            new AiStateLifecycleSpec("Invoice", ["Draft", "Charging", "Paid", "Failed"],
+                ["Draft -> Charging", "Charging -> Paid", "Charging -> Failed", "Charging -> Draft"],
+                "網路逾時時回退至 Draft 並允許重試")
+            { Transitions = [new("Draft", "Charging", "開始扣款"), new("Charging", "Paid", "扣款成功"), new("Charging", "Failed", "卡片拒絕"), new("Charging", "Draft", "逾時回退", "", true)] }
+        ],
+        DtoContracts = [
+            new AiDtoContract("dto_01", "InvoiceDto", [new("Id", "Guid", true), new("Status", "String", true)], "需求1"),
+            new AiDtoContract("dto_02", "ReceiptDto", [new("ReceiptId", "String", true), new("PaidAtUtc", "DateTime", true)], "需求1")
+        ],
+        ErrorCodeCatalog = [
+            new AiErrorCodeSpec("PAYMENT_DECLINED", "發卡行拒絕", "External", false, "通知租戶換卡", "需求1"),
+            new AiErrorCodeSpec("FORBIDDEN", "跨租戶越權", "Security", false, "拒絕存取", "需求1")
+        ],
+        OperationContracts = [
+            new AiOperationContract("op_01", "SubscriptionOrchestrator", "ChargeInvoice", "TenantAdmin",
+                [new("invoiceId", "Guid", true)], "Result<InvoiceDto>", ["PAYMENT_DECLINED", "FORBIDDEN"], "", true, "cap_01", ["cap_01"]),
+            new AiOperationContract("op_02", "StripeGatewayAdapter", "Charge", "",
+                [new("invoiceId", "Guid", true)], "Result<ReceiptDto>", ["PAYMENT_DECLINED"], "{InvoiceId}:Charge", true, "cap_01", ["cap_01"]),
+            new AiOperationContract("op_03", "StripeGatewayAdapter", "Refund", "",
+                [new("invoiceId", "Guid", true)], "Result<ReceiptDto>", [], "{InvoiceId}:Refund", true, "cap_01", ["cap_01"])
+        ],
+        BusinessInvariants = [new AiBusinessInvariantSpec("inv_01", "30 天內累計失敗 3 次暫停自動扣款", "PerTimeWindow", "SELECT FOR UPDATE 交易鎖", true, "需求1")],
+        AcceptanceAssertions = [new AiAcceptanceAssertionSpec("ac_01", "cap_01", "有效發票", "執行訂閱扣款", "狀態轉為 Paid 並產出 ReceiptDto", "", "需求1")]
+    };
+    var webFindings = DesignContractConsistencyValidator.Validate(webBp);
+    Assert(webFindings.Length == 0);
+
+    // 2) Device Control / Data Pipeline domain (Optical Inspection Conveyor + PLC)
+    var plcBp = new AiDesignBlueprint("光學檢測產線輸送帶控制與量測批次彙整", "產線控制", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "簡化", "分層",
+        [
+            new AiSuggestedModule("InspectionOrchestrator", "檢測流程控制", "RunBatch() -> Result<BatchSummaryDto>", "IPlcController、TelemetryAggregator", "編排", "待查證", "Internal") { ModuleRole = "Orchestrator" },
+            new AiSuggestedModule("PlcModbusAdapter", "PLC Modbus 控制", "StartBelt/StopBelt -> Result<bool>", "HttpClient", "硬體隔離", "待查證", "Internal") { ModuleRole = "ExternalAdapter", SharedInterface = "IPlcController" },
+            new AiSuggestedModule("TelemetryAggregator", "量測批次彙整與輸出", "Aggregate() -> Result<BatchSummaryDto>", "無", "資料處理", "待查證", "Internal") { ModuleRole = "DataProcessing" }
+        ],
+        "待查證",
+        "PLC 指令逾時 2 秒重試 1 次，冪等鍵為 {BatchId}:StartBelt 與 {BatchId}:StopBelt；感測異常立即停帶。",
+        ["實作PLC控制"], ["檢測批次通過"], [])
+    {
+        RequiredCapabilities = [new AiRequiredCapability("cap_01", "批次檢測控制", "需求1", true, "BatchId", "PLC Modbus", "感測異常急停", "完成彙整", false)],
+        SharedInterfaces = [new AiSharedInterfaceContract("IPlcController", "PLC輸送帶介面", "StartBelt(batchId, key) -> Result<bool>, StopBelt(batchId, key) -> Result<bool>", ["PlcModbusAdapter"], "可換廠牌", ["暫存器位址待查證"])],
+        CoreDataModels = [new AiDataModelSpec("InspectionBatch", "Id: Guid, Status: Enum(Idle, Running, Halted, Done)", "獨立實體", "Id 唯一")],
+        StateLifecycles = [
+            new AiStateLifecycleSpec("InspectionBatch", ["Idle", "Running", "Halted", "Done"],
+                ["Idle -> Running", "Running -> Done", "Running -> Halted", "Halted -> Idle"],
+                "急停觸發後轉 Halted，排除後回退至 Idle")
+            { Transitions = [new("Idle", "Running", "啟動"), new("Running", "Done", "完成"), new("Running", "Halted", "急停"), new("Halted", "Idle", "復歸", "", true)] }
+        ],
+        DtoContracts = [new AiDtoContract("dto_01", "BatchSummaryDto", [new("BatchId", "Guid", true), new("PassRate", "Decimal", true)], "需求1")],
+        ErrorCodeCatalog = [new AiErrorCodeSpec("PLC_TIMEOUT", "PLC 無回應", "Hardware", true, "停機告警", "需求1")],
+        OperationContracts = [
+            new AiOperationContract("op_01", "InspectionOrchestrator", "RunBatch", "", [new("batchId", "Guid", true)], "Result<BatchSummaryDto>", ["PLC_TIMEOUT"], "", true, "cap_01", ["cap_01"]),
+            new AiOperationContract("op_02", "PlcModbusAdapter", "StartBelt", "", [new("batchId", "Guid", true)], "Result<bool>", ["PLC_TIMEOUT"], "{BatchId}:StartBelt", true, "cap_01", ["cap_01"]),
+            new AiOperationContract("op_03", "PlcModbusAdapter", "StopBelt", "", [new("batchId", "Guid", true)], "Result<bool>", ["PLC_TIMEOUT"], "{BatchId}:StopBelt", true, "cap_01", ["cap_01"])
+        ],
+        AcceptanceAssertions = [new AiAcceptanceAssertionSpec("ac_01", "cap_01", "產線待命", "執行批次檢測控制", "產出 BatchSummaryDto", "", "需求1")]
+    };
+    var plcFindings = DesignContractConsistencyValidator.Validate(plcBp);
+    Assert(plcFindings.Length == 0);
+
+    // 3) Small Simple Case (1-module CLI Markdown TOC Generator -> NO forced DB/REST/StateMachine!)
+    var smallBp = new AiDesignBlueprint("本機 CLI Markdown 目錄產生器", "讀取單一 .md 檔輸出目錄", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "單檔執行", "單一模組",
+        [new AiSuggestedModule("MarkdownTocGenerator", "解析標題並輸出目錄", "GenerateToc(markdown) -> string", "無", "單純小型工具不拆分", "待查證", "Internal") { ModuleRole = "CoreImplementation" }],
+        "不需拆分", "僅讀取指定檔案", ["實作目錄解析"], ["輸入含 H1-H3 標題輸出正確連結"], [])
+    {
+        RequiredCapabilities = [new AiRequiredCapability("cap_01", "產生目錄", "需求1", true, "Markdown文字", "無", "空檔回傳空字串", "連結正確", false)]
+    };
+    Assert(DesignContractConsistencyValidator.IsSmallSimpleCase(smallBp));
+    Assert(DesignContractConsistencyValidator.Validate(smallBp).Length == 0);
+    return Task.CompletedTask;
+}));
+
+checks.Add(("Bounded AI Self-Repair: runs at most 1 targeted delta pass, preserves module names, resolves defects, and records AiContractRepairRecord", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("開發跨租戶付款 API，呼叫外部支付閘道並支援 30 天內重試累計。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+
+    var callCount = 0;
+    var stage1Resp = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "需求理解", conclusion = "付款 API 需求明確。", severity = "Low", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "無" } },
+        designBlueprint = new {
+            requirementSummary = "跨租戶付款 API，30 天內累計失敗 3 次停權。",
+            userScenarios = "扣款與退款",
+            flowchart = new { hasVisualInput = false, visualStatus = "None", nodes = Array.Empty<string>(), executionSequence = Array.Empty<string>(), decisionBranches = Array.Empty<string>(), inputsAndOutputs = Array.Empty<string>(), externalInteractions = Array.Empty<string>(), missingOrExceptionPaths = Array.Empty<string>(), recoveryAndLoopPaths = Array.Empty<string>(), simplificationOpportunities = Array.Empty<string>(), unclearItems = Array.Empty<string>() },
+            requiredCapabilities = new[] { new { id = "cap_01", name = "執行扣款", sourceEvidence = "需求1", isCore = true, inputsAndOutputs = "InvoiceId -> ReceiptDto", externalDependency = "外部支付 API", errorAndRecoveryBehavior = "失敗回退 Draft", acceptanceCriteria = "扣款成功", hasUnresolvedBusinessRule = false } },
+            suggestedModules = Array.Empty<object>(),
+            clarifyingQuestions = Array.Empty<object>()
+        }
+    });
+    // Stage 2 deliberately omits ReceiptDto fields, couples Orchestrator directly to StripeAdapter, and misses Charging -> Draft rollback!
+    var stage2Resp = System.Text.Json.JsonSerializer.Serialize(new {
+        systemArchitectureAndDataFlow = "分層架構",
+        nonGoals = new[] { "不含會計總帳" },
+        coreDataModels = new[] { new { entityName = "Invoice", keyFields = "Id: Guid, Status: Enum(Draft, Charging, Paid)", relationships = "獨立實體", validationAndConstraints = "Id 唯一" } },
+        stateLifecycles = new[] { new { entityName = "Invoice", states = new[] { "Draft", "Charging", "Paid" }, allowedTransitions = new[] { "Draft -> Charging", "Charging -> Paid" }, errorOrFallbackStates = "逾時時回退至 Draft" } },
+        sharedInterfaces = new[] { new { interfaceName = "IPaymentPort", businessPurpose = "外部支付", contractOperations = "Charge(id, key) -> Result<ReceiptDto>", concreteAdapters = new[] { "StripeAdapter" }, replaceabilityBoundary = "可替換", unverifiedCapabilities = new[] { "API欄位待查證" } } },
+        suggestedModules = new[] {
+            new { name = "BillingOrchestrator", moduleRole = "Orchestrator", responsibility = "編排扣款", interfaceContract = "Charge(id) -> Result<ReceiptDto>", sharedInterface = "", dependencies = "StripeAdapter", replaceability = "核心", externalTechnology = "無", coveredCapabilities = new[] { "執行扣款" }, splitRationale = "編排", reuseAssessment = "待人工查證", classification = "Internal" },
+            new { name = "StripeAdapter", moduleRole = "ExternalAdapter", responsibility = "呼叫支付 API", interfaceContract = "Charge(id, key) -> Result<ReceiptDto>", sharedInterface = "IPaymentPort", dependencies = "HttpClient", replaceability = "可替換", externalTechnology = "Stripe", coveredCapabilities = new[] { "執行扣款" }, splitRationale = "隔離", reuseAssessment = "待人工查證", classification = "Internal" }
+        },
+        capabilityMappings = new[] { new { capabilityId = "cap_01", capabilityName = "執行扣款", primaryModule = "BillingOrchestrator", collaboratingModules = new[] { "StripeAdapter" }, interfaceContract = "Charge(id) -> Result<ReceiptDto>", acceptanceTest = "可扣款", coverageStatus = "Covered", remediationProposal = "" } },
+        dtoContracts = Array.Empty<object>(),
+        errorCodeCatalog = Array.Empty<object>(),
+        operationContracts = new[] { new { id = "op_01", ownerModule = "BillingOrchestrator", name = "Charge", actorOrRole = "Admin", parameters = new[] { new { name = "id", type = "Guid", required = true } }, returnType = "Result<ReceiptDto>", errorCodes = new[] { "PAYMENT_ERR" }, idempotencyScope = "", isAsync = true, sourceEvidence = "cap_01", capabilityIds = new[] { "cap_01" } } },
+        businessInvariants = new[] { new { id = "inv_01", ruleStatement = "30 天內累計失敗 3 次停權", scope = "PerTimeWindow", concurrencyProtection = "SELECT FOR UPDATE", requiresHistoricalLog = true, sourceEvidence = "需求1" } },
+        acceptanceAssertions = new[] { new { id = "ac_01", capabilityOrDecisionRef = "cap_01", given = "有效發票", when = "執行扣款", then = "成功轉 Paid", expectedErrorCode = "", sourceEvidence = "需求1" } },
+        securityPermissionsAndErrors = "RBAC + SELECT FOR UPDATE + 冪等鍵 {InvoiceId}:Charge"
+    });
+    // Pass 1 targeted delta repair fixes ALL 4 defects without regenerating modules!
+    var repairResp = System.Text.Json.JsonSerializer.Serialize(new {
+        repairedSections = new[] { "dtoContracts", "errorCodeCatalog", "coreDataModels", "stateLifecycles", "moduleDependencies" },
+        summary = "補齊 ReceiptDto、PAYMENT_ERR、PaymentAttemptRecord、Charging->Draft 回退轉換並修正 Orchestrator DIP 相依。",
+        dtoContracts = new[] { new { id = "dto_01", name = "ReceiptDto", fields = new[] { new { name = "ReceiptId", type = "String", required = true, constraints = "非空" } }, sourceEvidence = "cap_01" } },
+        errorCodeCatalog = new[] { new { code = "PAYMENT_ERR", meaning = "外部支付失敗", category = "External", retryable = true, recoveryAction = "重試並告警", sourceEvidence = "cap_01" } },
+        coreDataModels = new[] { new { entityName = "PaymentAttemptRecord", keyFields = "Id: Guid, InvoiceId: Guid, AttemptedAtUtc: DateTime", relationships = "N:1 與 Invoice", validationAndConstraints = "支援 30 天滾動視窗" } },
+        stateLifecycles = new[] { new { entityName = "Invoice", states = new[] { "Draft", "Charging", "Paid" }, transitions = new[] { new { fromState = "Draft", toState = "Charging", trigger = "啟動", isRollback = false }, new { fromState = "Charging", toState = "Paid", trigger = "成功", isRollback = false }, new { fromState = "Charging", toState = "Draft", trigger = "逾時回退", isRollback = true } }, errorOrFallbackStates = "逾時時回退至 Draft" } },
+        moduleDependencyPatches = new[] { new { moduleName = "BillingOrchestrator", dependencies = "IPaymentPort" } }
+    });
+
+    var handler = new FuncHttpHandler(_ => {
+        callCount++;
+        var content = callCount == 1 ? stage1Resp : callCount == 2 ? stage2Resp : repairResp;
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK) {
+            Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content } }), System.Text.Encoding.UTF8, "application/json")
+        };
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, handler);
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed && callCount == 3);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var bp = rep.DesignBlueprint!;
+    Assert(bp.SuggestedModules.Select(m => m.Name).SequenceEqual(["BillingOrchestrator", "StripeAdapter"]));
+    Assert(bp.SuggestedModules[0].Dependencies == "IPaymentPort");
+    Assert(bp.ContractRepairHistory.Length == 1 && bp.ContractRepairHistory[0].PassNumber == 1 && bp.ContractRepairHistory[0].ResolvedCount >= 4 && bp.ContractRepairHistory[0].RemainingCount == 0);
+    Assert(bp.ContractFindings.All(f => !f.IsBlocking));
+    Assert(bp.CoreDataModels.Any(d => d.EntityName == "PaymentAttemptRecord"));
+}));
+
+checks.Add(("QualityGate ContractConsistency: blocks NEEDS_REVISION and downgrades Covered capability to Partial when major DesignContradiction remains", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("開發預約系統。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var giBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new {
+        schemaVersion = "ai-quality-gate-input/1.0",
+        designScope = "CoreWithMockableExternals",
+        selectedModules = new[] {
+            new { name = "MainOrchestrator", interfaceContract = "Reserve() -> Result<bool>", responsibilityAndDependencies = "主流程｜角色：Orchestrator｜相依關係：DoorAdapter" },
+            new { name = "DoorAdapter", interfaceContract = "Open(id) -> Result<bool>", responsibilityAndDependencies = "門禁｜角色：ExternalAdapter｜共用介面：IDoorPort" }
+        },
+        sharedInterfaces = new[] { new { InterfaceName = "IDoorPort", BusinessPurpose = "門禁", ContractOperations = "Open(id) -> Result<bool>", ConcreteAdapters = new[] { "DoorAdapter" }, UnverifiedCapabilities = Array.Empty<string>() } },
+        requiredCapabilities = new[] { new { Id = "cap_01", Name = "開門授權", SourceEvidence = "需求1", IsCore = true, InputsAndOutputs = "id -> bool", ExternalDependency = "門禁 API", ErrorAndRecoveryBehavior = "失敗回退", AcceptanceCriteria = "可開門", HasUnresolvedBusinessRule = false } },
+        stateLifecycles = new[] { new { entityName = "Reservation", states = new[] { "Pending", "Confirmed" }, allowedTransitions = new[] { "Pending -> Confirmed" }, errorOrFallbackStates = "開門失敗時回退至 Pending" } }
+    });
+    var giId = Guid.NewGuid();
+    var giKey = store.Put(pid.Value, iid, giId, ".json", giBytes);
+    var giDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(giBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        new(pid, giId, AiInputKind.DocumentText, new("phase1-dev", giKey), giDig, "application/json", "ReadSuccess")
+    ]);
+    var qgJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "審查", conclusion = "LLM 誤判 PASS。", severity = "Low", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "無" } },
+        qualityGate = new {
+            verdict = "PASS",
+            verdictSummary = "LLM 誤以為通過。",
+            blockingReasons = Array.Empty<string>(),
+            moduleOverlaps = Array.Empty<object>(),
+            consolidationPlan = new { keepModules = new[] { "MainOrchestrator", "DoorAdapter" }, mergeSuggestions = Array.Empty<object>(), splitSuggestions = Array.Empty<object>(), handoffMappings = Array.Empty<object>(), unifiedResourceManagement = "無", normalizedModules = Array.Empty<object>() },
+            answerConsistencyFindings = Array.Empty<object>(),
+            specGaps = Array.Empty<object>(),
+            capabilityCoverageFindings = new[] { new { capabilityName = "開門授權", sourceEvidence = "需求1", coverageStatus = "Covered", coveredByModules = new[] { "MainOrchestrator", "DoorAdapter" }, reason = "有契約", isBlocking = false } },
+            reuseVerificationAssessment = "待人工查證。",
+            engineerNextActions = Array.Empty<string>()
+        }
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = qgJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    Assert(rep.QualityGate!.Verdict == "NEEDS_REVISION");
+    Assert(rep.QualityGate.ContractConsistencyFindings.Any(f => f.Category == "OrchestratorAdapterCoupling" && f.IsBlocking));
+    Assert(rep.QualityGate.ContractConsistencyFindings.Any(f => f.Category == "RollbackStateConflict" && f.IsBlocking));
+    Assert(rep.QualityGate.CapabilityCoverageFindings[0].CoverageStatus == "Partial");
 }));
 
 var failed = 0;
