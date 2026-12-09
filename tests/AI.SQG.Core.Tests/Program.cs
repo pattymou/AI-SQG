@@ -1682,6 +1682,168 @@ checks.Add(("DGX AI QualityGate parses 9-dimension ArchitectureChecks, supports 
     Assert(rep.QualityGate.Verdict != "NEEDS_REVISION");
 }));
 
+checks.Add(("DGX AI ReconcileBlueprintTraceability rejects false Covered claims (missing contract, Orchestrator masquerading as external tool, CoveredCapabilities auto-fill, substring name guessing, missing coverageStatus)", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("多外部服務整合系統：包含外部支付閘道、外部通知服務與報表匯出。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+
+    var blueprintJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "證據覆蓋防誤判測試", conclusion = "測試各類偽造 Covered 情境。", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "補齊契約。" } },
+        designBlueprint = new {
+            requirementSummary = "多外部服務系統。",
+            userScenarios = "呼叫外部服務。",
+            securityPermissionsAndErrors = "統一錯誤碼與重試紀錄。",
+            requiredCapabilities = new[] {
+                new { id = "cap_pay", name = "外部支付執行", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "PayReq -> PayResp", externalDependency = "外部支付閘道 API", errorAndRecoveryBehavior = "逾時重試", acceptanceCriteria = "扣款成功回傳交易號", hasUnresolvedBusinessRule = false },
+                new { id = "cap_notify", name = "外部通知寄送", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "Msg -> SentStatus", externalDependency = "外部通知 API", errorAndRecoveryBehavior = "失敗進佇列", acceptanceCriteria = "成功送達通知", hasUnresolvedBusinessRule = false },
+                new { id = "cap_report", name = "報表匯出", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "Query -> CsvFile", externalDependency = "無（純內部邏輯）", errorAndRecoveryBehavior = "匯出失敗回報原因", acceptanceCriteria = "成功產出 CSV", hasUnresolvedBusinessRule = false },
+                new { id = "cap_audit", name = "稽核紀錄", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "Event -> AuditId", externalDependency = "無（純內部邏輯）", errorAndRecoveryBehavior = "寫入失敗告警", acceptanceCriteria = "寫入稽核資料表", hasUnresolvedBusinessRule = false },
+                new { id = "cap_valid", name = "帳務計算", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "Order -> Total", externalDependency = "無（純內部邏輯）", errorAndRecoveryBehavior = "金額異常拒絕", acceptanceCriteria = "稅額計算精確", hasUnresolvedBusinessRule = false }
+            },
+            suggestedModules = new[] {
+                new { name = "FlowOrchestrator", moduleRole = "Orchestrator", responsibility = "編排主流程", interfaceContract = "Run(Order) -> Result", sharedInterface = "", dependencies = "BillingService", replaceability = "純編排", externalTechnology = "無", coveredCapabilities = new[] { "外部支付執行" }, splitRationale = "流程調度", reuseAssessment = "待人工查證", classification = "Internal" },
+                new { name = "NotifyAdapter", moduleRole = "ExternalAdapter", responsibility = "寄送通知", interfaceContract = "待補", sharedInterface = "", dependencies = "無", replaceability = "可替換", externalTechnology = "外部通知 API", coveredCapabilities = new[] { "外部通知寄送" }, splitRationale = "外部隔離", reuseAssessment = "待人工查證", classification = "Internal" },
+                new { name = "ReportService", moduleRole = "DataProcessing", responsibility = "匯出報表檔案", interfaceContract = "Export(Query) -> CsvFile", sharedInterface = "", dependencies = "無", replaceability = "可擴充", externalTechnology = "無", coveredCapabilities = new[] { "報表匯出", "稽核紀錄" }, splitRationale = "獨立輸出", reuseAssessment = "待人工查證", classification = "Internal" },
+                new { name = "BillingService", moduleRole = "CoreImplementation", responsibility = "計算訂單含稅總額與折扣驗證", interfaceContract = "Calculate(Order) -> TotalAmount", sharedInterface = "", dependencies = "無", replaceability = "純核心邏輯", externalTechnology = "無", coveredCapabilities = new[] { "帳務計算" }, splitRationale = "核心計價", reuseAssessment = "待人工查證", classification = "Internal" }
+            },
+            capabilityMappings = new[] {
+                // 1) Orchestrator alone falsely claiming Covered for external API execution -> MUST downgrade to Partial!
+                new { capabilityId = "cap_pay", capabilityName = "外部支付執行", primaryModule = "FlowOrchestrator", collaboratingModules = Array.Empty<string>(), interfaceContract = "Run(Order)", acceptanceTest = "支付成功", coverageStatus = "Covered", remediationProposal = "" },
+                // 2) Placeholder contract "待補" falsely claiming Covered -> MUST downgrade to Partial!
+                new { capabilityId = "cap_notify", capabilityName = "外部通知寄送", primaryModule = "NotifyAdapter", collaboratingModules = Array.Empty<string>(), interfaceContract = "待補", acceptanceTest = "寄送成功", coverageStatus = "Covered", remediationProposal = "" },
+                // 3) Missing coverageStatus + substring module name "Report" (not exact "ReportService") -> MUST NOT match substring and MUST NOT default to Covered!
+                new { capabilityId = "cap_report", capabilityName = "報表匯出", primaryModule = "Report", collaboratingModules = Array.Empty<string>(), interfaceContract = "Export(Query) -> CsvFile", acceptanceTest = "產出報表", coverageStatus = "", remediationProposal = "" },
+                // 4) cap_audit intentionally omitted from capabilityMappings even though ReportService listed it in coveredCapabilities -> MUST be Partial (NEVER auto-Covered!)
+                // 5) Truly valid covered capability with exact module, concrete responsibility, concrete I/O, and concrete acceptance test -> stays Covered!
+                new { capabilityId = "cap_valid", capabilityName = "帳務計算", primaryModule = "BillingService", collaboratingModules = Array.Empty<string>(), interfaceContract = "Calculate(Order) -> TotalAmount", acceptanceTest = "驗證 5% 稅額計算無誤", coverageStatus = "Covered", remediationProposal = "" }
+            },
+            clarifyingQuestions = Array.Empty<object>()
+        }
+    });
+
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = blueprintJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var maps = rep.DesignBlueprint!.CapabilityMappings.ToDictionary(x => x.CapabilityId, StringComparer.OrdinalIgnoreCase);
+
+    Assert(maps["cap_pay"].CoverageStatus == "Partial" && !string.IsNullOrWhiteSpace(maps["cap_pay"].RemediationProposal));
+    Assert(maps["cap_notify"].CoverageStatus == "Partial" && !string.IsNullOrWhiteSpace(maps["cap_notify"].RemediationProposal));
+    Assert(maps["cap_report"].CoverageStatus == "Missing");
+    Assert(maps["cap_audit"].CoverageStatus == "Partial");
+    Assert(maps["cap_valid"].CoverageStatus == "Covered");
+}));
+
+checks.Add(("DGX AI QualityGate rejects false Covered claims citing rejected/unadopted modules, missing contracts, or Orchestrator-only external tools, and catches omitted core RequiredCapabilities", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("測試 QualityGate 證據導向覆蓋查核。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+
+    var gateInputBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new {
+        schemaVersion = "ai-quality-gate-input/1.0",
+        selectedModules = new[] {
+            new { name = "WorkflowOrchestrator", interfaceContract = "Run(Job) -> Result", responsibilityAndDependencies = "主流程調度｜角色：Orchestrator｜相依關係：ExternalGateway" },
+            new { name = "PlaceholderModule", interfaceContract = "待補", responsibilityAndDependencies = "待補" },
+            new { name = "RealCalcService", interfaceContract = "Calc(Input) -> Output", responsibilityAndDependencies = "核心計價規則實作｜角色：CoreImplementation" }
+        },
+        unselectedCandidateModules = new[] {
+            new { name = "RejectedToolAdapter", status = "Rejected" }
+        },
+        requiredCapabilities = new[] {
+            new { id = "cap_1", name = "被拒絕工具能力", isCore = true, sourceEvidence = "需求1", inputsAndOutputs = "In -> Out", externalDependency = "工具 A", errorAndRecoveryBehavior = "報錯", acceptanceCriteria = "執行成功", hasUnresolvedBusinessRule = false },
+            new { id = "cap_2", name = "空契約能力", isCore = true, sourceEvidence = "需求2", inputsAndOutputs = "In -> Out", externalDependency = "無", errorAndRecoveryBehavior = "報錯", acceptanceCriteria = "執行成功", hasUnresolvedBusinessRule = false },
+            new { id = "cap_3", name = "調度假冒外部能力", isCore = true, sourceEvidence = "需求3", inputsAndOutputs = "In -> Out", externalDependency = "外部 API B", errorAndRecoveryBehavior = "逾時重試", acceptanceCriteria = "呼叫成功", hasUnresolvedBusinessRule = false },
+            new { id = "cap_4", name = "模型漏列核心能力", isCore = true, sourceEvidence = "需求4", inputsAndOutputs = "In -> Out", externalDependency = "無", errorAndRecoveryBehavior = "報錯", acceptanceCriteria = "資料入庫", hasUnresolvedBusinessRule = false },
+            new { id = "cap_5", name = "真實已覆蓋能力", isCore = true, sourceEvidence = "需求5", inputsAndOutputs = "Input -> Output", externalDependency = "無", errorAndRecoveryBehavior = "報錯", acceptanceCriteria = "計算精確", hasUnresolvedBusinessRule = false }
+        }
+    });
+    var giId = Guid.NewGuid();
+    var giKey = store.Put(pid.Value, iid, giId, ".json", gateInputBytes);
+    var giDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(gateInputBytes));
+
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        new(pid, giId, AiInputKind.DocumentText, new("phase1-dev", giKey), giDig, "application/json", "ReadSuccess")
+    ]);
+
+    // LLM falsely claims PASS and marks cap_1..cap_3 Covered, omits cap_4!
+    var falsePassQgJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "模型誤判覆蓋", conclusion = "模型全部誤判為 Covered。", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "無" } },
+        qualityGate = new {
+            verdict = "PASS",
+            verdictSummary = "模型誤判全數通過。",
+            blockingReasons = Array.Empty<string>(),
+            moduleOverlaps = Array.Empty<object>(),
+            consolidationPlan = new { keepModules = new[] { "WorkflowOrchestrator", "PlaceholderModule", "RealCalcService" }, mergeSuggestions = Array.Empty<object>(), splitSuggestions = Array.Empty<object>(), handoffMappings = Array.Empty<object>(), unifiedResourceManagement = "無", normalizedModules = Array.Empty<object>() },
+            capabilityCoverageFindings = new[] {
+                new { capabilityName = "被拒絕工具能力", sourceEvidence = "需求1", coverageStatus = "Covered", coveredByModules = new[] { "RejectedToolAdapter" }, reason = "誤用已拒絕模組", isBlocking = false },
+                new { capabilityName = "空契約能力", sourceEvidence = "需求2", coverageStatus = "Covered", coveredByModules = new[] { "PlaceholderModule" }, reason = "空契約假覆蓋", isBlocking = false },
+                new { capabilityName = "調度假冒外部能力", sourceEvidence = "需求3", coverageStatus = "Covered", coveredByModules = new[] { "WorkflowOrchestrator" }, reason = "編排假冒外部執行", isBlocking = false },
+                new { capabilityName = "真實已覆蓋能力", sourceEvidence = "需求5", coverageStatus = "Covered", coveredByModules = new[] { "RealCalcService" }, reason = "具備完整契約", isBlocking = false }
+            },
+            answerConsistencyFindings = Array.Empty<object>(),
+            specGaps = Array.Empty<object>(),
+            reuseVerificationAssessment = "待人工查證。",
+            engineerNextActions = Array.Empty<string>()
+        }
+    });
+
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = falsePassQgJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var qg = rep.QualityGate!;
+    var byCap = qg.CapabilityCoverageFindings.ToDictionary(x => x.CapabilityName, StringComparer.OrdinalIgnoreCase);
+
+    Assert(byCap["被拒絕工具能力"].CoverageStatus == "Missing" && byCap["被拒絕工具能力"].CoveredByModules.Length == 0 && byCap["被拒絕工具能力"].IsBlocking);
+    Assert(byCap["空契約能力"].CoverageStatus == "Partial" && byCap["空契約能力"].IsBlocking);
+    Assert(byCap["調度假冒外部能力"].CoverageStatus == "Partial" && byCap["調度假冒外部能力"].IsBlocking);
+    Assert(byCap["模型漏列核心能力"].CoverageStatus == "Missing" && byCap["模型漏列核心能力"].IsBlocking);
+    Assert(byCap["真實已覆蓋能力"].CoverageStatus == "Covered" && !byCap["真實已覆蓋能力"].IsBlocking);
+    Assert(qg.Verdict == "NEEDS_REVISION");
+}));
+
+checks.Add(("DGX AI explicitly reports capacity overflow (>32 modules) instead of silently truncating", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("超大系統容量上限防靜默截斷測試。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var tooManyMods = Enumerable.Range(1, 35).Select(i => new {
+        name = $"Mod{i}", responsibility = $"職責 {i}", interfaceContract = $"Run{i}() -> Ok",
+        dependencies = "無", splitRationale = "邊界", reuseAssessment = "待查證", classification = "Internal"
+    }).ToArray();
+    var overflowJson = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "超量測試", conclusion = "超過安全容量。", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "拆分。" } },
+        designBlueprint = new { requirementSummary = "超大系統", userScenarios = "測試", suggestedModules = tooManyMods }
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = overflowJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Failed && res.Message!.Contains("超過系統安全處理容量上限"));
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {

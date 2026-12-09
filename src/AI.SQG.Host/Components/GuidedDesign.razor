@@ -172,13 +172,13 @@
                 <div class="ai-hero-top">
                     <div>
                         <span class="step-kicker">步驟 2 / 4 · DGX AI 分析與專屬提問</span>
-                        <h2>@(AiReport is null ? "先由 DGX AI 分析需求與流程圖，產生本案專屬待確認問題" : "檢視 AI 流程圖發現並回覆本案專屬待確認問題")</h2>
+                        <h2>@(AiReport is null ? "執行 DGX AI 需求理解、必要功能盤點與設計分析" : "檢視 AI 需求盤點、設計建議與必要業務確認問題")</h2>
                         @if (Ai.Availability.IsRealModel)
                         {
                             if (AiReport is null)
                             {
                                 <p class="m-0">
-                                    <strong>DGX 本機 Vision／架構模型已就緒</strong>（模型：<code>@Ai.Availability.VisionModel</code>，純內網推論）。點擊下方按鈕執行一次 DGX AI 分析，系統會先辨識流程圖節點與分支、產生初版設計建議，並列出本案專屬的 2～5 個待確認問題。
+                                    <strong>DGX 本機 Vision／架構模型已就緒</strong>（模型：<code>@Ai.Availability.VisionModel</code>，純內網推論）。AI 會先理解需求、分析流程圖、自行解決技術問題並提出設計建議；只有真正需要使用者決定的業務或操作需求，才會提出確認問題。若需求已明確，也可能不需提問。
                                 </p>
                             }
                             else if (AiReport.IsCurrent)
@@ -190,7 +190,7 @@
                             else
                             {
                                 <p class="m-0">
-                                    需求、附件或補充回答已變更，先前的 AI 分析已標示過期。請重新執行 DGX AI 分析以產生對應最新輸入的專屬問題與設計建議。
+                                    需求、附件或補充回答已變更，先前的 AI 分析已標示過期。請重新執行 DGX AI 雙階段分析以更新必要功能盤點、架構建議與待確認業務問題。
                                 </p>
                             }
                         }
@@ -527,7 +527,7 @@
                                 <div>
                                     <span class="step-kicker">步驟引導</span>
                                     <h2>分析前補充背景（選填）</h2>
-                                    <p class="m-0">不需先填寫固定問卷。建議直接點擊上方「執行 DGX AI 分析流程圖與需求」，由 AI 讀取流程圖後產生本案專屬問題；若您已有明確限制或背景想先提供給 AI，可展開下方填寫。</p>
+                                    <p class="m-0">不需先填寫固定問卷。建議直接點擊上方按鈕執行 DGX AI 雙階段分析，AI 會先理解需求、盤點必要功能並自行解決技術問題，僅針對真正需要決定的業務或操作需求提問（若需求已明確，也可能不需提問）；若已有補充背景，可展開下方填寫。</p>
                                 </div>
                             </div>
                             <details class="drawer">
@@ -1091,7 +1091,7 @@
                         {
                             var missingCov = qg.CapabilityCoverageFindings.Count(x => x.CoverageStatus != "Covered");
                             <details class="drawer mt-12" open="@(missingCov > 0)">
-                                <summary>④.5 流程圖與需求核心功能覆蓋對照（共 @qg.CapabilityCoverageFindings.Length 項 · 已覆蓋 @(qg.CapabilityCoverageFindings.Length - missingCov) · 缺漏／部分 @missingCov）</summary>
+                                <summary>④.5 流程圖與需求核心功能設計覆蓋查核（共 @qg.CapabilityCoverageFindings.Length 項 · 設計已覆蓋 @(qg.CapabilityCoverageFindings.Length - missingCov) · 缺漏／證據不足 @missingCov · 非 Runtime 實作驗收）</summary>
                                 <ul class="bullet-list mt-6">
                                     @foreach (var cov in qg.CapabilityCoverageFindings)
                                     {
@@ -1221,7 +1221,7 @@
                         {
                             var missingMap = s3bp.CapabilityMappings.Count(x => x.CoverageStatus != "Covered");
                             <details class="drawer mb-12" open="@(missingMap > 0)">
-                                <summary>原始必要功能 → 最終承接模組對照（共 @s3bp.CapabilityMappings.Length 項 · 已承接 @(s3bp.CapabilityMappings.Length - missingMap) · 待補齊 @missingMap）</summary>
+                                <summary>原始必要功能 → 最終承接模組設計覆蓋對照（共 @s3bp.CapabilityMappings.Length 項 · 設計已覆蓋 @(s3bp.CapabilityMappings.Length - missingMap) · 證據不足／遺漏 @missingMap · 僅代表設計覆蓋，非 Runtime 實作驗收）</summary>
                                 <ul class="bullet-list mt-6">
                                     @foreach (var cm in s3bp.CapabilityMappings)
                                     {

@@ -334,6 +334,11 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 config.Provider, selectedModel, request.InputDigest, null,
                 "DGX AI 輸出格式不完整：回應內容非合法 JSON，系統未採用不完整結果，請稍後重試。");
         }
+        catch (CapacityLimitExceededException ex)
+        {
+            return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
+                config.Provider, selectedModel, request.InputDigest, null, ex.Message);
+        }
         catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
         {
             return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
@@ -439,7 +444,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
               3. **模組化建議必須「自我一致」且保留完整功能承接對照（handoffMappings）**：
                  - `mergeSuggestions` 中每個 `targetModuleName` 與 `splitSuggestions` 中每個 `targetModules` 成員，**必須實際出現在 `normalizedModules` 清單中**，絕不可建議拆出某模組卻遺漏於最終清單！
                  - **強制產出 `consolidationPlan.handoffMappings`**：針對輸入 `selectedModules` 中的**每一個原模組**，明確列出其處置（`Keep|Merge|Split|Replace`）、對應之 `targetModules`（必須存在於 `normalizedModules`）、承接的具體職責與理由，確保任何核心需求能力不會在正規化過程中默默遺失！
-                 - `normalizedModules`（2～6 個模組）不可有重複職責、不可有循環相依，且必須涵蓋需求與流程圖中的每個主要功能。
+                 - `normalizedModules` 數量完全依必要功能、單一職責與相依關係決定（小型案件允許 1 個模組，複雜案件允許超過 6 個模組；絕不可為控制數量而合併不同實作責任，亦不可為增加數量而無意義拆分），不可有重複職責、不可有循環相依，且正規化後必須保留所有必要功能。
+                 - **設計覆蓋證據規則（設計覆蓋不等於 Runtime 實作驗收）**：審查 `capabilityCoverageFindings` 時，僅能計入目前 `selectedModules`（已採納有效模組），**絕不可將已拒絕／已取代模組計入覆蓋**；亦不可僅因模組名稱相似或調度模組提及而判 `Covered`；必須核對實際職責、明確 I/O 契約、外部工具實作邊界與錯誤處理歸屬——證據充足才標 `Covered`，有承接者但契約／責任不足標 `Partial`，無有效承接者標 `Missing`。
                  - 絕不可因授權目錄為空就擅自假設企業既有 API 不存在或全部必須新開發！
               3.5 **核心功能覆蓋檢查（capabilityCoverageFindings，依本案實際需求與流程圖動態比對）**：
                  - 從本案實際需求文字與流程圖節點／分支／外部交互／輸入輸出中，萃取出所有必要核心能力（例如初始化與連線、關鍵驗證檢查、各外部工具／協定實際執行、量測或核心運算、配置管理、資料結果持久化與報表等——**僅依本案實際需求萃取，絕不套用固定清單**），逐一核對目前採納的 `selectedModules` 是否都有明確實作模組承接：
@@ -829,7 +835,9 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
             if (cpEl.TryGetProperty("handoffMappings", out var hmEl) && hmEl.ValueKind == JsonValueKind.Array)
             {
-                foreach (var hm in hmEl.EnumerateArray().Take(40))
+                if (hmEl.GetArrayLength() > MaxSupportedCapabilities)
+                    throw new CapacityLimitExceededException($"模組承接對照數量（{hmEl.GetArrayLength()}）超過系統安全處理容量上限（{MaxSupportedCapabilities}），系統拒絕靜默截斷，請拆分子系統後重新檢查。");
+                foreach (var hm in hmEl.EnumerateArray())
                 {
                     if (hm.ValueKind != JsonValueKind.Object) continue;
                     var src = GetStr(hm, "sourceModuleName", "source", "from");
@@ -845,7 +853,9 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
             if (cpEl.TryGetProperty("normalizedModules", out var nmEl) && nmEl.ValueKind == JsonValueKind.Array)
             {
-                foreach (var nm in nmEl.EnumerateArray().Take(24))
+                if (nmEl.GetArrayLength() > MaxSupportedModules)
+                    throw new CapacityLimitExceededException($"正規化模組數量（{nmEl.GetArrayLength()}）超過系統安全處理容量上限（{MaxSupportedModules}），系統拒絕靜默截斷，請拆分子系統或精簡範圍。");
+                foreach (var nm in nmEl.EnumerateArray())
                 {
                     if (nm.ValueKind != JsonValueKind.Object) continue;
                     var name = GetStr(nm, "name", "moduleName", "title");
@@ -999,53 +1009,146 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
         }
 
-        // Parse capabilityCoverageFindings (general-purpose flowchart/requirement vs adopted modules coverage check)
+        // Parse capabilityCoverageFindings with deterministic evidence-based verification against active selectedModules & RequiredCapabilities.
+        // Rules: NEVER default missing status to Covered; NEVER count rejected/unadopted modules; NEVER accept Covered without concrete contract/boundary evidence.
+        var gateInput = ExtractQualityGateInputEvidence(request, store);
         var coverageFindings = new List<AiCapabilityCoverageFinding>();
+        var seenCap = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void EnsureCoverageSpecGap(string capTitle, string gapReason, string srcEv, string status)
+        {
+            if (specGaps.Any(g => g.IsBlocking && (g.Title.Contains(capTitle, StringComparison.OrdinalIgnoreCase) || g.Category == "CapabilityCoverage" && g.BlockingReason.Contains(capTitle, StringComparison.OrdinalIgnoreCase))))
+                return;
+            var prefix = status == "Missing" ? "核心必要功能遺漏" : "核心必要功能設計契約不足";
+            specGaps.Add(new AiSpecGapFinding(
+                "CapabilityCoverage",
+                "High",
+                Truncate($"{prefix}：{capTitle}", 200),
+                Truncate(gapReason, 800),
+                Truncate($"請於步驟 3 恢復對應候選模組或補足「{capTitle}」於目前採納模組中之具體職責、I/O 契約、外部邊界與錯誤處理，再重新執行品質 Gate。", 800),
+                Truncate(srcEv, 400),
+                true)
+            {
+                EvidenceBasis = "MissingMandatorySpec"
+            });
+        }
+
         if (qg.TryGetProperty("capabilityCoverageFindings", out var covEl) && covEl.ValueKind == JsonValueKind.Array)
         {
-            var seenCap = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var item in covEl.EnumerateArray().Take(40))
+            if (covEl.GetArrayLength() > MaxSupportedCapabilities)
+                throw new CapacityLimitExceededException($"功能覆蓋檢查項目數（{covEl.GetArrayLength()}）超過系統安全處理容量上限（{MaxSupportedCapabilities}），系統拒絕靜默截斷，請拆分子系統後重新檢查。");
+
+            foreach (var item in covEl.EnumerateArray())
             {
                 if (item.ValueKind != JsonValueKind.Object) continue;
                 var capName = GetStr(item, "capabilityName", "capability", "name");
                 if (string.IsNullOrWhiteSpace(capName) || !seenCap.Add(capName.Trim())) continue;
-                var rawSt = (GetStr(item, "coverageStatus", "status") ?? "Covered").Trim();
+                var cleanCapName = capName.Trim();
+
+                var coveredByRaw = GetStrArray(item, "coveredByModules", "modules", "owners");
+                var rawSt = (GetStr(item, "coverageStatus", "status") ?? "").Trim();
+                // NEVER default missing/unknown coverageStatus to Covered!
                 var st = rawSt switch
                 {
                     "Covered" or "Partial" or "Missing" => rawSt,
                     _ when rawSt.Contains("miss", StringComparison.OrdinalIgnoreCase) || rawSt.Contains("缺", StringComparison.Ordinal) || rawSt.Contains("遺漏", StringComparison.Ordinal) => "Missing",
                     _ when rawSt.Contains("part", StringComparison.OrdinalIgnoreCase) || rawSt.Contains("部分", StringComparison.Ordinal) => "Partial",
-                    _ => "Covered"
+                    _ => coveredByRaw.Length == 0 ? "Missing" : "Partial"
                 };
-                var coveredBy = GetStrArray(item, "coveredByModules", "modules", "owners");
-                var reason = GetStr(item, "reason", "detail", "explanation") ?? (st == "Covered" ? "已由目前採納模組承接。" : "目前採納模組未明確涵蓋此核心能力。");
+
+                var reason = GetStr(item, "reason", "detail", "explanation")
+                    ?? (st == "Covered" ? "已具設計契約覆蓋證據（僅代表設計覆蓋，非 Runtime 實作驗收）。" : "目前採納模組對本項能力之設計契約覆蓋證據不足或遺漏。");
                 var isBlk = item.TryGetProperty("isBlocking", out var blk) && blk.ValueKind == JsonValueKind.True;
-                if (st == "Missing") isBlk = true;
-                if (st == "Covered") isBlk = false;
                 var srcEv = GetStr(item, "sourceEvidence", "source", "evidence") ?? "流程圖與需求規格";
+
+                var matchedReqCap = gateInput.RequiredCapabilities.FirstOrDefault(c =>
+                    c.Name.Equals(cleanCapName, StringComparison.OrdinalIgnoreCase) ||
+                    c.Id.Equals(cleanCapName, StringComparison.OrdinalIgnoreCase));
+                var isCoreCap = matchedReqCap is null || matchedReqCap.IsCore;
+
+                var validOwners = coveredByRaw;
+                if (gateInput.HasSelectedModules)
+                {
+                    // Strict active-module membership check: exact name match ONLY; NEVER count rejected/superseded/unadopted modules!
+                    var activeMatches = new List<GateSelectedModuleEvidence>();
+                    var invalidCited = new List<string>();
+                    foreach (var cited in coveredByRaw)
+                    {
+                        if (gateInput.SelectedByName.TryGetValue(cited.Trim(), out var modEv))
+                            activeMatches.Add(modEv);
+                        else if (!string.IsNullOrWhiteSpace(cited))
+                            invalidCited.Add(cited.Trim());
+                    }
+                    validOwners = activeMatches.Select(m => m.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+
+                    if (validOwners.Length == 0)
+                    {
+                        st = "Missing";
+                        if (isCoreCap) isBlk = true;
+                        var rejectedNote = invalidCited.Count > 0
+                            ? $"（原引用模組「{string.Join("、", invalidCited)}」不在目前採納清單內或已遭拒絕／取代，不可計入覆蓋）"
+                            : "";
+                        reason = $"目前採納有效模組中無任何模組承接「{cleanCapName}」{rejectedNote}。";
+                    }
+                    else if (st == "Covered")
+                    {
+                        var deficits = EvaluateActiveModulesCoverageEvidence(activeMatches, matchedReqCap);
+                        if (deficits.Count > 0)
+                        {
+                            st = "Partial";
+                            if (isCoreCap) isBlk = true;
+                            reason = $"設計覆蓋證據不足（已從 Covered 降級為 Partial）：{string.Join("；", deficits)}。";
+                        }
+                    }
+                }
+                else
+                {
+                    // Even without structured AI-QUALITY-GATE-INPUT payload, Covered with 0 modules is invalid!
+                    if (validOwners.Length == 0 && st == "Covered")
+                    {
+                        st = "Missing";
+                        isBlk = true;
+                        reason = $"未指定任何有效負責模組，不可宣稱「{cleanCapName}」已覆蓋。";
+                    }
+                    else if (string.IsNullOrWhiteSpace(rawSt) && st == "Partial")
+                    {
+                        reason = $"模型未回傳明確 coverageStatus，依證據原則降級為 Partial 待確認：{reason}";
+                    }
+                }
+
+                if (st == "Missing" && isCoreCap) isBlk = true;
+                if (st == "Covered") isBlk = false;
+
                 coverageFindings.Add(new AiCapabilityCoverageFinding(
-                    Truncate(capName.Trim(), 160),
+                    Truncate(cleanCapName, 160),
                     Truncate(srcEv, 400),
                     st,
-                    coveredBy,
+                    validOwners,
                     Truncate(reason, 800),
                     isBlk));
 
-                // Ensure any blocking Missing/Partial capability produces a traceable MissingMandatorySpec gap -> NEEDS_REVISION!
-                if (isBlk && !specGaps.Any(g => g.IsBlocking && (g.Title.Contains(capName.Trim(), StringComparison.OrdinalIgnoreCase) || g.Category == "CapabilityCoverage" && g.BlockingReason.Contains(capName.Trim(), StringComparison.OrdinalIgnoreCase))))
-                {
-                    specGaps.Add(new AiSpecGapFinding(
-                        "CapabilityCoverage",
-                        "High",
-                        Truncate($"核心必要功能遺漏：{capName.Trim()}", 200),
-                        Truncate(reason, 800),
-                        Truncate($"請於步驟 3 恢復對應的候選模組，或明確將「{capName.Trim()}」的實作職責與 I/O 契約納入已採納模組中，再重新執行品質 Gate。", 800),
-                        Truncate(srcEv, 400),
-                        true)
-                    {
-                        EvidenceBasis = "MissingMandatorySpec"
-                    });
-                }
+                if (isBlk)
+                    EnsureCoverageSpecGap(cleanCapName, reason, srcEv, st);
+            }
+        }
+
+        // Audit every RequiredCapability from AI-QUALITY-GATE-INPUT/1.0: NEVER allow an omitted core capability to pass silently!
+        if (gateInput.RequiredCapabilities.Count > 0)
+        {
+            foreach (var cap in gateInput.RequiredCapabilities)
+            {
+                if (seenCap.Contains(cap.Name) || seenCap.Contains(cap.Id)) continue;
+                var msg = $"品質 Gate 審查清單未提出「{cap.Name}（{cap.Id}）」在目前採納模組中之有效設計覆蓋證據（不可預設為 Covered）。";
+                var blk = cap.IsCore;
+                coverageFindings.Add(new AiCapabilityCoverageFinding(
+                    Truncate(cap.Name, 160),
+                    Truncate(cap.SourceEvidence, 400),
+                    "Missing",
+                    [],
+                    Truncate(msg, 800),
+                    blk));
+                if (blk)
+                    EnsureCoverageSpecGap(cap.Name, msg, cap.SourceEvidence, "Missing");
             }
         }
 
@@ -1161,6 +1264,11 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             t += "（補充查證邊界：僅比對目前授權登錄目錄，未查得不等於公司不存在既有模組，開發前仍須人工查證。）";
         return t;
     }
+
+    private const int MaxSupportedModules = 32;
+    private const int MaxSupportedCapabilities = 60;
+
+    private sealed class CapacityLimitExceededException(string message) : InvalidOperationException(message);
 
     private static readonly Regex UncertaintyAnswerRegex = new(
         @"^(?:待確認|待定|未定|不知道|不曉得|不清楚|不確定|尚未決定|尚未確認|暫定|由\s*AI\s*建議|採用\s*AI\s*建議|無|空白|tbd|unknown|undecided|n/a|none)[。！!.:：\s（(].*$|^(?:待確認|待定|未定|不知道|不曉得|不清楚|不確定|尚未決定|尚未確認|由\s*AI\s*建議|採用\s*AI\s*建議|tbd|unknown|undecided|n/a)$",
@@ -1485,8 +1593,10 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         var modules = new List<AiSuggestedModule>();
         if (!container.TryGetProperty("suggestedModules", out var modsEl) || modsEl.ValueKind != JsonValueKind.Array)
             return [];
-        // No fixed 2-6 cap: allow 1 module for simple tasks up to 24 modules for complex multi-integration systems.
-        foreach (var m in modsEl.EnumerateArray().Take(24))
+        // No fixed 2-6 cap: allow 1 module for simple tasks up to MaxSupportedModules; report explicitly rather than silently truncating!
+        if (modsEl.GetArrayLength() > MaxSupportedModules)
+            throw new CapacityLimitExceededException($"建議模組數量（{modsEl.GetArrayLength()}）超過系統安全處理容量上限（{MaxSupportedModules}），系統拒絕靜默截斷，請拆分子系統或精簡範圍。");
+        foreach (var m in modsEl.EnumerateArray())
         {
             if (m.ValueKind != JsonValueKind.Object) continue;
             var name = GetStr(m, "name", "moduleName", "title");
@@ -1527,7 +1637,9 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             return [];
         var idx = 0;
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var item in el.EnumerateArray().Take(40))
+        if (el.GetArrayLength() > MaxSupportedCapabilities)
+            throw new CapacityLimitExceededException($"盤點必要功能數量（{el.GetArrayLength()}）超過系統安全處理容量上限（{MaxSupportedCapabilities}），系統拒絕靜默截斷，請拆分子系統後再分析。");
+        foreach (var item in el.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.Object) continue;
             var name = GetStr(item, "name", "capabilityName", "title");
@@ -1576,24 +1688,31 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         var list = new List<AiCapabilityModuleMapping>();
         if (!container.TryGetProperty("capabilityMappings", out var el) || el.ValueKind != JsonValueKind.Array)
             return [];
-        foreach (var item in el.EnumerateArray().Take(40))
+        if (el.GetArrayLength() > MaxSupportedCapabilities)
+            throw new CapacityLimitExceededException($"功能承接對照數量（{el.GetArrayLength()}）超過系統安全處理容量上限（{MaxSupportedCapabilities}），系統拒絕靜默截斷。");
+        foreach (var item in el.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.Object) continue;
             var capName = GetStr(item, "capabilityName", "capability", "name");
             var capId = GetStr(item, "capabilityId", "id") ?? "";
             if (string.IsNullOrWhiteSpace(capName) && string.IsNullOrWhiteSpace(capId)) continue;
             var primary = GetStr(item, "primaryModule", "ownerModule", "module") ?? "";
-            var rawStatus = (GetStr(item, "coverageStatus", "status") ?? (string.IsNullOrWhiteSpace(primary) ? "Missing" : "Covered")).Trim();
+            var rawStatus = (GetStr(item, "coverageStatus", "status") ?? "").Trim();
+            // NEVER default missing coverageStatus to Covered!
             var status = rawStatus.Equals("Covered", StringComparison.OrdinalIgnoreCase) ? "Covered"
-                : rawStatus.Equals("Partial", StringComparison.OrdinalIgnoreCase) ? "Partial" : "Missing";
+                : rawStatus.Equals("Partial", StringComparison.OrdinalIgnoreCase) ? "Partial"
+                : rawStatus.Equals("Missing", StringComparison.OrdinalIgnoreCase) ? "Missing"
+                : string.IsNullOrWhiteSpace(primary) ? "Missing" : "Partial";
             var rem = GetStr(item, "remediationProposal", "remediation", "fix");
+            var contract = GetStr(item, "interfaceContract", "contract") ?? "";
+            var accTest = GetStr(item, "acceptanceTest", "test") ?? "";
             list.Add(new AiCapabilityModuleMapping(
                 Truncate(capId.Trim(), 40),
                 Truncate((capName ?? capId).Trim(), 160),
                 Truncate(primary.Trim(), 120),
                 GetStrArray(item, "collaboratingModules", "collaborators"),
-                Truncate(GetStr(item, "interfaceContract", "contract") ?? "由負責模組公開介面承接", 600),
-                Truncate(GetStr(item, "acceptanceTest", "test") ?? "驗證該能力之正常與異常情境", 600),
+                Truncate(contract, 600),
+                Truncate(accTest, 600),
                 status,
                 string.IsNullOrWhiteSpace(rem) ? null : Truncate(rem.Trim(), 600)));
         }
@@ -1806,50 +1925,236 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         return (null, lastErr ?? "DGX AI 第二階段模組架構分析失敗。");
     }
 
+    private sealed record GateSelectedModuleEvidence(string Name, string InterfaceContract, string ResponsibilityAndDependencies);
+    private sealed record GateInputEvidence(
+        bool HasSelectedModules,
+        Dictionary<string, GateSelectedModuleEvidence> SelectedByName,
+        List<AiRequiredCapability> RequiredCapabilities);
+
+    private static bool IsPlaceholderEvidence(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return true;
+        var t = text.Trim();
+        if (t.Length < 3) return true;
+        if (t.Equals("無", StringComparison.Ordinal) || t.Equals("none", StringComparison.OrdinalIgnoreCase) ||
+            t.Equals("n/a", StringComparison.OrdinalIgnoreCase) || t.Equals("tbd", StringComparison.OrdinalIgnoreCase) ||
+            t.Equals("todo", StringComparison.OrdinalIgnoreCase) || t.Equals("待補", StringComparison.Ordinal) ||
+            t.Equals("待定", StringComparison.Ordinal) || t.Equals("待確認", StringComparison.Ordinal) ||
+            t.Equals("未定義", StringComparison.Ordinal))
+            return true;
+        return t.Contains("待工程師依需求補齊", StringComparison.Ordinal) ||
+               t.Contains("由負責模組公開介面承接", StringComparison.Ordinal) ||
+               t.Contains("驗證該能力之正常與異常情境", StringComparison.Ordinal) ||
+               t.Contains("輸入／輸出介面契約待工程師確認", StringComparison.Ordinal);
+    }
+
+    private static bool HasConcreteExternalDependency(string? extDep)
+    {
+        if (IsPlaceholderEvidence(extDep)) return false;
+        var t = extDep!.Trim();
+        if (t.StartsWith("無", StringComparison.Ordinal) || t.StartsWith("純內部", StringComparison.Ordinal) ||
+            t.StartsWith("none", StringComparison.OrdinalIgnoreCase) || t.StartsWith("internal", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return true;
+    }
+
+    private static bool IsOrchestratorRole(string? role, string? metadataText)
+    {
+        if (!string.IsNullOrWhiteSpace(role) && role.Trim().Equals("Orchestrator", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (!string.IsNullOrWhiteSpace(metadataText) &&
+            metadataText.Contains("角色：Orchestrator", StringComparison.OrdinalIgnoreCase) &&
+            !metadataText.Contains("ExternalAdapter", StringComparison.OrdinalIgnoreCase) &&
+            !metadataText.Contains("CoreImplementation", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return false;
+    }
+
+    private static GateInputEvidence ExtractQualityGateInputEvidence(AiAnalysisRequest request, IArtifactStore store)
+    {
+        var selectedByName = new Dictionary<string, GateSelectedModuleEvidence>(StringComparer.OrdinalIgnoreCase);
+        var reqCaps = new List<AiRequiredCapability>();
+        var hasSelected = false;
+
+        foreach (var inp in request.Inputs)
+        {
+            if (inp.Kind != AiInputKind.DocumentText || !inp.MediaType.Contains("json", StringComparison.OrdinalIgnoreCase)) continue;
+            try
+            {
+                var bytes = store.Read(inp.Location.ObjectKey, inp.ContentDigest);
+                using var doc = JsonDocument.Parse(bytes);
+                var rootEl = doc.RootElement;
+                if (rootEl.ValueKind != JsonValueKind.Object) continue;
+                var sv = GetStr(rootEl, "schemaVersion") ?? "";
+                if (!sv.StartsWith("ai-quality-gate-input/", StringComparison.OrdinalIgnoreCase)) continue;
+
+                if (rootEl.TryGetProperty("selectedModules", out var smEl) && smEl.ValueKind == JsonValueKind.Array)
+                {
+                    hasSelected = true;
+                    foreach (var m in smEl.EnumerateArray())
+                    {
+                        if (m.ValueKind != JsonValueKind.Object) continue;
+                        var name = (GetStr(m, "name") ?? "").Trim();
+                        if (string.IsNullOrWhiteSpace(name)) continue;
+                        selectedByName[name] = new GateSelectedModuleEvidence(
+                            name,
+                            GetStr(m, "interfaceContract") ?? "",
+                            GetStr(m, "responsibilityAndDependencies") ?? "");
+                    }
+                }
+                if (rootEl.TryGetProperty("requiredCapabilities", out var rcEl) && rcEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var c in rcEl.EnumerateArray())
+                    {
+                        if (c.ValueKind != JsonValueKind.Object) continue;
+                        var cName = (GetStr(c, "Name", "name") ?? "").Trim();
+                        if (string.IsNullOrWhiteSpace(cName)) continue;
+                        var cId = (GetStr(c, "Id", "id") ?? $"cap_{reqCaps.Count + 1:00}").Trim();
+                        var isCore = !(c.TryGetProperty("IsCore", out var ic1) && ic1.ValueKind == JsonValueKind.False) &&
+                                     !(c.TryGetProperty("isCore", out var ic2) && ic2.ValueKind == JsonValueKind.False);
+                        var hasUnr = (c.TryGetProperty("HasUnresolvedBusinessRule", out var u1) && u1.ValueKind == JsonValueKind.True) ||
+                                     (c.TryGetProperty("hasUnresolvedBusinessRule", out var u2) && u2.ValueKind == JsonValueKind.True);
+                        reqCaps.Add(new AiRequiredCapability(
+                            cId, cName,
+                            GetStr(c, "SourceEvidence", "sourceEvidence") ?? "需求內容與流程圖",
+                            isCore,
+                            GetStr(c, "InputsAndOutputs", "inputsAndOutputs") ?? "",
+                            GetStr(c, "ExternalDependency", "externalDependency") ?? "",
+                            GetStr(c, "ErrorAndRecoveryBehavior", "errorAndRecoveryBehavior") ?? "",
+                            GetStr(c, "AcceptanceCriteria", "acceptanceCriteria") ?? "",
+                            hasUnr));
+                    }
+                }
+            }
+            catch { }
+        }
+        return new GateInputEvidence(hasSelected, selectedByName, reqCaps);
+    }
+
+    private static List<string> EvaluateActiveModulesCoverageEvidence(
+        List<GateSelectedModuleEvidence> activeOwners,
+        AiRequiredCapability? reqCap)
+    {
+        var deficits = new List<string>();
+        if (!activeOwners.Any(m => !IsPlaceholderEvidence(m.ResponsibilityAndDependencies)))
+            deficits.Add("負責模組缺少實質職責說明");
+        if (!activeOwners.Any(m => !IsPlaceholderEvidence(m.InterfaceContract)))
+            deficits.Add("負責模組缺少可承接此能力之具體輸入／輸出介面契約");
+        if (reqCap is not null && HasConcreteExternalDependency(reqCap.ExternalDependency))
+        {
+            if (activeOwners.All(m => IsOrchestratorRole(null, m.ResponsibilityAndDependencies)))
+                deficits.Add($"本能力涉及外部依賴「{reqCap.ExternalDependency}」，但目前僅由編排／調度模組宣稱承接，缺少獨立具體實作或 Adapter 模組");
+        }
+        return deficits;
+    }
+
     private static AiDesignBlueprint ReconcileBlueprintTraceability(AiDesignBlueprint bp)
     {
         if (bp.RequiredCapabilities.Length == 0) return bp;
-        var modNames = bp.SuggestedModules.Select(m => m.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var modByName = bp.SuggestedModules
+            .GroupBy(m => m.Name.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var capById = bp.RequiredCapabilities
+            .GroupBy(c => c.Id.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var capByName = bp.RequiredCapabilities
+            .GroupBy(c => c.Name.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
         var maps = new List<AiCapabilityModuleMapping>();
         var mappedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var mappedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var m in bp.CapabilityMappings)
         {
-            var resolvedPrimary = modNames.FirstOrDefault(n => n.Equals(m.PrimaryModule, StringComparison.OrdinalIgnoreCase))
-                ?? modNames.FirstOrDefault(n => !string.IsNullOrWhiteSpace(m.PrimaryModule) && (n.Contains(m.PrimaryModule, StringComparison.OrdinalIgnoreCase) || m.PrimaryModule.Contains(n, StringComparison.OrdinalIgnoreCase)));
+            // Strict exact module match ONLY (NO substring name similarity guessing!)
+            modByName.TryGetValue(m.PrimaryModule.Trim(), out var ownerMod);
+            var validCollabs = m.CollaboratingModules
+                .Select(c => c.Trim())
+                .Where(c => modByName.ContainsKey(c))
+                .Select(c => modByName[c])
+                .ToArray();
+
+            AiRequiredCapability? reqCap = null;
+            if (!string.IsNullOrWhiteSpace(m.CapabilityId) && capById.TryGetValue(m.CapabilityId.Trim(), out var byId))
+                reqCap = byId;
+            else if (!string.IsNullOrWhiteSpace(m.CapabilityName) && capByName.TryGetValue(m.CapabilityName.Trim(), out var byNm))
+                reqCap = byNm;
 
             var status = m.CoverageStatus;
             var rem = m.RemediationProposal;
-            if (resolvedPrimary is null)
+
+            if (ownerMod is null)
             {
                 status = "Missing";
-                rem ??= $"原指定負責模組「{m.PrimaryModule}」未存在於模組清單中，建議新增專責模組承接「{m.CapabilityName}」並定義明確 I/O 契約。";
+                rem ??= $"原指定負責模組「{m.PrimaryModule}」未精確存在於有效模組清單中，建議新增專責模組承接「{m.CapabilityName}」並定義明確 I/O 契約。";
             }
+            else if (status == "Covered")
+            {
+                // Evidence-based design coverage verification: NEVER blindly accept LLM "Covered"!
+                var deficits = new List<string>();
+                if (IsPlaceholderEvidence(ownerMod.Responsibility))
+                    deficits.Add("主負責模組缺少實質職責說明");
+                if (IsPlaceholderEvidence(ownerMod.InterfaceContract) && IsPlaceholderEvidence(m.InterfaceContract))
+                    deficits.Add("缺少具體輸入／輸出介面契約");
+                else if (IsPlaceholderEvidence(ownerMod.InterfaceContract))
+                    deficits.Add("主負責模組未定義明確輸入／輸出契約");
+
+                if (reqCap is not null && HasConcreteExternalDependency(reqCap.ExternalDependency))
+                {
+                    var hasConcreteNonOrch = !IsOrchestratorRole(ownerMod.ModuleRole, ownerMod.Responsibility) ||
+                                             validCollabs.Any(c => !IsOrchestratorRole(c.ModuleRole, c.Responsibility) && !IsPlaceholderEvidence(c.InterfaceContract));
+                    if (!hasConcreteNonOrch)
+                        deficits.Add($"涉及外部依賴「{reqCap.ExternalDependency}」，不可僅由編排／調度模組假冒實作，須指定獨立具體實作或 Adapter 模組");
+                }
+                if (reqCap is not null && !IsPlaceholderEvidence(reqCap.ErrorAndRecoveryBehavior))
+                {
+                    var hasErrorEvidence = !IsPlaceholderEvidence(bp.SecurityPermissionsAndErrors) ||
+                                           !IsPlaceholderEvidence(ownerMod.InterfaceContract) ||
+                                           !IsPlaceholderEvidence(m.AcceptanceTest);
+                    if (!hasErrorEvidence)
+                        deficits.Add("缺少錯誤處理與恢復歸屬說明");
+                }
+                if (IsPlaceholderEvidence(m.AcceptanceTest) && (reqCap is null || IsPlaceholderEvidence(reqCap.AcceptanceCriteria)))
+                    deficits.Add("缺少可驗收測試條件");
+
+                if (deficits.Count > 0)
+                {
+                    status = "Partial";
+                    rem = $"設計覆蓋證據不足（已自 Covered 降級為 Partial）：{string.Join("；", deficits)}。請補齊負責模組契約與實作邊界。";
+                }
+            }
+
             maps.Add(m with
             {
-                PrimaryModule = resolvedPrimary ?? m.PrimaryModule,
+                PrimaryModule = ownerMod?.Name ?? m.PrimaryModule,
+                CollaboratingModules = validCollabs.Select(c => c.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
                 CoverageStatus = status,
                 RemediationProposal = rem
             });
-            if (!string.IsNullOrWhiteSpace(m.CapabilityId)) mappedIds.Add(m.CapabilityId);
-            if (!string.IsNullOrWhiteSpace(m.CapabilityName)) mappedNames.Add(m.CapabilityName);
+            if (!string.IsNullOrWhiteSpace(m.CapabilityId)) mappedIds.Add(m.CapabilityId.Trim());
+            if (!string.IsNullOrWhiteSpace(m.CapabilityName)) mappedNames.Add(m.CapabilityName.Trim());
         }
 
-        // Programmatic completeness audit: ensure NO RequiredCapability from Stage 1 is silently dropped!
+        // Programmatic completeness audit: ensure NO RequiredCapability from Stage 1 is silently dropped,
+        // and NEVER auto-fill "Covered" merely because a module listed the capability in CoveredCapabilities!
         foreach (var cap in bp.RequiredCapabilities)
         {
-            if (mappedIds.Contains(cap.Id) || mappedNames.Contains(cap.Name)) continue;
-            var fallbackMod = bp.SuggestedModules.FirstOrDefault(m =>
+            if (mappedIds.Contains(cap.Id.Trim()) || mappedNames.Contains(cap.Name.Trim())) continue;
+            var hintedMod = bp.SuggestedModules.FirstOrDefault(m =>
                 m.CoveredCapabilities.Any(c => c.Equals(cap.Name, StringComparison.OrdinalIgnoreCase) || c.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)));
-            if (fallbackMod is not null)
+            if (hintedMod is not null)
             {
                 maps.Add(new AiCapabilityModuleMapping(
-                    cap.Id, cap.Name, fallbackMod.Name, [], fallbackMod.InterfaceContract, cap.AcceptanceCriteria, "Covered"));
+                    cap.Id, cap.Name, hintedMod.Name, [],
+                    IsPlaceholderEvidence(hintedMod.InterfaceContract) ? "" : hintedMod.InterfaceContract,
+                    IsPlaceholderEvidence(cap.AcceptanceCriteria) ? "" : cap.AcceptanceCriteria,
+                    "Partial",
+                    $"模組「{hintedMod.Name}」雖於清單提及「{cap.Name}」，但未提供正式 CapabilityMapping 介面契約與驗收證據，依防誤判原則列為 Partial（不可自動判為 Covered），請補齊明確契約。"));
             }
             else
             {
-                var rem = !string.IsNullOrWhiteSpace(cap.ExternalDependency) && !cap.ExternalDependency.StartsWith("無")
+                var rem = HasConcreteExternalDependency(cap.ExternalDependency)
                     ? $"建議新增獨立外部 Adapter 模組封裝「{cap.ExternalDependency}」，專責實作「{cap.Name}」並暴露明確輸入／輸出契約（{cap.InputsAndOutputs}）。"
                     : $"建議指定或新增專責模組承接「{cap.Name}」，實作輸入／輸出（{cap.InputsAndOutputs}）與錯誤恢復行為（{cap.ErrorAndRecoveryBehavior}）。";
                 maps.Add(new AiCapabilityModuleMapping(
@@ -1857,12 +2162,12 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
         }
 
-        // Backfill CoveredCapabilities on SuggestedModules (resolving cap_XX IDs to readable names without duplicates).
+        // Backfill CoveredCapabilities on SuggestedModules ONLY from non-Missing verified mappings (never claiming Covered for Missing).
         var capIdToName = bp.RequiredCapabilities.ToDictionary(c => c.Id, c => c.Name, StringComparer.OrdinalIgnoreCase);
         var enrichedMods = bp.SuggestedModules.Select(m =>
         {
             var linked = maps
-                .Where(cm => cm.CoverageStatus != "Missing" && (cm.PrimaryModule.Equals(m.Name, StringComparison.OrdinalIgnoreCase) || cm.CollaboratingModules.Any(c => c.Equals(m.Name, StringComparison.OrdinalIgnoreCase))))
+                .Where(cm => cm.CoverageStatus == "Covered" && (cm.PrimaryModule.Equals(m.Name, StringComparison.OrdinalIgnoreCase) || cm.CollaboratingModules.Any(c => c.Equals(m.Name, StringComparison.OrdinalIgnoreCase))))
                 .Select(cm => cm.CapabilityName)
                 .Concat(m.CoveredCapabilities.Select(c => capIdToName.TryGetValue(c.Trim(), out var resolvedName) ? resolvedName : c.Trim()))
                 .Where(x => !string.IsNullOrWhiteSpace(x))

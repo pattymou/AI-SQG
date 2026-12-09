@@ -417,7 +417,7 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             sb.AppendLine();
         }
         if(bp?.CapabilityMappings is {Length:>0}) {
-            sb.AppendLine("### 原始必要功能 → 模組承接與驗收對照表");
+            sb.AppendLine("### 原始必要功能 → 模組設計覆蓋與驗收對照表（僅代表設計契約覆蓋，非 Runtime 功能驗收）");
             sb.AppendLine("| 功能識別／名稱 | 主要負責模組 | 協作模組 | 介面契約 | 驗收測試 | 狀態 |");
             sb.AppendLine("| --- | --- | --- | --- | --- | --- |");
             foreach(var cm in bp.CapabilityMappings) {
