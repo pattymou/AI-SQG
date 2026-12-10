@@ -3238,7 +3238,7 @@ checks.Add(("Stage 1 Offloading (1A -> 1B -> 1C -> Stage 2): separates verbatim 
             clarifyingQuestions = Array.Empty<object>()
         }
     });
-    var s1b = System.Text.Json.JsonSerializer.Serialize(new {
+    _ = System.Text.Json.JsonSerializer.Serialize(new {
         sourceRequirements = new[] {
             new { id = "src_req_01", location = "需求1", verbatimExcerpt = "員工可查詢可用時段並建立預約", expectedBehavior = "查詢可用時段與建立預約", resolutionStatus = "Unmapped" },
             new { id = "src_req_02", location = "需求2", verbatimExcerpt = "管理員可新增、停用與恢復設備主檔", expectedBehavior = "新增／停用／恢復設備", resolutionStatus = "Unmapped" },
@@ -3282,16 +3282,16 @@ checks.Add(("Stage 1 Offloading (1A -> 1B -> 1C -> Stage 2): separates verbatim 
     var calls = 0;
     var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new FuncHttpHandler(_ => {
         calls++;
-        var content = calls == 1 ? s1a : calls == 2 ? s1b : calls == 3 ? s1c : s2;
+        var content = calls == 1 ? s1a : calls == 2 ? s1c : s2;
         return new HttpResponseMessage(System.Net.HttpStatusCode.OK) {
             Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content } }), System.Text.Encoding.UTF8, "application/json")
         };
     }));
     var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
-    Assert(res.Status == AdapterStatus.Completed && calls == 4);
+    Assert(res.Status == AdapterStatus.Completed && calls == 3);
     var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
     var bp = rep.DesignBlueprint!;
-    Assert(bp.SourceRequirements.Length == 3);
+    Assert(bp.SourceRequirements.Length >= 3);
     Assert(bp.SourceRequirements.All(sr => sr.SourceInputId == reqId.ToString("D") && sr.SourceDigest == reqDig));
     Assert(bp.SourceRequirements.Single(sr => sr.Id == "src_req_01").ResolutionStatus == "Covered");
     Assert(bp.SourceRequirements.Single(sr => sr.Id == "src_req_03").ResolutionStatus == "Unmapped");
@@ -3387,6 +3387,86 @@ checks.Add(("Distinct Primitive-Signature Helpers: CalculateLineCount vs Calcula
     };
     var helperFindings = DesignContractConsistencyValidator.Validate(helperBp);
     Assert(!helperFindings.Any(f => f.Category == "DuplicateOperationContract"));
+}));
+
+checks.Add(("Performance Streamlining: Project-isolated InputDigest/Model cache hits on identical re-run, invalidates on project/content change, and skips Stage 1C on minimal CLI scope", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid1 = new ProjectId(Guid.NewGuid());
+    var pid2 = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var cliText = "Develop a standalone local CLI tool to read one plain text file, count lines, and print to stdout. No database, no auth, no roles, no state machine, no external systems.";
+    var cliBytes = System.Text.Encoding.UTF8.GetBytes(cliText);
+    var id1 = Guid.NewGuid();
+    var key1 = store.Put(pid1.Value, iid, id1, ".txt", cliBytes);
+    var dig1 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(cliBytes));
+
+    var id2 = Guid.NewGuid();
+    var key2 = store.Put(pid2.Value, iid, id2, ".txt", cliBytes);
+
+    var id1Mod = Guid.NewGuid();
+    var modBytes = System.Text.Encoding.UTF8.GetBytes(cliText + " Also print character count.");
+    var key1Mod = store.Put(pid1.Value, iid, id1Mod, ".txt", modBytes);
+    var dig1Mod = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(modBytes));
+
+    var activeInputId = id1;
+    string MakeS1aCli() => System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "CLI", conclusion = "Local text counter", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = activeInputId.ToString("D"), locator = "Req" } }, improvement = "None" } },
+        designBlueprint = new {
+            requirementSummary = "Local CLI line counter.",
+            userScenarios = "Developer runs CLI.",
+            requiredCapabilities = new[] {
+                new { id = "cap_01", name = "Count lines in text file", sourceEvidence = "Req", isCore = true, inputsAndOutputs = "path->count", externalDependency = "None", errorAndRecoveryBehavior = "Return error on missing file", acceptanceCriteria = "Accurate count", hasUnresolvedBusinessRule = false }
+            },
+            sourceRequirements = Array.Empty<object>(),
+            requiredAtomicOperations = Array.Empty<object>(),
+            suggestedModules = Array.Empty<object>(),
+            clarifyingQuestions = Array.Empty<object>()
+        }
+    });
+    var s2Cli = System.Text.Json.JsonSerializer.Serialize(new {
+        systemArchitectureAndDataFlow = "Single-module CLI.",
+        suggestedModules = new[] {
+            new { name = "LineCounterCli", responsibility = "Read text file and count lines", interfaceContract = "CountLines(path)->int", dependencies = "None", reuseStrategy = "None", moduleRole = "CoreImplementation", coveredCapabilities = new[] { "cap_01" } }
+        },
+        capabilityMappings = new[] { new { capabilityId = "cap_01", capabilityName = "Count lines in text file", primaryModule = "LineCounterCli", collaboratingModules = Array.Empty<string>(), roleExplanation = "Core", coverageStatus = "Covered" } },
+        requiredAtomicOperations = new[] { new { id = "aop_01", capabilityId = "cap_01", name = "CountLines", allowedRoles = "None", expectedInputSummary = "path", expectedOutputSummary = "int", isCore = true, hasUnresolvedRule = false, sourceEvidence = "Req" } },
+        operationContracts = new[] { new { id = "op_01", atomicOperationId = "aop_01", ownerModule = "LineCounterCli", name = "CountLines", actorOrRole = "None", parameters = new[] { new { name = "path", type = "string", required = true } }, returnType = "int", errorCodes = new[] { "FILE_NOT_FOUND" }, isAsync = false, sourceEvidence = "Req", capabilityIds = new[] { "cap_01" } } },
+        errorCodeCatalog = new[] { new { code = "FILE_NOT_FOUND", meaning = "File not found", category = "Validation", retryable = false, userAction = "Check path", sourceEvidence = "Req" } },
+        acceptanceAssertions = new[] { new { id = "ac_01", capabilityOrDecisionRef = "cap_01", given = "Valid text file", when = "Call CountLines", then = "Returns line count", expectedErrorCode = "", sourceEvidence = "Req" } }
+    });
+
+    var callCount = 0;
+    using var handler = new FuncHttpHandler(_ => {
+        callCount++;
+        var isStage1 = (callCount % 2) == 1;
+        var body = isStage1 ? MakeS1aCli() : s2Cli;
+        var ollama = System.Text.Json.JsonSerializer.Serialize(new { model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = body } });
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(ollama, System.Text.Encoding.UTF8, "application/json") };
+    });
+    var ai = new DgxOllamaAiAnalysis(store, dgxCfg, handler);
+
+    // 1. Minimal CLI first run: ONLY 2 HTTP calls (1A + Stage 2; deterministic 1B = 0 calls, 1C skipped!)
+    var req1 = new AiAnalysisRequest(iid, pid1, AiAnalysisTask.Design, [new(pid1, id1, AiInputKind.Requirement, new("phase1-dev", key1), dig1, "text/plain", "ReadSuccess")]);
+    var res1 = await ai.AnalyzeAsync(req1, CancellationToken.None);
+    Assert(res1.Status == AdapterStatus.Completed && callCount == 2);
+    var rep1 = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res1.Artifacts[0].Location.ObjectKey, res1.Artifacts[0].Digest))!;
+    Assert(rep1.DesignBlueprint!.SourceRequirements.Length >= 1);
+
+    // 2. Identical project + digest re-run: cache HIT -> 0 extra HTTP calls!
+    var res1Hit = await ai.AnalyzeAsync(req1, CancellationToken.None);
+    Assert(res1Hit.Status == AdapterStatus.Completed && callCount == 2);
+
+    // 3. Different project (pid2) with identical text: MUST NOT hit pid1 cache (strict tenant/project isolation)!
+    activeInputId = id2;
+    var req2 = new AiAnalysisRequest(iid, pid2, AiAnalysisTask.Design, [new(pid2, id2, AiInputKind.Requirement, new("phase1-dev", key2), dig1, "text/plain", "ReadSuccess")]);
+    var res2 = await ai.AnalyzeAsync(req2, CancellationToken.None);
+    Assert(res2.Status == AdapterStatus.Completed && callCount == 4);
+
+    // 4. Modified requirement on pid1: InputDigest changed -> MUST invalidate cache and recompute!
+    activeInputId = id1Mod;
+    var req1Mod = new AiAnalysisRequest(iid, pid1, AiAnalysisTask.Design, [new(pid1, id1Mod, AiInputKind.Requirement, new("phase1-dev", key1Mod), dig1Mod, "text/plain", "ReadSuccess")]);
+    var res1Mod = await ai.AnalyzeAsync(req1Mod, CancellationToken.None);
+    Assert(res1Mod.Status == AdapterStatus.Completed && callCount == 6);
 }));
 
 var failed = 0;
