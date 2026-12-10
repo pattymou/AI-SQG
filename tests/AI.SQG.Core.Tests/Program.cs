@@ -3210,6 +3210,185 @@ checks.Add(("Contract Blind-Spot Fix 6: minimal no-external CLI tool is NOT forc
     Assert(!findings.Any(f => f.Category is "OrchestratorAdapterCoupling" or "UndefinedDependency" or "MissingOperationErrorCodes"));
 }));
 
+checks.Add(("Stage 1 Offloading (1A -> 1B -> 1C -> Stage 2): separates verbatim SourceRequirements (with InputId/Digest) and AtomicOperations with explicit MappedSourceIds without compression", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqText = "開發企業內部設備管理與排程提醒系統：1. 員工可查詢可用時段並建立預約；2. 管理員可新增、停用與恢復設備主檔；3. 背景排程逾時自動提醒但不強制斷電。";
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes(reqText);
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+
+    var s1a = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "需求盤點", conclusion = "含預約、管理與排程", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求1-3" } }, improvement = "無" } },
+        designBlueprint = new {
+            requirementSummary = "設備管理與排程提醒系統。",
+            userScenarios = "員工與管理員。",
+            requiredCapabilities = new[] {
+                new { id = "cap_01", name = "設備預約", sourceEvidence = "需求1", isCore = true, inputsAndOutputs = "Req->Booking", externalDependency = "無", errorAndRecoveryBehavior = "衝突拒絕", acceptanceCriteria = "成功建立", hasUnresolvedBusinessRule = false },
+                new { id = "cap_02", name = "設備主檔維護", sourceEvidence = "需求2", isCore = true, inputsAndOutputs = "Cmd->Device", externalDependency = "無", errorAndRecoveryBehavior = "越權拒絕", acceptanceCriteria = "可新增停用", hasUnresolvedBusinessRule = false }
+            },
+            sourceRequirements = Array.Empty<object>(),
+            requiredAtomicOperations = Array.Empty<object>(),
+            suggestedModules = Array.Empty<object>(),
+            clarifyingQuestions = Array.Empty<object>()
+        }
+    });
+    var s1b = System.Text.Json.JsonSerializer.Serialize(new {
+        sourceRequirements = new[] {
+            new { id = "src_req_01", location = "需求1", verbatimExcerpt = "員工可查詢可用時段並建立預約", expectedBehavior = "查詢可用時段與建立預約", resolutionStatus = "Unmapped" },
+            new { id = "src_req_02", location = "需求2", verbatimExcerpt = "管理員可新增、停用與恢復設備主檔", expectedBehavior = "新增／停用／恢復設備", resolutionStatus = "Unmapped" },
+            new { id = "src_req_03", location = "需求3", verbatimExcerpt = "背景排程逾時自動提醒但不強制斷電", expectedBehavior = "排程逾時提醒", resolutionStatus = "Unmapped" }
+        }
+    });
+    var s1c = System.Text.Json.JsonSerializer.Serialize(new {
+        requiredAtomicOperations = new[] {
+            new { id = "aop_01", capabilityId = "cap_01", name = "建立預約", mappedSourceIds = new[] { "src_req_01" }, sourceLocation = "需求1", sourceEvidence = "員工可查詢可用時段並建立預約", triggerCondition = "使用者主動呼叫", allowedRoles = "Employee", expectedInputSummary = "Req", expectedOutputSummary = "BookingDto", isCore = true, hasUnresolvedRule = false },
+            new { id = "aop_02", capabilityId = "cap_02", name = "新增設備", mappedSourceIds = new[] { "src_req_02" }, sourceLocation = "需求2", sourceEvidence = "管理員可新增、停用與恢復設備主檔", triggerCondition = "管理者入口", allowedRoles = "Admin", expectedInputSummary = "Cmd", expectedOutputSummary = "DeviceDto", isCore = true, hasUnresolvedRule = false }
+        }
+    });
+    var s2 = System.Text.Json.JsonSerializer.Serialize(new {
+        systemArchitectureAndDataFlow = "分層架構。",
+        enumContracts = new[] { new { id = "enum_01", name = "UserRole", values = new[] { "Employee", "Admin" }, sourceEvidence = "需求1-2" } },
+        dtoContracts = new[] {
+            new { id = "dto_01", name = "BookingDto", fields = new[] { new { name = "Id", type = "Guid", required = true, constraints = "" } }, sourceEvidence = "需求1" },
+            new { id = "dto_02", name = "DeviceDto", fields = new[] { new { name = "Id", type = "Guid", required = true, constraints = "" } }, sourceEvidence = "需求2" }
+        },
+        errorCodeCatalog = new[] { new { code = "FORBIDDEN", meaning = "權限不足", category = "Security", retryable = false, recoveryAction = "拒絕", sourceEvidence = "需求2" } },
+        requiredAtomicOperations = new[] {
+            new { id = "aop_01", capabilityId = "cap_01", name = "建立預約", allowedRoles = "Employee", isCore = true, hasUnresolvedRule = false, sourceEvidence = "需求1" },
+            new { id = "aop_02", capabilityId = "cap_02", name = "新增設備", allowedRoles = "Admin", isCore = true, hasUnresolvedRule = false, sourceEvidence = "需求2" }
+        },
+        suggestedModules = new[] { new { name = "DeviceService", moduleRole = "CoreImplementation", responsibility = "預約與設備管理", interfaceContract = "CreateBooking / CreateDevice", sharedInterface = "", dependencies = "無", replaceability = "核心", externalTechnology = "無", coveredCapabilities = new[] { "設備預約", "設備主檔維護" }, splitRationale = "單一領域", reuseAssessment = "待查證", classification = "Internal" } },
+        capabilityMappings = new[] {
+            new { capabilityId = "cap_01", capabilityName = "設備預約", primaryModule = "DeviceService", collaboratingModules = Array.Empty<string>(), interfaceContract = "CreateBooking", acceptanceTest = "可建立", coverageStatus = "Covered", remediationProposal = "" },
+            new { capabilityId = "cap_02", capabilityName = "設備主檔維護", primaryModule = "DeviceService", collaboratingModules = Array.Empty<string>(), interfaceContract = "CreateDevice", acceptanceTest = "可新增", coverageStatus = "Covered", remediationProposal = "" }
+        },
+        operationContracts = new[] {
+            new { id = "op_01", atomicOperationId = "aop_01", ownerModule = "DeviceService", name = "CreateBooking", actorOrRole = "Employee", parameters = new[] { new { name = "id", type = "Guid", required = true } }, returnType = "Result<BookingDto>", errorCodes = new[] { "FORBIDDEN" }, idempotencyScope = "", isAsync = true, sourceEvidence = "需求1", capabilityIds = new[] { "cap_01" } },
+            new { id = "op_02", atomicOperationId = "aop_02", ownerModule = "DeviceService", name = "CreateDevice", actorOrRole = "Admin", parameters = new[] { new { name = "name", type = "String", required = true } }, returnType = "Result<DeviceDto>", errorCodes = new[] { "FORBIDDEN" }, idempotencyScope = "", isAsync = true, sourceEvidence = "需求2", capabilityIds = new[] { "cap_02" } }
+        },
+        acceptanceAssertions = new[] {
+            new { id = "ac_01", capabilityOrDecisionRef = "cap_01", given = "有效請求", when = "CreateBooking", then = "回傳 BookingDto", expectedErrorCode = "", sourceEvidence = "需求1" },
+            new { id = "ac_02", capabilityOrDecisionRef = "cap_02", given = "管理員", when = "CreateDevice", then = "回傳 DeviceDto", expectedErrorCode = "", sourceEvidence = "需求2" }
+        },
+        securityPermissionsAndErrors = "RBAC"
+    });
+
+    var calls = 0;
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new FuncHttpHandler(_ => {
+        calls++;
+        var content = calls == 1 ? s1a : calls == 2 ? s1b : calls == 3 ? s1c : s2;
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK) {
+            Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content } }), System.Text.Encoding.UTF8, "application/json")
+        };
+    }));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed && calls == 4);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var bp = rep.DesignBlueprint!;
+    Assert(bp.SourceRequirements.Length == 3);
+    Assert(bp.SourceRequirements.All(sr => sr.SourceInputId == reqId.ToString("D") && sr.SourceDigest == reqDig));
+    Assert(bp.SourceRequirements.Single(sr => sr.Id == "src_req_01").ResolutionStatus == "Covered");
+    Assert(bp.SourceRequirements.Single(sr => sr.Id == "src_req_03").ResolutionStatus == "Unmapped");
+    Assert(bp.Stage1AtomicOperations.Length == 2 && bp.Stage1AtomicOperations[0].MappedSourceIds.Contains("src_req_01"));
+}));
+
+checks.Add(("Controlled Duplicate Operation Consolidation: safely removes duplicate orphan op & updates Assertion refs, REJECTS deleting sole owner of distinct AtomicOp, and rolls back on regression", async () => {
+    await Task.CompletedTask;
+    var bp = new AiDesignBlueprint("設備主檔與預約管理", "員工與管理員", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "簡化", "分層",
+        [new AiSuggestedModule("AdminService", "主檔維護", "UpdateDevice", "無", "核心", "待查證", "Internal") { ModuleRole = "CoreImplementation" }],
+        "待查證", "RBAC", [], [], [])
+    {
+        RequiredCapabilities = [
+            new AiRequiredCapability("cap_01", "主檔維護", "需求1", true, "Cmd", "無", "失敗拒絕", "成功更新", false),
+            new AiRequiredCapability("cap_02", "月報匯出", "需求2", true, "Month", "無", "失敗拒絕", "成功匯出", false)
+        ],
+        EnumContracts = [new AiEnumContract("enum_01", "UserRole", ["Admin"], "需求1")],
+        DtoContracts = [
+            new AiDtoContract("dto_01", "DeviceDto", [new("Id", "Guid", true)], "需求1"),
+            new AiDtoContract("dto_02", "ReportDto", [new("Url", "String", true)], "需求2")
+        ],
+        ErrorCodeCatalog = [new AiErrorCodeSpec("FORBIDDEN", "權限不足", "Security", false, "拒絕", "需求1")],
+        RequiredAtomicOperations = [
+            new AiRequiredAtomicOperation("aop_01", "cap_01", "更新設備", "Admin", "Cmd", "DeviceDto", true, false, "需求1"),
+            new AiRequiredAtomicOperation("aop_02", "cap_02", "匯出月報", "Admin", "Month", "ReportDto", true, false, "需求2")
+        ],
+        OperationContracts = [
+            new AiOperationContract("op_01", "AdminService", "UpdateDeviceStatus", "Admin", [new("id", "Guid", true)], "Result<DeviceDto>", ["FORBIDDEN"], "", true, "需求1", ["cap_01"]),
+            new AiOperationContract("op_02", "AdminService", "UpdateDevice", "Admin", [new("id", "Guid", true)], "Result<DeviceDto>", ["FORBIDDEN"], "", true, "aop_01", ["cap_01"]) { AtomicOperationId = "aop_01" },
+            new AiOperationContract("op_03", "AdminService", "ExportReport", "Admin", [new("month", "String", true)], "Result<ReportDto>", ["FORBIDDEN"], "", true, "aop_02", ["cap_02"]) { AtomicOperationId = "aop_02" }
+        ],
+        AcceptanceAssertions = [
+            new AiAcceptanceAssertionSpec("ac_01", "op_01", "Admin 權限", "呼叫 UpdateDeviceStatus", "更新成功", "", "需求1"),
+            new AiAcceptanceAssertionSpec("ac_02", "cap_02", "Admin 權限", "呼叫 ExportReport", "回傳 ReportDto", "", "需求2")
+        ]
+    };
+
+    var consRes = DesignContractConsistencyValidator.ApplyControlledOperationConsolidations(bp, [
+        new AiOperationConsolidationPatch("op_01", "op_02", "op_01 為重複孤兒契約，已由綁定 aop_01 之 op_02 完整承接"),
+        new AiOperationConsolidationPatch("op_03", "op_02", "錯誤嘗試刪除唯一承接者")
+    ]);
+    Assert(consRes.AnyApplied);
+    Assert(consRes.Operations.Length == 2);
+    Assert(!consRes.Operations.Any(o => o.Id == "op_01"));
+    Assert(consRes.Operations.Any(o => o.Id == "op_02" && o.AtomicOperationId == "aop_01"));
+    Assert(consRes.Operations.Any(o => o.Id == "op_03" && o.AtomicOperationId == "aop_02"));
+    Assert(consRes.Assertions.Single(a => a.Id == "ac_01").CapabilityOrDecisionRef == "op_02");
+    Assert(consRes.AppliedSummaries.Length == 1 && consRes.RejectedSummaries.Length == 1);
+}));
+
+checks.Add(("Canonical Enum Type Reference in DataModel: Enum(TaskStatus) referencing canonical EnumContract name does NOT trigger false EnumDefinitionDrift", async () => {
+    await Task.CompletedTask;
+    var bp = new AiDesignBlueprint("任務派送系統", "操作員", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "簡化", "分層",
+        [new AiSuggestedModule("TaskService", "任務管理", "Dispatch()", "無", "核心", "待查證", "Internal") { ModuleRole = "CoreImplementation" }],
+        "待查證", "RBAC", [], [], [])
+    {
+        EnumContracts = [
+            new AiEnumContract("enum_01", "TaskStatus", ["Pending", "Active", "Completed", "Cancelled"], "需求1"),
+            new AiEnumContract("enum_02", "UserRole", ["Operator", "Supervisor"], "需求1")
+        ],
+        CoreDataModels = [
+            new AiDataModelSpec("Task", "Id: Guid, Status: Enum(TaskStatus)", "獨立", "Id 唯一"),
+            new AiDataModelSpec("User", "Id: Guid, Role: Enum(UserRole)", "獨立", "Id 唯一")
+        ],
+        DtoContracts = [new AiDtoContract("dto_01", "TaskDto", [new("Id", "Guid", true), new("Status", "TaskStatus", true)], "需求1")],
+        ErrorCodeCatalog = [new AiErrorCodeSpec("FORBIDDEN", "權限不足", "Security", false, "拒絕", "需求1")],
+        OperationContracts = [new AiOperationContract("op_01", "TaskService", "Dispatch", "Operator", [new("id", "Guid", true)], "Result<TaskDto>", ["FORBIDDEN"], "", true, "需求1", ["cap_01"])]
+    };
+    var findings = DesignContractConsistencyValidator.Validate(bp);
+    Assert(!findings.Any(f => f.Category == "EnumDefinitionDrift"));
+}));
+
+checks.Add(("Distinct Primitive-Signature Helpers: CalculateLineCount vs CalculateWordCount MUST NOT trigger false DuplicateOperationContract", async () => {
+    await Task.CompletedTask;
+    var helperBp = new AiDesignBlueprint("CLI text counter", "Developer", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "Simple", "Layered",
+        [new AiSuggestedModule("CliCounter", "Count lines and words", "CalculateLineCount()", "None", "Core", "Local", "Internal") { ModuleRole = "CoreImplementation" }],
+        "Local", "None", [], [], [])
+    {
+        RequiredCapabilities = [new AiRequiredCapability("cap_01", "Count text metrics", "Req", true, "path->counts", "None", "Error on missing file", "Exact counts", false)],
+        RequiredAtomicOperations =
+        [
+            new AiRequiredAtomicOperation("aop_01", "cap_01", "CalculateLineCount", "None", "string", "int", true, false, "Req"),
+            new AiRequiredAtomicOperation("aop_02", "cap_01", "CalculateWordCount", "None", "string", "int", true, false, "Req")
+        ],
+        OperationContracts =
+        [
+            new AiOperationContract("op_01", "CliCounter", "CalculateLineCount", "", [new("text", "string", true)], "int", ["IO_ERROR"], "", false, "Req", ["cap_01"]),
+            new AiOperationContract("op_02", "CliCounter", "CalculateWordCount", "", [new("text", "string", true)], "int", ["IO_ERROR"], "", false, "Req", ["cap_01"])
+        ]
+    };
+    var helperFindings = DesignContractConsistencyValidator.Validate(helperBp);
+    Assert(!helperFindings.Any(f => f.Category == "DuplicateOperationContract"));
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {

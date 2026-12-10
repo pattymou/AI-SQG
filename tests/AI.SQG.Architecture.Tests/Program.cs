@@ -37,7 +37,7 @@ List<string> Inspect(string basePath)
         var doc = XDocument.Load(path);
         if (doc.Descendants().Any(e => e.Name.LocalName is "Reference" or "FrameworkReference" || e.Name.LocalName=="PackageReference" && !(
             (key=="src/Adapters/Disabled/AI.SQG.Adapters.Disabled.csproj" && (string?)e.Attribute("Include")=="PdfPig" && (string?)e.Attribute("Version")=="[0.1.16]") ||
-            (key=="src/AI.SQG.Host/AI.SQG.Host.csproj" && (string?)e.Attribute("Include")=="Microsoft.AspNetCore.Authentication.OpenIdConnect" && (string?)e.Attribute("Version")=="[10.0.15]"))))
+            (key=="src/AI.SQG.Host/AI.SQG.Host.csproj" && (((string?)e.Attribute("Include")=="Microsoft.AspNetCore.Authentication.OpenIdConnect" && (string?)e.Attribute("Version")=="[10.0.16]") || ((string?)e.Attribute("Include")=="Microsoft.Bcl.Cryptography" && (string?)e.Attribute("Version")=="[10.0.16]"))))))
             errors.Add("Unapproved package/assembly/framework reference: " + key);
         var actual = doc.Descendants("ProjectReference").Select(e =>
             Path.GetRelativePath(basePath, Path.GetFullPath(Path.Combine(Path.GetDirectoryName(path)!, (string?)e.Attribute("Include") ?? ""))).Replace('\\', '/')).ToArray();
@@ -49,7 +49,7 @@ List<string> Inspect(string basePath)
 var violations = Inspect(root);
 foreach (var violation in violations) Console.WriteLine("FAIL " + violation);
 if (violations.Count > 0) return 1;
-Console.WriteLine($"PASS Exact dependency graph: {allowed.Count} projects; only pinned PdfPig 0.1.16 in local document Adapter and pinned Microsoft.AspNetCore.Authentication.OpenIdConnect 10.0.15 in Host; no other packages or direct assembly references.");
+Console.WriteLine($"PASS Exact dependency graph: {allowed.Count} projects; only pinned PdfPig 0.1.16 in local document Adapter and pinned Microsoft.AspNetCore.Authentication.OpenIdConnect 10.0.16 and Microsoft.Bcl.Cryptography 10.0.16 in Host; no other packages or direct assembly references.");
 // Negative fixtures contain only csproj text. No external project is loaded or executed.
 var fixture = Path.Combine(Path.GetTempPath(), "ai-sqg-architecture-" + Guid.NewGuid().ToString("N"));
 try

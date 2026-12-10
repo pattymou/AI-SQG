@@ -261,6 +261,19 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             if (request.Task == AiAnalysisTask.Design && blueprint is not null &&
                 blueprint.RequiredCapabilities.Length > 0 && blueprint.SuggestedModules.Length == 0)
             {
+                // Stage 1 Offloading (Internal Sub-Calls 1B & 1C):
+                // When Stage 1A focused on understanding & capabilities without emitting compressed sourceRequirements/requiredAtomicOperations,
+                // run dedicated bounded sub-calls: 1B (verbatim source inventory with ID/Digest) -> 1C (atomic operation mapping from 1B).
+                var confirmedForS1 = ExtractConcreteAnsweredQuestions(request, store);
+                var rawReqTextForS1 = ExtractPrimaryRequirementText(request, store);
+                var shouldOffloadStage1 = blueprint.SourceRequirements.Length == 0 &&
+                                          blueprint.RequiredAtomicOperations.Length == 0 &&
+                                          (rawReqTextForS1.Trim().Length >= 60 || blueprint.Flowchart.HasVisualInput || confirmedForS1.Count > 0);
+                if (shouldOffloadStage1)
+                {
+                    blueprint = await RunStage1SourceAndOperationOffloadAsync(request, rawReqTextForS1, blueprint, confirmedForS1, config.TextModel, bearerToken, cancellationToken);
+                }
+
                 var (stage2Bp, stage2Err) = await RunArchitectureStage2Async(request, userPrompt, blueprint, cancellationToken);
                 if (stage2Err is not null || stage2Bp is null)
                 {
@@ -689,33 +702,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                       "hasUnresolvedBusinessRule": false
                     }
                   ],
-                  "sourceRequirements": [
-                    {
-                      "id": "src_req_01",
-                      "location": "原始需求條目編號／流程圖節點名稱／已確認決策鍵（如 ai:xxx）／附件章節",
-                      "verbatimExcerpt": "直接引述自原始輸入之可核對原文片段（禁止改寫成原文不存在的詞彙）",
-                      "expectedBehavior": "該來源要求的具體行為、條件、狀態變化或異常處置",
-                      "mappedCapabilityIds": ["cap_01"],
-                      "mappedAtomicOperationIds": ["aop_01"],
-                      "resolutionStatus": "Covered|PendingConfirmation|Unmapped|NotApplicable"
-                    }
-                  ],
-                  "requiredAtomicOperations": [
-                    {
-                      "id": "aop_01",
-                      "capabilityId": "cap_01",
-                      "name": "逐一從 sourceRequirements（原始需求、流程圖分支／恢復路徑、已確認決策與附件）拆解的具體原子操作。請系統性核對四大易漏觸發類型：(1) 管理者／維護條目括弧內每個明確提及的獨立動作（如新增／修改／停用／恢復／改派他人紀錄皆須分開列出，不可籠統合併為單一維護）；(2) 背景排程與時間驅動觸發（如逾時自動取消、違規累計、寬限期提醒、定時批次）；(3) 人工例外處置與狀態恢復分支（如人工確認後分別執行的強制終止、延時、強制解鎖或覆核）；(4) 流程圖異常／回退與跨條件分流動作。嚴禁依通用 CRUD 模板補造原來源未提及的操作；若原需求明確無權限／無資料庫／無狀態機／無外部系統，絕不可補造 RBAC、DB 或 Adapter 操作！",
-                      "sourceLocation": "原始需求段落編號／流程圖節點名稱／已確認決策鍵（如 ai:xxx）／附件章節",
-                      "sourceEvidence": "直接引述自原始需求／已確認決策之可核對原文（須與原文相符）",
-                      "triggerCondition": "觸發條件（使用者主動呼叫／管理者入口／背景排程／人工例外確認／異常恢復事件）",
-                      "allowedRoles": "允許角色（僅需求有權限區分時填寫；無權限單機工具填「無」）",
-                      "expectedInputSummary": "預期輸入摘要",
-                      "expectedOutputSummary": "預期輸出／狀態變化結果",
-                      "isCore": true,
-                      "hasUnresolvedRule": false,
-                      "unresolvedBusinessCondition": "若規則尚待確認請簡述待決條件，否則空字串"
-                    }
-                  ],
+                  "sourceRequirements": [],
+                  "requiredAtomicOperations": [],
                   "proposedWorkflowAndSimplification": "建議業務流程與操作簡化方案（精煉）",
                   "systemArchitectureAndDataFlow": "第一階段系統概觀（第二階段將補齊完整模組分層與介面資料流）",
                   "suggestedModules": [],
@@ -2262,7 +2250,10 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 UnresolvedBusinessCondition = Truncate(GetStr(item, "unresolvedBusinessCondition") ?? "", 240),
                 Stage1Origin = stage1Orig,
                 Disposition = Truncate(GetStr(item, "disposition") ?? "Retained", 60),
-                DispositionReason = Truncate(GetStr(item, "dispositionReason") ?? "", 240)
+                DispositionReason = Truncate(GetStr(item, "dispositionReason") ?? "", 240),
+                SourceInputId = Truncate(GetStr(item, "sourceInputId") ?? "", 64),
+                SourceDigest = Truncate(GetStr(item, "sourceDigest") ?? "", 80),
+                MappedSourceIds = GetStrArray(item, "mappedSourceIds", "sourceIds")
             });
         }
         return list.ToArray();
@@ -2471,6 +2462,267 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 string.IsNullOrWhiteSpace(rem) ? null : Truncate(rem.Trim(), 600)));
         }
         return list.ToArray();
+    }
+
+    private static string ExtractPrimaryRequirementText(AiAnalysisRequest request, IArtifactStore store)
+    {
+        var sb = new StringBuilder();
+        foreach (var inp in request.Inputs.Where(i => i.Kind is AiInputKind.Requirement or AiInputKind.DocumentText && i.ReadStatus == "ReadSuccess"))
+        {
+            try
+            {
+                var bytes = store.Read(inp.Location.ObjectKey, inp.ContentDigest);
+                var text = Encoding.UTF8.GetString(bytes);
+                if (text.Contains("ai-quality-gate-input/1.0", StringComparison.OrdinalIgnoreCase)) continue;
+                if (text.Length > 8000) text = text[..8000];
+                sb.AppendLine(text);
+            }
+            catch { }
+        }
+        return sb.ToString().Trim();
+    }
+
+    // Stage 1 Internal Offloading (Sub-Call 1B: Source Inventory -> Sub-Call 1C: Atomic Operation Mapping).
+    // Prevents local 27B model from compressing detailed operations when sharing a single JSON budget with general analysis.
+    // Authoritative SourceInputId / SourceVersion / SourceDigest are stamped deterministically by C# (never wasted as LLM tokens).
+    private async Task<AiDesignBlueprint> RunStage1SourceAndOperationOffloadAsync(
+        AiAnalysisRequest request,
+        string rawRequirementText,
+        AiDesignBlueprint stage1A,
+        List<(string Key, string Question, string Answer)> confirmedAnswers,
+        string textModel,
+        string? bearerToken,
+        CancellationToken cancellationToken)
+    {
+        var reqInput = request.Inputs.FirstOrDefault(i => i.Kind == AiInputKind.Requirement && i.ReadStatus == "ReadSuccess")
+                       ?? request.Inputs.FirstOrDefault(i => i.ReadStatus == "ReadSuccess")
+                       ?? request.Inputs[0];
+        var flowInput = request.Inputs.FirstOrDefault(i => i.Kind == AiInputKind.Image && i.ReadStatus == "ReadSuccess");
+        var defaultInputId = reqInput.Id.ToString("D");
+        var defaultDigest = reqInput.ContentDigest;
+        var flowInputId = flowInput?.Id.ToString("D") ?? defaultInputId;
+        var flowDigest = flowInput?.ContentDigest ?? defaultDigest;
+        var jsonOpt = new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+        // --- Sub-Call 1B: Dedicated Lean Source Requirement Inventory (verbatim, zero compression!) ---
+        const string s1bSys = """
+            你是需求來源逐條盤點稽核員（Stage 1B）。只負責從「原始需求、流程圖節點與已確認業務決策」逐項列出每一條具體的行為要求、條件、分支、背景排程、管理者入口、人工例外處置與異常恢復規則。
+            嚴格規範：
+            1. 不可壓縮合併成大章節標題！若一句話括弧內包含多個獨立動作（例如新增／停用／恢復、修改或取消、斷電或延時），必須逐條拆開獨立列出。
+            2. `verbatimExcerpt` 簡短引述原文關鍵片段（15～40 字內），嚴禁改寫成原文不存在的詞彙。
+            3. 每個已確認業務決策（confirmedDecisions）中的每項具體規則、數值門檻、排程觸發、安全禁止條件與人工處置分支皆須獨立列出。
+            4. 不可憑空臆造原來源未提及之通用 CRUD。
+            請輸出嚴格單一 JSON 物件：
+            {
+              "sourceRequirements": [
+                {
+                  "id": "src_req_01",
+                  "sourceKind": "Requirement|Flowchart|ConfirmedDecision",
+                  "location": "條目編號／流程節點／決策鍵（如 ai:xxx）",
+                  "verbatimExcerpt": "原文短引述",
+                  "expectedBehavior": "具體行為、角色、條件或異常處置（1句）",
+                  "resolutionStatus": "Unmapped|PendingConfirmation|NotApplicable"
+                }
+              ]
+            }
+            """;
+
+        var s1bUser = JsonSerializer.Serialize(new
+        {
+            requirementText = rawRequirementText.Length > 10000 ? rawRequirementText[..10000] : rawRequirementText,
+            flowchart = stage1A.Flowchart.HasVisualInput
+                ? new { nodes = stage1A.Flowchart.Nodes, branches = stage1A.Flowchart.DecisionBranches, recovery = stage1A.Flowchart.RecoveryAndLoopPaths }
+                : null,
+            confirmedDecisions = confirmedAnswers.Select(a => new { key = a.Key, answer = a.Answer })
+        }, jsonOpt);
+
+        AiSourceRequirementItem[] sourceItems = [];
+        try
+        {
+            var payload1B = new Dictionary<string, object?>
+            {
+                ["model"] = textModel,
+                ["stream"] = false,
+                ["think"] = false,
+                ["format"] = "json",
+                ["options"] = new Dictionary<string, object> { ["temperature"] = 0, ["num_predict"] = 8192 },
+                ["messages"] = new object[]
+                {
+                    new Dictionary<string, object?> { ["role"] = "system", ["content"] = s1bSys },
+                    new Dictionary<string, object?> { ["role"] = "user", ["content"] = $"請逐條盤點下列原始來源的所有具體行為、排程、管理者入口與異常處置：\n{s1bUser}" }
+                }
+            };
+            using var req1B = new HttpRequestMessage(HttpMethod.Post, $"{config.Endpoint}/api/chat")
+            {
+                Content = new StringContent(JsonSerializer.Serialize(payload1B), Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrEmpty(bearerToken))
+                req1B.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+            using var resp1B = await http.SendAsync(req1B, cancellationToken);
+            if (resp1B.IsSuccessStatusCode)
+            {
+                var body1B = await resp1B.Content.ReadAsStringAsync(cancellationToken);
+                using var outer1B = JsonDocument.Parse(body1B);
+                var content1B = outer1B.RootElement.TryGetProperty("message", out var m1b) && m1b.TryGetProperty("content", out var c1b) && c1b.ValueKind == JsonValueKind.String
+                    ? c1b.GetString() ?? "" : "";
+                if (!string.IsNullOrWhiteSpace(content1B))
+                {
+                    using var doc1B = JsonDocument.Parse(StripJsonFence(content1B));
+                    var kindById = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    if (TryGetPropCI(doc1B.RootElement, "sourceRequirements", out var arr1B) && arr1B.ValueKind == JsonValueKind.Array)
+                    {
+                        var idx = 0;
+                        foreach (var el in arr1B.EnumerateArray().Take(64))
+                        {
+                            idx++;
+                            if (el.ValueKind != JsonValueKind.Object) continue;
+                            var idKey = (GetStr(el, "id") ?? $"src_req_{idx:00}").Trim();
+                            kindById[idKey] = (GetStr(el, "sourceKind") ?? "Requirement").Trim();
+                        }
+                    }
+                    sourceItems = ParseSourceRequirements(doc1B.RootElement)
+                        .Select(si =>
+                        {
+                            var sk = kindById.TryGetValue(si.Id, out var k) ? k : "Requirement";
+                            var isFlow = sk.Equals("Flowchart", StringComparison.OrdinalIgnoreCase) || si.Location.Contains("流程圖", StringComparison.OrdinalIgnoreCase);
+                            var isDec = sk.Equals("ConfirmedDecision", StringComparison.OrdinalIgnoreCase) || si.Location.Contains("ai:", StringComparison.OrdinalIgnoreCase);
+                            var stampedId = !string.IsNullOrWhiteSpace(si.SourceInputId)
+                                ? si.SourceInputId
+                                : (isFlow ? flowInputId : (isDec ? $"decision:{si.Location}" : defaultInputId));
+                            var stampedDigest = !string.IsNullOrWhiteSpace(si.SourceDigest)
+                                ? si.SourceDigest
+                                : (isFlow ? flowDigest : defaultDigest);
+                            return si with
+                            {
+                                SourceInputId = Truncate(stampedId, 64),
+                                SourceVersion = string.IsNullOrWhiteSpace(si.SourceVersion) ? "1" : si.SourceVersion,
+                                SourceDigest = stampedDigest
+                            };
+                        })
+                        .ToArray();
+                }
+            }
+        }
+        catch { /* Fail-safe: proceed with empty sourceItems so downstream Quality Gate surfaces unverified/incomplete honestly */ }
+
+        if (sourceItems.Length == 0)
+            return stage1A;
+
+        // --- Sub-Call 1C: Dedicated Atomic Operation Mapping from 1B's Source Inventory ---
+        var scopeProfile = DesignContractConsistencyValidator.DetectArchitecturalScopeProfile(rawRequirementText, stage1A, confirmedAnswers);
+        const string s1cSys = """
+            你是必要原子操作拆解專家（Stage 1C）。請嚴格依據已盤點的 `sourceRequirements`（逐條原始來源紀錄）與 `requiredCapabilities`，產出完整的 `requiredAtomicOperations` 清單。
+            嚴格規範：
+            1. 每一條屬於實作行為的 `sourceRequirements`（含使用者動作、管理者新增／修改／停用／恢復／改派、背景排程逾時、人工例外確認分支與失敗恢復）皆須被至少一項 `requiredAtomicOperations` 明確承接，並於 `mappedSourceIds` 精確列出其承接的所有 `src_req_XX`。
+            2. 允許一個原子操作承接多條緊密相關的來源項目（例如同一流程步驟的檢核條件、欄位驗證與狀態更新），但必須在 `mappedSourceIds` 逐一列出並證明覆蓋關係；獨立角色入口、獨立背景排程與獨立人工確認分支（例如強制斷電 vs 延時）必須拆成獨立原子操作。
+            3. 嚴禁臆造 `sourceRequirements` 未提及的通用 CRUD；遵守 `architecturalScopeProfile`（若無權限／無資料庫／無狀態機／無外部系統，絕不可補造 RBAC、DB 或 Adapter 操作）。
+            4. 每個欄位請保持精煉（1 句以內），輸出完整合法 JSON。
+            請輸出嚴格單一 JSON 物件：
+            {
+              "requiredAtomicOperations": [
+                {
+                  "id": "aop_01",
+                  "capabilityId": "cap_01",
+                  "name": "具體原子操作名稱",
+                  "mappedSourceIds": ["src_req_01", "src_req_02"],
+                  "sourceLocation": "來源位置",
+                  "sourceEvidence": "對應原始短引述",
+                  "triggerCondition": "使用者主動呼叫|管理者入口|背景排程|人工例外確認|異常恢復",
+                  "allowedRoles": "允許角色（無權限填「無」）",
+                  "expectedInputSummary": "預期輸入",
+                  "expectedOutputSummary": "預期輸出／狀態變化",
+                  "isCore": true,
+                  "hasUnresolvedRule": false,
+                  "unresolvedBusinessCondition": ""
+                }
+              ]
+            }
+            """;
+
+        var s1cUser = JsonSerializer.Serialize(new
+        {
+            architecturalScopeProfile = scopeProfile,
+            requiredCapabilities = stage1A.RequiredCapabilities.Select(c => new { c.Id, c.Name, c.IsCore }),
+            sourceRequirements = sourceItems.Select(s => new { s.Id, s.Location, s.VerbatimExcerpt, s.ExpectedBehavior, s.ResolutionStatus })
+        }, jsonOpt);
+
+        AiRequiredAtomicOperation[] mappedAops = [];
+        try
+        {
+            var payload1C = new Dictionary<string, object?>
+            {
+                ["model"] = textModel,
+                ["stream"] = false,
+                ["think"] = false,
+                ["format"] = "json",
+                ["options"] = new Dictionary<string, object> { ["temperature"] = 0, ["num_predict"] = 8192 },
+                ["messages"] = new object[]
+                {
+                    new Dictionary<string, object?> { ["role"] = "system", ["content"] = s1cSys },
+                    new Dictionary<string, object?> { ["role"] = "user", ["content"] = $"請依據以下已盤點之 sourceRequirements 完整拆解所有必要原子操作並建立 mappedSourceIds 覆蓋對照：\n{s1cUser}" }
+                }
+            };
+            using var req1C = new HttpRequestMessage(HttpMethod.Post, $"{config.Endpoint}/api/chat")
+            {
+                Content = new StringContent(JsonSerializer.Serialize(payload1C), Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrEmpty(bearerToken))
+                req1C.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+            using var resp1C = await http.SendAsync(req1C, cancellationToken);
+            if (resp1C.IsSuccessStatusCode)
+            {
+                var body1C = await resp1C.Content.ReadAsStringAsync(cancellationToken);
+                using var outer1C = JsonDocument.Parse(body1C);
+                var content1C = outer1C.RootElement.TryGetProperty("message", out var m1c) && m1c.TryGetProperty("content", out var c1c) && c1c.ValueKind == JsonValueKind.String
+                    ? c1c.GetString() ?? "" : "";
+                if (!string.IsNullOrWhiteSpace(content1C))
+                {
+                    using var doc1C = JsonDocument.Parse(StripJsonFence(content1C));
+                    var srcById = sourceItems.ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
+                    mappedAops = ParseRequiredAtomicOperations(doc1C.RootElement, isStage1: true)
+                        .Select(aop =>
+                        {
+                            var validSrcIds = aop.MappedSourceIds.Where(id => srcById.ContainsKey(id)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                            var firstSrc = validSrcIds.Length > 0 ? srcById[validSrcIds[0]] : null;
+                            return aop with
+                            {
+                                Stage1Origin = true,
+                                MappedSourceIds = validSrcIds,
+                                SourceInputId = !string.IsNullOrWhiteSpace(aop.SourceInputId) ? aop.SourceInputId : (firstSrc?.SourceInputId ?? defaultInputId),
+                                SourceDigest = !string.IsNullOrWhiteSpace(aop.SourceDigest) ? aop.SourceDigest : (firstSrc?.SourceDigest ?? defaultDigest),
+                                SourceLocation = !string.IsNullOrWhiteSpace(aop.SourceLocation) ? aop.SourceLocation : (firstSrc?.Location ?? ""),
+                                SourceEvidence = !string.IsNullOrWhiteSpace(aop.SourceEvidence) ? aop.SourceEvidence : (firstSrc?.VerbatimExcerpt ?? "")
+                            };
+                        })
+                        .ToArray();
+                }
+            }
+        }
+        catch { }
+
+        // Deterministic back-link: NEVER drop or rewrite any 1B sourceRequirement; compute exact MappedAtomicOperationIds & ResolutionStatus!
+        var reconciledSourceItems = sourceItems.Select(si =>
+        {
+            var owners = mappedAops.Where(a => a.MappedSourceIds.Any(id => id.Equals(si.Id, StringComparison.OrdinalIgnoreCase))).ToArray();
+            var ownerIds = owners.Select(a => a.Id).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var ownerCaps = owners.Select(a => a.CapabilityId).Where(c => !string.IsNullOrWhiteSpace(c)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var status = si.ResolutionStatus is "PendingConfirmation" or "NotApplicable"
+                ? si.ResolutionStatus
+                : (ownerIds.Length > 0 ? "Covered" : "Unmapped");
+            return si with
+            {
+                MappedAtomicOperationIds = ownerIds,
+                MappedCapabilityIds = ownerCaps.Length > 0 ? ownerCaps : si.MappedCapabilityIds,
+                ResolutionStatus = status
+            };
+        }).ToArray();
+
+        return stage1A with
+        {
+            SourceRequirements = reconciledSourceItems,
+            Stage1AtomicOperations = mappedAops,
+            RequiredAtomicOperations = mappedAops
+        };
     }
 
     private async Task<(AiDesignBlueprint? Blueprint, string? ErrorMessage)> RunArchitectureStage2Async(
@@ -2896,6 +3148,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
               "businessInvariants": [],
               "acceptanceAssertions": [],
               "moduleDependencyPatches": [{ "moduleName": "Orchestrator名稱", "dependencies": "修正後單向相依清單（僅依賴抽象介面）" }],
+              "operationContractConsolidations": [{ "removeOperationId": "要安全移除之重複操作 ID（如 op_06）", "mergeIntoOperationId": "保留承接之權威操作 ID（如 op_08）", "reason": "移除重複或孤兒契約並保留唯一有效承接者之理由" }],
               "securityPermissionsAndErrorsPatch": "",
               "resolvedOpenRisksToRemove": []
             }
@@ -3193,11 +3446,44 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 OpenQuestionsAndRisks = finalOpenRisks
             };
 
+            // Controlled Safe Removal / Merge of Duplicate OperationContracts (strict ID match, sole-owner guard & atomic rollback!)
+            var consolidationNotes = new List<string>();
+            if (TryGetPropCI(root, "operationContractConsolidations", out var consEl) && consEl.ValueKind == JsonValueKind.Array)
+            {
+                var consPatches = new List<AiOperationConsolidationPatch>();
+                foreach (var item in consEl.EnumerateArray().Take(12))
+                {
+                    if (item.ValueKind != JsonValueKind.Object) continue;
+                    var remId = (GetStr(item, "removeOperationId", "removeId") ?? "").Trim();
+                    var keepId = (GetStr(item, "mergeIntoOperationId", "targetOperationId", "keepId") ?? "").Trim();
+                    var rsn = (GetStr(item, "reason", "rationale") ?? "").Trim();
+                    if (!string.IsNullOrWhiteSpace(remId) && !string.IsNullOrWhiteSpace(keepId))
+                        consPatches.Add(new AiOperationConsolidationPatch(remId, keepId, rsn));
+                }
+                if (consPatches.Count > 0)
+                {
+                    var consRes = DesignContractConsistencyValidator.ApplyControlledOperationConsolidations(repairedBp, consPatches, confirmedAnswers, requirementText);
+                    if (consRes.AnyApplied)
+                    {
+                        repairedBp = repairedBp with
+                        {
+                            OperationContracts = consRes.Operations,
+                            AcceptanceAssertions = consRes.Assertions
+                        };
+                        repairedSections.Add("operationContractConsolidations");
+                    }
+                    consolidationNotes.AddRange(consRes.AppliedSummaries);
+                    consolidationNotes.AddRange(consRes.RejectedSummaries);
+                }
+            }
+
             var (postFindings, postCoverage) = DesignContractConsistencyValidator.ValidateWithCoverage(repairedBp, confirmedDecisions: confirmedAnswers, requirementText: requirementText);
             var resolvedCount = Math.Max(0, blockingFindings.Length - postFindings.Count(f => f.IsBlocking));
             var rawRepairSummary = GetStr(root, "summary") ?? $"完成第 {passNumber} 輪契約增量修補，解決 {resolvedCount} 項阻擋問題。";
             if (rejectedOverEngineered.Count > 0)
                 rawRepairSummary += $"（已拒絕未經來源支持之過度設計補丁：{string.Join("、", rejectedOverEngineered.Distinct())}）";
+            if (consolidationNotes.Count > 0)
+                rawRepairSummary += $"｜重複契約處置：{string.Join("；", consolidationNotes.Take(3))}";
             var repairRecord = new AiContractRepairRecord(
                 passNumber,
                 blockingFindings.Select(f => f.Id).ToArray(),

@@ -32,7 +32,22 @@ public sealed record AiRequiredAtomicOperation(
     public bool Stage1Origin { get; init; } = false;
     public string Disposition { get; init; } = "Retained"; // Retained | MergedInto:<id> | Excluded | AddedByStage2
     public string DispositionReason { get; init; } = "";
+    public string SourceInputId { get; init; } = "";
+    public string SourceDigest { get; init; } = "";
+    public string[] MappedSourceIds { get; init; } = [];
 }
+
+public sealed record AiOperationConsolidationPatch(
+    string RemoveOperationId,
+    string MergeIntoOperationId,
+    string Reason);
+
+public sealed record AiOperationConsolidationResult(
+    AiOperationContract[] Operations,
+    AiAcceptanceAssertionSpec[] Assertions,
+    string[] AppliedSummaries,
+    string[] RejectedSummaries,
+    bool AnyApplied);
 
 public sealed record AiMissingSourceItem(
     string Id,
@@ -430,6 +445,132 @@ public static class DesignContractConsistencyValidator
         if (scope.RequiresAuthOrRoles) return false;
         var n = (d.Name ?? "").Trim();
         return Regex.IsMatch(n, @"(?:ActorContext|UserContext|AuthContext|RoleDto|PermissionDto|LoginRequest|TokenDto)", RegexOptions.IgnoreCase);
+    }
+
+    public static AiOperationConsolidationResult ApplyControlledOperationConsolidations(
+        AiDesignBlueprint bp,
+        IReadOnlyList<AiOperationConsolidationPatch> patches,
+        IReadOnlyList<(string Key, string QuestionText, string Answer)>? confirmedDecisions = null,
+        string? requirementText = null)
+    {
+        if (patches is null || patches.Count == 0 || bp.OperationContracts.Length <= 1)
+            return new AiOperationConsolidationResult(bp.OperationContracts, bp.AcceptanceAssertions, [], [], false);
+
+        var currentOps = bp.OperationContracts.ToList();
+        var currentAssertions = bp.AcceptanceAssertions.ToList();
+        var applied = new List<string>();
+        var rejected = new List<string>();
+
+        var coreAops = bp.RequiredAtomicOperations.Where(a => a.IsCore && !a.HasUnresolvedRule && !IsMergedOrExcluded(a)).ToArray();
+        var baselineCoveredAops = coreAops
+            .Where(a => FindMatchingOperationContract(a, currentOps) is not null)
+            .Select(a => a.Id)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var patch in patches.Take(12))
+        {
+            var remId = (patch.RemoveOperationId ?? "").Trim();
+            var keepId = (patch.MergeIntoOperationId ?? "").Trim();
+            var reason = (patch.Reason ?? "").Trim();
+
+            // 1. Exact ID validation
+            if (string.IsNullOrWhiteSpace(remId) || string.IsNullOrWhiteSpace(keepId) || remId.Equals(keepId, StringComparison.OrdinalIgnoreCase))
+            {
+                rejected.Add($"拒絕無效合併指令（remove='{remId}', target='{keepId}'）：必須精確指定兩個不同的既有操作契約 ID。");
+                continue;
+            }
+            var remIdx = currentOps.FindIndex(o => o.Id.Equals(remId, StringComparison.OrdinalIgnoreCase));
+            var keepIdx = currentOps.FindIndex(o => o.Id.Equals(keepId, StringComparison.OrdinalIgnoreCase));
+            if (remIdx < 0 || keepIdx < 0)
+            {
+                rejected.Add($"拒絕合併 {remId} → {keepId}：找不到精確對應的既有操作契約 ID。");
+                continue;
+            }
+
+            var remOp = currentOps[remIdx];
+            var keepOp = currentOps[keepIdx];
+
+            // 2. AtomicOperationId conflict guard: NEVER delete an op owning a DIFFERENT atomic operation!
+            if (!string.IsNullOrWhiteSpace(remOp.AtomicOperationId) &&
+                !string.IsNullOrWhiteSpace(keepOp.AtomicOperationId) &&
+                !remOp.AtomicOperationId.Equals(keepOp.AtomicOperationId, StringComparison.OrdinalIgnoreCase))
+            {
+                rejected.Add($"拒絕移除 {remId}（綁定 {remOp.AtomicOperationId}）合併至 {keepId}（綁定 {keepOp.AtomicOperationId}）：兩者承接不同原子操作，不得刪除唯一承接者。");
+                continue;
+            }
+
+            // 3. Build candidate merged operation (preserve keepOp.Id; inherit missing traceability safely)
+            var mergedAopId = !string.IsNullOrWhiteSpace(keepOp.AtomicOperationId) ? keepOp.AtomicOperationId : remOp.AtomicOperationId;
+            var mergedCaps = keepOp.CapabilityIds.Concat(remOp.CapabilityIds).Where(c => !string.IsNullOrWhiteSpace(c)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var mergedErrs = keepOp.ErrorCodes.Concat(remOp.ErrorCodes).Where(e => !string.IsNullOrWhiteSpace(e)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var mergedRole = !string.IsNullOrWhiteSpace(keepOp.ActorOrRole) ? keepOp.ActorOrRole : remOp.ActorOrRole;
+            var mergedSrc = !string.IsNullOrWhiteSpace(keepOp.SourceEvidence) ? keepOp.SourceEvidence : remOp.SourceEvidence;
+            var mergedOp = keepOp with
+            {
+                AtomicOperationId = mergedAopId,
+                CapabilityIds = mergedCaps,
+                ErrorCodes = mergedErrs,
+                ActorOrRole = mergedRole,
+                SourceEvidence = mergedSrc
+            };
+
+            var candidateOps = new List<AiOperationContract>(currentOps.Count - 1);
+            for (var i = 0; i < currentOps.Count; i++)
+            {
+                if (i == remIdx) continue;
+                candidateOps.Add(i == keepIdx ? mergedOp : currentOps[i]);
+            }
+
+            // 4. Sole-owner guard: verify ZERO previously covered core RequiredAtomicOperations lose their owner!
+            var lostAop = baselineCoveredAops.FirstOrDefault(aopId =>
+            {
+                var aop = coreAops.First(x => x.Id.Equals(aopId, StringComparison.OrdinalIgnoreCase));
+                return FindMatchingOperationContract(aop, candidateOps) is null;
+            });
+            if (lostAop is not null)
+            {
+                rejected.Add($"拒絕移除 {remId}（{remOp.OwnerModule}.{remOp.Name}）：其為核心原子操作「{lostAop}」的唯一有效承接者，已保留原狀。");
+                continue;
+            }
+
+            // 5. Update traceability in AcceptanceAssertions (remId -> keepId)
+            var candidateAssertions = currentAssertions.Select(a =>
+            {
+                var r = a.CapabilityOrDecisionRef ?? "";
+                if (r.Equals(remId, StringComparison.OrdinalIgnoreCase) || r.Contains(remId, StringComparison.OrdinalIgnoreCase))
+                    return a with { CapabilityOrDecisionRef = Regex.Replace(r, $@"(?<![A-Za-z0-9_]){Regex.Escape(remId)}(?![A-Za-z0-9_])", keepId, RegexOptions.IgnoreCase) };
+                return a;
+            }).ToList();
+
+            // 6. Post-validation atomic rollback guard: re-validate DTO, ErrorCodes, StateLifecycles, Assertions & Coverage!
+            var beforeBp = bp with { OperationContracts = currentOps.ToArray(), AcceptanceAssertions = currentAssertions.ToArray() };
+            var afterBp = bp with { OperationContracts = candidateOps.ToArray(), AcceptanceAssertions = candidateAssertions.ToArray() };
+            var (beforeF, beforeCov) = ValidateWithCoverage(beforeBp, confirmedDecisions: confirmedDecisions, requirementText: requirementText);
+            var (afterF, afterCov) = ValidateWithCoverage(afterBp, confirmedDecisions: confirmedDecisions, requirementText: requirementText);
+
+            var beforeDups = beforeF.Count(f => f.Category == "DuplicateOperationContract");
+            var afterDups = afterF.Count(f => f.Category == "DuplicateOperationContract");
+            var regressedCoverage = afterCov.CoveredAtomicOperationCount < beforeCov.CoveredAtomicOperationCount ||
+                                    afterCov.DefinedDtoCount < beforeCov.DefinedDtoCount ||
+                                    afterF.Count(f => f.IsBlocking && f.Category != "DuplicateOperationContract") > beforeF.Count(f => f.IsBlocking && f.Category != "DuplicateOperationContract");
+
+            if (regressedCoverage || afterDups > beforeDups)
+            {
+                rejected.Add($"拒絕移除 {remId} → {keepId}：合併後重驗發生覆蓋或一致性退化，已原子回滾保留原狀。");
+                continue;
+            }
+
+            currentOps = candidateOps;
+            currentAssertions = candidateAssertions;
+            applied.Add($"已安全移除重複契約 {remId}（{remOp.OwnerModule}.{remOp.Name}）並整併追溯至 {keepId}（{keepOp.OwnerModule}.{keepOp.Name}）" + (string.IsNullOrWhiteSpace(reason) ? "" : $"｜理由：{Truncate(reason, 120)}"));
+        }
+
+        return new AiOperationConsolidationResult(
+            currentOps.ToArray(),
+            currentAssertions.ToArray(),
+            applied.ToArray(),
+            rejected.ToArray(),
+            applied.Count > 0);
     }
 
     public static AiSourceCompletenessAudit VerifySourceEvidenceClosure(
@@ -977,6 +1118,9 @@ public static class DesignContractConsistencyValidator
             {
                 var field = m.Groups[1].Value.Trim();
                 var vals = ParseEnumMembers(m.Groups[2].Value);
+                // If DataModel wrote Enum(TaskStatus) referencing an existing canonical EnumContract name, treat as canonical reference rather than a 1-member enum drift!
+                if (vals.Count == 1 && canonicalEnumSets.TryGetValue(vals.First(), out var resolvedCanonical))
+                    vals = new HashSet<string>(resolvedCanonical.Values, StringComparer.OrdinalIgnoreCase);
                 var cKey = NormalizeEnumConceptKey(field.Equals("Role", StringComparison.OrdinalIgnoreCase) ? "Role" : $"{dm.EntityName}{field}");
                 RecordConceptEnum(cKey, $"DataModel:{dm.EntityName}.{field}", vals);
             }
@@ -1373,13 +1517,24 @@ public static class DesignContractConsistencyValidator
                              .Select(x => x.Value.ToLowerInvariant())
                              .Where(x => x.Length >= 3)
                              .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var distinctBoundAops = !string.IsNullOrWhiteSpace(prevSigOp.AtomicOperationId) &&
+                                            !string.IsNullOrWhiteSpace(op.AtomicOperationId) &&
+                                            !prevSigOp.AtomicOperationId.Equals(op.AtomicOperationId, StringComparison.OrdinalIgnoreCase);
+                    var genericTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "calculate", "compute", "count", "parse", "format", "process", "handle", "execute", "run",
+                        "get", "set", "read", "write", "load", "save", "check", "validate", "verify", "print", "output"
+                    };
+                    var nouns1 = SplitPascal(prevSigOp.Name).Where(t => !genericTokens.Contains(t)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var nouns2 = SplitPascal(op.Name).Where(t => !genericTokens.Contains(t)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var sharedDomainNouns = nouns1.Intersect(nouns2, StringComparer.OrdinalIgnoreCase).Any();
+                    var hasCustomSigType = ExtractCustomTypeNames(normParams + " " + op.ReturnType).Any();
                     var vg1 = VerbGroup(prevSigOp.Name);
                     var vg2 = VerbGroup(op.Name);
                     var compatibleVerb = string.IsNullOrEmpty(vg1) || string.IsNullOrEmpty(vg2) || vg1 == vg2;
-                    var sharedStems = SplitPascal(prevSigOp.Name).Intersect(SplitPascal(op.Name), StringComparer.OrdinalIgnoreCase).Any();
                     var sameCap = prevSigOp.CapabilityIds.Intersect(op.CapabilityIds, StringComparer.OrdinalIgnoreCase).Any() ||
                                   string.IsNullOrWhiteSpace(prevSigOp.AtomicOperationId) || string.IsNullOrWhiteSpace(op.AtomicOperationId);
-                    if (sameCap && sharedStems && compatibleVerb)
+                    if (!distinctBoundAops && sameCap && compatibleVerb && (sharedDomainNouns || (hasCustomSigType && SplitPascal(prevSigOp.Name).Intersect(SplitPascal(op.Name), StringComparer.OrdinalIgnoreCase).Any())))
                     {
                         Add("DuplicateOperationContract", "DesignContradiction", "High",
                             $"Operation:{prevSigOp.Id} ({prevSigOp.Name}) vs {op.Id} ({op.Name})",
