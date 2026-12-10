@@ -553,6 +553,22 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             }
             sb.AppendLine();
         }
+        if(qg?.SourceCompletenessAudit is not null) {
+            var sa=qg.SourceCompletenessAudit;
+            sb.AppendLine("### 獨立原始需求完整性反向稽核（Independent Source Completeness Audit）");
+            sb.AppendLine($"- **稽核狀態**：`{sa.AuditStatus}`（僅具來源證據且無阻擋缺漏時始可為 `Verified`）");
+            sb.AppendLine($"- **需求覆蓋漏斗**：來源要求必要操作 `{sa.SourceRequiredOperationCount}` → 已識別原子操作 `{sa.IdentifiedAtomicOperationCount}` → 已具操作契約 `{sa.ContractedOperationCount}` → 已具驗收斷言 `{sa.AssertedOperationCount}`");
+            if(!string.IsNullOrWhiteSpace(sa.EvidenceSummary))
+                sb.AppendLine($"- **稽核證據摘要**：{sa.EvidenceSummary}");
+            if(!string.IsNullOrWhiteSpace(sa.EmptyOperationListJustification))
+                sb.AppendLine($"- **零操作清單核對說明**：{sa.EmptyOperationListJustification}");
+            if(sa.MissingSourceItems.Length>0) {
+                sb.AppendLine("- **反向稽核發現之來源缺漏／未落實項目**：");
+                foreach(var ms in sa.MissingSourceItems)
+                    sb.AppendLine($"  - **[{(ms.IsBlocking?"阻擋":"建議")}／{ms.Kind} @ {ms.SourceLocation}]** {ms.Description}｜原文依據：「{ms.SourceQuote}」｜建議修正：{ms.SuggestedFix}");
+            }
+            sb.AppendLine();
+        }
         if(bp?.ContractRepairHistory is {Length:>0}) {
             sb.AppendLine("### 契約一致性檢查與有界自動修正紀錄");
             foreach(var rep in bp.ContractRepairHistory)
@@ -572,7 +588,13 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             foreach(var cm in bp.CapabilityMappings) {
                 var collab=cm.CollaboratingModules.Length>0 ? string.Join("、",cm.CollaboratingModules) : "無";
                 var owner=string.IsNullOrWhiteSpace(cm.PrimaryModule) ? "未指派" : cm.PrimaryModule;
-                sb.AppendLine($"| `{cm.CapabilityId}` {cm.CapabilityName} | {owner} | {collab} | {cm.InterfaceContract} | {cm.AcceptanceTest} | `{cm.CoverageStatus}` |");
+                var authOps=bp.OperationContracts.Where(o=>o.CapabilityIds.Any(id=>id.Equals(cm.CapabilityId,StringComparison.OrdinalIgnoreCase))).ToArray();
+                var ifaceText=authOps.Length>0
+                    ? string.Join("；",authOps.Select(o=>$"`{o.Id}` `{o.Name}({string.Join(", ",o.Parameters.Select(p=>p.Name+": "+p.Type))}) -> {o.ReturnType}`"))
+                    : cm.InterfaceContract;
+                var authAsserts=bp.AcceptanceAssertions.Where(a=>a.CapabilityOrDecisionRef.Contains(cm.CapabilityId,StringComparison.OrdinalIgnoreCase)).Select(a=>$"`{a.Id}`").ToArray();
+                var testText=authAsserts.Length>0 ? $"{string.Join("、",authAsserts)}（{cm.AcceptanceTest}）" : cm.AcceptanceTest;
+                sb.AppendLine($"| `{cm.CapabilityId}` {cm.CapabilityName} | {owner} | {collab} | {ifaceText} | {testText} | `{cm.CoverageStatus}` |");
             }
             sb.AppendLine();
         }

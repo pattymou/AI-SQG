@@ -587,6 +587,23 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                       "isBlocking": true
                     }
                   ],
+                  "sourceCompletenessAudit": {
+                    "auditStatus": "Verified|Incomplete|Unverified（必須重新逐條比對 requirementText、userAttachments、flowchartAnalysis、qaRecords！不可輕信 requiredAtomicOperations 自己宣稱完整；凡發現任一原始需求動作、流程分支、異常恢復或已確認決策條款遺漏，必須為 Incomplete；無法確認則為 Unverified；唯有具明確來源比對證據且無遺漏始可為 Verified）",
+                    "sourceRequiredOperationCount": 0,
+                    "emptyOperationListJustification": "僅當 requiredAtomicOperations 為 0 時說明原始需求是否確實無操作需求，否則空字串",
+                    "evidenceSummary": "具體說明已逐條比對哪些原始需求段落、流程分支與已確認決策（空白不可宣稱 Verified）",
+                    "missingSourceItems": [
+                      {
+                        "id": "src_01",
+                        "kind": "UnmappedRequirement|UnhandledBranch|MissingErrorRecovery|UnimplementedConfirmedDecision|UnsourcedAiOperation",
+                        "sourceLocation": "原始需求段落／流程圖節點／決策鍵（如 ai:xxx）",
+                        "sourceQuote": "原始需求或已確認決策的原文依據",
+                        "description": "具體說明哪項必要操作、分支、異常恢復或決策條款尚未落實到操作契約或 Given/When/Then 斷言（或指出 AI 無來源補造的項目）",
+                        "suggestedFix": "具體補齊或移除作法",
+                        "isBlocking": true
+                      }
+                    ]
+                  },
                   "reuseVerificationAssessment": "依據授權目錄範圍的誠實重用查證說明（未查得不等於公司不存在）",
                   "engineerNextActions": ["具體修正步驟 1", "具體修正步驟 2"]
                 }
@@ -670,6 +687,22 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                       "errorAndRecoveryBehavior": "失敗時的錯誤處理或原流程圖已定義之恢復行為",
                       "acceptanceCriteria": "可驗證之驗收條件",
                       "hasUnresolvedBusinessRule": false
+                    }
+                  ],
+                  "requiredAtomicOperations": [
+                    {
+                      "id": "aop_01",
+                      "capabilityId": "cap_01",
+                      "name": "逐一從原始需求、流程圖節點／分支／異常路徑、已確認業務決策與附件規格盤點的具體原子操作（例：查詢、建立、修改、取消、簽到、簽退、排程檢查、人工解鎖、匯出等；嚴禁漏列任何原需求明確操作，亦禁止依通用 CRUD 模板自行補造原需求未提及的操作；若原始需求明確無權限／無資料庫／無狀態機／無外部系統，絕不可補造 RBAC 或資料庫操作！）",
+                      "sourceLocation": "原始需求段落編號／流程圖節點名稱／已確認決策鍵（如 ai:xxx）／附件章節",
+                      "sourceEvidence": "對應原始需求原文依據（精煉引述）",
+                      "triggerCondition": "觸發條件（使用者主動呼叫／管理者操作／背景排程／異常恢復事件）",
+                      "allowedRoles": "允許角色（僅需求有權限區分時填寫；無權限單機工具填「無」）",
+                      "expectedInputSummary": "預期輸入摘要",
+                      "expectedOutputSummary": "預期輸出／狀態變化結果",
+                      "isCore": true,
+                      "hasUnresolvedRule": false,
+                      "unresolvedBusinessCondition": "若規則尚待確認請簡述待決條件，否則空字串"
                     }
                   ],
                   "proposedWorkflowAndSimplification": "建議業務流程與操作簡化方案（精煉）",
@@ -1389,6 +1422,9 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
         }
 
+        // Independent Source Completeness Audit (re-auditing original requirement, flowchart, attachments, confirmed decisions!)
+        var sourceAudit = ParseAndVerifySourceCompletenessAudit(qg, gateInput);
+
         // Deterministic C# contract consistency checks + optional DGX semantic contract findings
         var contractFindings = new List<AiContractConsistencyFinding>();
         AiContractCoverageSummary? contractCoverage = null;
@@ -1398,9 +1434,28 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 .Select(m => new ContractModuleRef(m.Name, m.Role, m.DeclaredSharedInterface, m.DeclaredDependencies, m.InterfaceContract))
                 .ToArray();
             var (detFindings, detCoverage) = DesignContractConsistencyValidator.ValidateWithCoverage(
-                gateInput.ContractBlueprint, activeModRefs, gateInput.ConfirmedDecisions);
+                gateInput.ContractBlueprint, activeModRefs, gateInput.ConfirmedDecisions, gateInput.RequirementText, sourceAudit);
             contractFindings.AddRange(detFindings);
             contractCoverage = detCoverage;
+            if (sourceAudit is not null)
+            {
+                // Synchronize deterministic funnel counts with audit object (Single Source of Truth across Sections 4, 5, 6, 8)
+                var hasDetBlockingMissingSource = detFindings.Any(f => f.IsBlocking && f.Category is "Stage1OperationDropped" or "MissingAtomicOperationContract" or "MissingDecisionClauseAssertion");
+                var finalAuditStatus = sourceAudit.AuditStatus;
+                if (finalAuditStatus == "Verified" && (hasDetBlockingMissingSource || detCoverage.CoveredAtomicOperationCount < sourceAudit.SourceRequiredOperationCount))
+                    finalAuditStatus = "Incomplete";
+                sourceAudit = sourceAudit with
+                {
+                    AuditStatus = finalAuditStatus,
+                    SourceRequiredOperationCount = Math.Max(sourceAudit.SourceRequiredOperationCount, detCoverage.SourceRequiredOperationCount),
+                    IdentifiedAtomicOperationCount = detCoverage.RequiredAtomicOperationCount,
+                    ContractedOperationCount = detCoverage.CoveredAtomicOperationCount,
+                    AssertedOperationCount = detCoverage.AssertedOperationCount
+                };
+                if (finalAuditStatus != detCoverage.SourceAuditStatus)
+                    contractCoverage = DesignContractConsistencyValidator.EvaluateOverallCoverage(
+                        gateInput.ContractBlueprint, activeModRefs, gateInput.ConfirmedDecisions, detFindings, gateInput.RequirementText, sourceAudit);
+            }
         }
         if (qg.TryGetProperty("contractConsistencyFindings", out var ccfEl) && ccfEl.ValueKind == JsonValueKind.Array)
         {
@@ -1461,7 +1516,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             coverageFindings,
             hasUnbackedRawBlockers,
             contractFindings,
-            contractCoverage);
+            contractCoverage,
+            sourceAudit);
         var verdict = maturityEval.Verdict;
         var blockingReasons = maturityEval.BlockingReasons.ToList();
         specGaps = maturityEval.NormalizedSpecGaps.ToList();
@@ -1524,7 +1580,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             DesignScope = gateInput.DesignScope,
             MaturityScopeDisclosure = maturityEval.MaturityScopeDisclosure,
             ContractConsistencyFindings = contractFindings.ToArray(),
-            ContractCoverage = contractCoverage
+            ContractCoverage = contractCoverage,
+            SourceCompletenessAudit = sourceAudit
         };
     }
 
@@ -1538,6 +1595,103 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         if (claimsAllNew && !hasDisclaimer)
             t += "（補充查證邊界：僅比對目前授權登錄目錄，未查得不等於公司不存在既有模組，開發前仍須人工查證。）";
         return t;
+    }
+
+    private static AiSourceCompletenessAudit? ParseAndVerifySourceCompletenessAudit(JsonElement qg, GateInputEvidence gateInput)
+    {
+        var hasEl = TryGetPropCI(qg, "sourceCompletenessAudit", out var saEl) && saEl.ValueKind == JsonValueKind.Object;
+        var hasSubstantiveReq = !string.IsNullOrWhiteSpace(gateInput.RequirementText) && gateInput.RequirementText.Trim().Length >= 40;
+        var bp = gateInput.ContractBlueprint;
+        if (!hasEl && !hasSubstantiveReq)
+            return null;
+
+        var coreAops = bp?.RequiredAtomicOperations.Where(x => x.IsCore && !x.HasUnresolvedRule).ToArray() ?? [];
+        var contractedCount = bp is null ? 0 : coreAops.Count(a => DesignContractConsistencyValidator.FindMatchingOperationContract(a, bp.OperationContracts) is not null);
+        var assertedCount = bp is null ? 0 : coreAops.Count(a =>
+        {
+            var op = DesignContractConsistencyValidator.FindMatchingOperationContract(a, bp.OperationContracts);
+            if (op is null) return false;
+            return bp.AcceptanceAssertions.Any(asrt =>
+                asrt.CapabilityOrDecisionRef.Contains(a.Id, StringComparison.OrdinalIgnoreCase) ||
+                asrt.CapabilityOrDecisionRef.Contains(op.Id, StringComparison.OrdinalIgnoreCase) ||
+                asrt.When.Contains(op.Name, StringComparison.OrdinalIgnoreCase) ||
+                asrt.When.Contains(a.Name, StringComparison.OrdinalIgnoreCase));
+        });
+
+        if (!hasEl)
+        {
+            // Real requirement text was provided, yet DGX omitted sourceCompletenessAudit -> Fail-Closed Unverified!
+            return new AiSourceCompletenessAudit(
+                "Unverified",
+                coreAops.Length,
+                coreAops.Length,
+                contractedCount,
+                assertedCount,
+                [],
+                "",
+                "DGX 品質 Gate 回應未提供獨立原始來源反向稽核（sourceCompletenessAudit），系統依 Fail-Closed 標記為 Unverified，不得宣稱 100% 完整覆蓋。");
+        }
+
+        var rawStatus = (GetStr(saEl, "auditStatus", "status") ?? "Unverified").Trim();
+        var status = rawStatus.Equals("Verified", StringComparison.OrdinalIgnoreCase) ? "Verified"
+            : rawStatus.Equals("Incomplete", StringComparison.OrdinalIgnoreCase) ? "Incomplete" : "Unverified";
+        var srcReqCount = TryGetPropCI(saEl, "sourceRequiredOperationCount", out var cntEl) && cntEl.ValueKind == JsonValueKind.Number && cntEl.TryGetInt32(out var n) && n >= 0
+            ? n : coreAops.Length;
+        var emptyJustif = Truncate(GetStr(saEl, "emptyOperationListJustification") ?? "", 400);
+        var evSummary = Truncate(GetStr(saEl, "evidenceSummary", "summary") ?? "", 600);
+
+        var items = new List<AiMissingSourceItem>();
+        if (TryGetPropCI(saEl, "missingSourceItems", out var mEl) && mEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in mEl.EnumerateArray().Take(32))
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var desc = (GetStr(item, "description", "reason") ?? "").Trim();
+                if (string.IsNullOrWhiteSpace(desc)) continue;
+                var rawKind = (GetStr(item, "kind", "category") ?? "UnmappedRequirement").Trim();
+                var kind = rawKind is "UnmappedRequirement" or "UnhandledBranch" or "MissingErrorRecovery" or "UnimplementedConfirmedDecision" or "UnsourcedAiOperation"
+                    ? rawKind : "UnmappedRequirement";
+                var blk = !(TryGetPropCI(item, "isBlocking", out var bpEl) && bpEl.ValueKind == JsonValueKind.False);
+                items.Add(new AiMissingSourceItem(
+                    Truncate(GetStr(item, "id") ?? $"src_{items.Count + 1:00}", 32),
+                    kind,
+                    Truncate(GetStr(item, "sourceLocation", "location") ?? "原始需求", 160),
+                    Truncate(GetStr(item, "sourceQuote", "quote") ?? "", 240),
+                    Truncate(desc, 500),
+                    Truncate(GetStr(item, "suggestedFix", "fix") ?? "請依據原始來源補齊操作契約或驗收斷言。", 400),
+                    blk));
+            }
+        }
+
+        // Anti-rubber-stamp guardrails:
+        // 1. Verified REQUIRES concrete non-empty evidenceSummary!
+        if (status == "Verified" && string.IsNullOrWhiteSpace(evSummary))
+            status = "Unverified";
+        // 2. Any blocking missing source item forces Incomplete!
+        var blockingMissing = items.Count(x => x.IsBlocking);
+        if (blockingMissing > 0)
+            status = "Incomplete";
+        // 3. Empty 0/0 guard on substantive non-minimal requirements!
+        var scopeProfile = DesignContractConsistencyValidator.DetectArchitecturalScopeProfile(gateInput.RequirementText, bp, gateInput.ConfirmedDecisions);
+        if (coreAops.Length == 0 && hasSubstantiveReq && !scopeProfile.IsMinimalLocalTool && string.IsNullOrWhiteSpace(emptyJustif))
+        {
+            status = "Unverified";
+            if (string.IsNullOrWhiteSpace(evSummary))
+                evSummary = "原始需求非極簡無操作案件，但操作盤點為 0 且缺乏零操作核對說明，不可判定為 0/0 完整。";
+        }
+        var effectiveSrcCount = Math.Max(srcReqCount, coreAops.Length + blockingMissing);
+        if (status == "Verified" && effectiveSrcCount > contractedCount)
+            status = "Incomplete";
+
+        return new AiSourceCompletenessAudit(
+            status,
+            effectiveSrcCount,
+            coreAops.Length,
+            contractedCount,
+            assertedCount,
+            items.ToArray(),
+            emptyJustif,
+            evSummary);
     }
 
     private const int MaxSupportedModules = 32;
@@ -1860,6 +2014,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             RequiredCapabilities = requiredCapabilities,
             SharedInterfaces = sharedInterfaces,
             CapabilityMappings = capabilityMappings,
+            Stage1AtomicOperations = ParseRequiredAtomicOperations(bp, isStage1: true),
+            RequiredAtomicOperations = ParseRequiredAtomicOperations(bp, isStage1: true),
             ArchitectureAnalysisMode = requiredCapabilities.Length > 0 && modules.Length > 0 ? "SinglePassWithInventory" : "SinglePass"
         };
     }
@@ -2028,18 +2184,19 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         return list.ToArray();
     }
 
-    private static AiRequiredAtomicOperation[] ParseRequiredAtomicOperations(JsonElement container)
+    private static AiRequiredAtomicOperation[] ParseRequiredAtomicOperations(JsonElement container, bool isStage1 = false, string propName = "requiredAtomicOperations")
     {
         var list = new List<AiRequiredAtomicOperation>();
-        if (!TryGetPropCI(container, "requiredAtomicOperations", out var el) || el.ValueKind != JsonValueKind.Array)
+        if (!TryGetPropCI(container, propName, out var el) || el.ValueKind != JsonValueKind.Array)
             return [];
-        foreach (var item in el.EnumerateArray().Take(48))
+        foreach (var item in el.EnumerateArray().Take(60))
         {
             if (item.ValueKind != JsonValueKind.Object) continue;
             var name = (GetStr(item, "name", "operationName") ?? "").Trim();
             if (string.IsNullOrWhiteSpace(name)) continue;
             var isCore = !(TryGetPropCI(item, "isCore", out var cp) && cp.ValueKind == JsonValueKind.False);
             var hasUnr = TryGetPropCI(item, "hasUnresolvedRule", out var up) && up.ValueKind == JsonValueKind.True;
+            var stage1Orig = isStage1 || (TryGetPropCI(item, "stage1Origin", out var s1p) && s1p.ValueKind == JsonValueKind.True);
             list.Add(new AiRequiredAtomicOperation(
                 Truncate(GetStr(item, "id") ?? $"aop_{list.Count + 1:00}", 40),
                 Truncate(GetStr(item, "capabilityId", "capability") ?? "", 40),
@@ -2049,7 +2206,15 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 Truncate(GetStr(item, "expectedOutputSummary", "output") ?? "", 200),
                 isCore,
                 hasUnr,
-                Truncate(GetStr(item, "sourceEvidence", "source") ?? "原始需求與流程圖", 240)));
+                Truncate(GetStr(item, "sourceEvidence", "source") ?? "", 240))
+            {
+                SourceLocation = Truncate(GetStr(item, "sourceLocation", "location") ?? "", 160),
+                TriggerCondition = Truncate(GetStr(item, "triggerCondition", "trigger") ?? "", 160),
+                UnresolvedBusinessCondition = Truncate(GetStr(item, "unresolvedBusinessCondition") ?? "", 240),
+                Stage1Origin = stage1Orig,
+                Disposition = Truncate(GetStr(item, "disposition") ?? "Retained", 60),
+                DispositionReason = Truncate(GetStr(item, "dispositionReason") ?? "", 240)
+            });
         }
         return list.ToArray();
     }
@@ -2459,22 +2624,30 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 "外部異常與恢復：模擬外部介面失敗／逾時時不靜默失敗且狀態正確回退或可重試"
               ]
             }
-            註：小型單純案件（無資料庫、狀態機或外部系統）之 dtoContracts/businessInvariants/stateLifecycles 可保持空陣列 []，無需強湊複雜契約。
+            【強制一致性與防遺漏規則】
+            1. 嚴禁靜默刪除第一階段 `stage1AtomicOperations` 的任何操作！每一項 `aop_XX` 必須完整保留並建立對應 `operationContracts`（填入 `atomicOperationId`），若確需合併或排除必須標明 `disposition`（`MergedInto:aop_YY` 或 `Excluded`）與具原始需求依據的 `dispositionReason`。
+            2. `sharedInterfaces.contractOperations`、`operationContracts` 與模組介面所引用的每一個自訂 DTO／資料模型皆須於 `dtoContracts` 或 `coreDataModels` 有正式定義。
+            3. `acceptanceAssertions` 所引用的前置／目標狀態轉移必須存在於 `stateLifecycles`，所引用錯誤碼必須存在於對應 `operationContracts.errorCodes`，且每一條已確認業務決策的關鍵數值、分支與安全禁止條款皆須有獨立 Given/When/Then 斷言。
+            4. 嚴格遵守 `architecturalScopeProfile`：若 `requiresAuthOrRoles=false` 禁止產生任何 Role Enum／RBAC／ActorContext；若 `requiresPersistenceOrDb=false` 禁止產生 `coreDataModels`；若 `requiresStateMachine=false` 禁止產生 `stateLifecycles`；若 `requiresExternalSystems=false` 禁止產生無意義 Adapter。
             """;
 
+        var confirmedAnswersStage2 = ExtractConcreteAnsweredQuestions(request, store);
+        var scopeProfile = DesignContractConsistencyValidator.DetectArchitecturalScopeProfile(originalUserPrompt, stage1, confirmedAnswersStage2);
         var stage1SummaryJson = JsonSerializer.Serialize(new
         {
+            architecturalScopeProfile = scopeProfile,
             requirementSummary = stage1.RequirementSummary,
             userScenarios = stage1.UserScenarios,
             knownFacts = stage1.KnownFacts,
             resolvedTechnicalItems = stage1.ResolvedTechnicalItems,
             recommendedDesigns = stage1.RecommendedDesigns,
             flowchart = stage1.Flowchart,
-            requiredCapabilities = stage1.RequiredCapabilities
+            requiredCapabilities = stage1.RequiredCapabilities,
+            stage1AtomicOperations = stage1.Stage1AtomicOperations
         }, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
 
         var reqExcerpt = originalUserPrompt.Length > 10000 ? originalUserPrompt[..10000] : originalUserPrompt;
-        var stage2UserPrompt = $"請依據以下第一階段已盤點完成的『必要功能清單（requiredCapabilities）』、流程圖解析與既有事實，完成第二階段通用模組化架構設計：\n\n=== 第一階段結構化分析結果（JSON）===\n{stage1SummaryJson}\n\n=== 原始需求與上下文摘要 ===\n{reqExcerpt}";
+        var stage2UserPrompt = $"請依據以下第一階段已盤點完成的『必要功能清單（requiredCapabilities）』、『來源可追溯原子操作清單（stage1AtomicOperations）』與『架構邊界設定（architecturalScopeProfile）』，完成第二階段通用模組化架構設計：\n\n=== 第一階段結構化分析結果（JSON）===\n{stage1SummaryJson}\n\n=== 原始需求與上下文摘要 ===\n{reqExcerpt}";
 
         const int maxAttempts = 2;
         string? lastErr = null;
@@ -2561,6 +2734,21 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 var invariants = ParseBusinessInvariants(rootEl);
                 var assertions = ParseAcceptanceAssertions(rootEl);
 
+                // Reconcile Stage 1 -> Stage 2 atomic operations deterministically (FORBID silent deletion!)
+                var (reconciledAops, _) = DesignContractConsistencyValidator.ReconcileStage1AndStage2AtomicOperations(
+                    stage1.Stage1AtomicOperations,
+                    atomicOps.Length > 0 ? atomicOps : stage1.RequiredAtomicOperations);
+
+                // Small-case lean guard: strip unrequested RBAC / DB / StateMachine artifacts if explicitly absent from source scope
+                var filteredEnums = scopeProfile.RequiresAuthOrRoles
+                    ? enums
+                    : enums.Where(e => !DesignContractConsistencyValidator.IsOverEngineeredEnumForScope(e, scopeProfile)).ToArray();
+                var filteredDtos = scopeProfile.RequiresAuthOrRoles
+                    ? dtos
+                    : dtos.Where(d => !DesignContractConsistencyValidator.IsOverEngineeredDtoForScope(d, scopeProfile)).ToArray();
+                var filteredModels = scopeProfile.RequiresPersistenceOrDb ? dataModels : [];
+                var filteredLifecycles = scopeProfile.RequiresStateMachine ? lifecycles : [];
+
                 var merged = stage1 with
                 {
                     SystemArchitectureAndDataFlow = !string.IsNullOrWhiteSpace(archFlow) ? Truncate(archFlow, 4000) : stage1.SystemArchitectureAndDataFlow,
@@ -2568,11 +2756,12 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     SharedInterfaces = sharedIfs,
                     CapabilityMappings = mappings,
                     NonGoals = nonGoals.Length > 0 ? nonGoals : stage1.NonGoals,
-                    CoreDataModels = dataModels.Length > 0 ? dataModels : stage1.CoreDataModels,
-                    StateLifecycles = lifecycles.Length > 0 ? lifecycles : stage1.StateLifecycles,
-                    EnumContracts = enums.Length > 0 ? enums : stage1.EnumContracts,
-                    RequiredAtomicOperations = atomicOps.Length > 0 ? atomicOps : stage1.RequiredAtomicOperations,
-                    DtoContracts = dtos.Length > 0 ? dtos : stage1.DtoContracts,
+                    CoreDataModels = filteredModels.Length > 0 ? filteredModels : (scopeProfile.RequiresPersistenceOrDb ? stage1.CoreDataModels : []),
+                    StateLifecycles = filteredLifecycles.Length > 0 ? filteredLifecycles : (scopeProfile.RequiresStateMachine ? stage1.StateLifecycles : []),
+                    EnumContracts = filteredEnums.Length > 0 ? filteredEnums : stage1.EnumContracts,
+                    Stage1AtomicOperations = stage1.Stage1AtomicOperations,
+                    RequiredAtomicOperations = reconciledAops,
+                    DtoContracts = filteredDtos.Length > 0 ? filteredDtos : stage1.DtoContracts,
                     OperationContracts = ops.Length > 0 ? ops : stage1.OperationContracts,
                     ErrorCodeCatalog = errCodes.Length > 0 ? errCodes : stage1.ErrorCodeCatalog,
                     BusinessInvariants = invariants.Length > 0 ? invariants : stage1.BusinessInvariants,
@@ -2584,14 +2773,14 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     ArchitectureAnalysisMode = "TwoStage"
                 };
                 var reconciled = ReconcileBlueprintTraceability(merged);
-                var confirmedAnswers = ExtractConcreteAnsweredQuestions(request, store);
-                var (currentFindings, currentCoverage) = DesignContractConsistencyValidator.ValidateWithCoverage(reconciled, confirmedDecisions: confirmedAnswers);
+                var confirmedAnswers = confirmedAnswersStage2;
+                var (currentFindings, currentCoverage) = DesignContractConsistencyValidator.ValidateWithCoverage(reconciled, confirmedDecisions: confirmedAnswers, requirementText: originalUserPrompt);
                 for (var repairPass = 1; repairPass <= 4 && (currentFindings.Any(f => f.IsBlocking) || !currentCoverage.MeetsCompleteCoreSpecGate); repairPass++)
                 {
                     var prevRemaining = currentFindings.Count(f => f.IsBlocking);
-                    reconciled = await RunBoundedContractRepairAsync(reconciled, currentFindings, confirmedAnswers, textModel, bearerToken, cancellationToken, repairPass);
+                    reconciled = await RunBoundedContractRepairAsync(reconciled, currentFindings, confirmedAnswers, textModel, bearerToken, cancellationToken, repairPass, originalUserPrompt);
                     currentFindings = reconciled.ContractFindings;
-                    currentCoverage = reconciled.ContractCoverage ?? DesignContractConsistencyValidator.EvaluateOverallCoverage(reconciled, null, confirmedAnswers, currentFindings);
+                    currentCoverage = reconciled.ContractCoverage ?? DesignContractConsistencyValidator.EvaluateOverallCoverage(reconciled, null, confirmedAnswers, currentFindings, originalUserPrompt);
                     if (currentFindings.Count(f => f.IsBlocking) >= prevRemaining && repairPass >= 1 && reconciled.ContractRepairHistory.LastOrDefault()?.RepairedSections.Length == 0)
                         break;
                 }
@@ -2618,9 +2807,10 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         string textModel,
         string? bearerToken,
         CancellationToken cancellationToken,
-        int passNumber = 1)
+        int passNumber = 1,
+        string? requirementText = null)
     {
-        var blockingFindings = initialFindings.Where(f => f.IsBlocking).Take(16).ToArray();
+        var blockingFindings = initialFindings.Where(f => f.IsBlocking).Take(8).ToArray();
         if (blockingFindings.Length == 0)
             return bp with { ContractFindings = initialFindings };
 
@@ -2659,8 +2849,13 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         var needLifecycle = blockingFindings.Any(f => f.Category is "RollbackStateConflict" or "UndefinedStateOrTransition" or "EnumDefinitionDrift");
         var needConcurrency = blockingFindings.Any(f => f.Category is "ConcurrencyConstraintMismatch" or "IdempotencyRetryCollision" or "BusinessRuleContradiction");
         var needOpenRisks = blockingFindings.Any(f => f.Category == "ConfirmedDecisionContradictedByRisk");
+        var scopeProfile = DesignContractConsistencyValidator.DetectArchitecturalScopeProfile(requirementText, bp, confirmedAnswers);
         var repairUserPrompt = JsonSerializer.Serialize(new
         {
+            architecturalScopeProfile = scopeProfile,
+            antiOverEngineeringGuard = scopeProfile.IsMinimalLocalTool
+                ? "本案為無權限／無資料庫／無狀態機／無外部系統之極簡工具，嚴禁新增 Role/Permission Enum、ActorContext DTO、DB 實體、StateLifecycle 或外部 Adapter（系統將自動拒絕此類過度設計補丁）。"
+                : (!scopeProfile.RequiresAuthOrRoles ? "本案無帳號權限需求，嚴禁新增 Role/Permission Enum 或 ActorContext DTO。" : "依需求邊界精準修補，不得新增未經來源授權之架構層。"),
             findings = blockingFindings.Select(f => new { f.Id, f.Category, f.IssueKind, f.Location, f.Description, f.SuggestedFix }),
             existingModules = bp.SuggestedModules.Select(m => new { m.Name, m.ModuleRole, m.SharedInterface, m.Dependencies }),
             sharedInterfaces = bp.SharedInterfaces.Select(s => new { s.InterfaceName, s.ContractOperations }),
@@ -2742,30 +2937,49 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
 
             var repairedSections = new List<string>();
             // Upsert deltas with STABLE ID preservation (NEVER re-sequence existing IDs!)
+            var rejectedOverEngineered = new List<string>();
             var enumUsed = new HashSet<string>(bp.EnumContracts.Select(x => x.Id).Where(x => !string.IsNullOrWhiteSpace(x)), StringComparer.OrdinalIgnoreCase);
-            var enumMap = bp.EnumContracts.ToDictionary(x => x.Name, StringComparer.OrdinalIgnoreCase);
+            var enumMap = bp.EnumContracts
+                .Where(x => scopeProfile.RequiresAuthOrRoles || !DesignContractConsistencyValidator.IsOverEngineeredEnumForScope(x, scopeProfile))
+                .ToDictionary(x => x.Name, StringComparer.OrdinalIgnoreCase);
             var patchedEnums = ParseEnumContracts(root);
             if (patchedEnums.Length > 0)
             {
+                var appliedEnum = false;
                 foreach (var ec in patchedEnums)
                 {
+                    if (!scopeProfile.RequiresAuthOrRoles && DesignContractConsistencyValidator.IsOverEngineeredEnumForScope(ec, scopeProfile))
+                    {
+                        rejectedOverEngineered.Add($"Enum:{ec.Name}");
+                        continue;
+                    }
                     var prevId = enumMap.TryGetValue(ec.Name, out var ex) ? ex.Id : null;
                     enumMap[ec.Name] = ec with { Id = ResolveStableId(prevId, ec.Id, enumUsed, "enum") };
+                    appliedEnum = true;
                 }
-                repairedSections.Add("enumContracts");
+                if (appliedEnum) repairedSections.Add("enumContracts");
             }
 
             var dtoUsed = new HashSet<string>(bp.DtoContracts.Select(x => x.Id).Where(x => !string.IsNullOrWhiteSpace(x)), StringComparer.OrdinalIgnoreCase);
-            var dtoMap = bp.DtoContracts.ToDictionary(x => x.Name, StringComparer.OrdinalIgnoreCase);
+            var dtoMap = bp.DtoContracts
+                .Where(x => scopeProfile.RequiresAuthOrRoles || !DesignContractConsistencyValidator.IsOverEngineeredDtoForScope(x, scopeProfile))
+                .ToDictionary(x => x.Name, StringComparer.OrdinalIgnoreCase);
             var patchedDtos = ParseDtoContracts(root);
             if (patchedDtos.Length > 0)
             {
+                var appliedDto = false;
                 foreach (var d in patchedDtos)
                 {
+                    if (!scopeProfile.RequiresAuthOrRoles && DesignContractConsistencyValidator.IsOverEngineeredDtoForScope(d, scopeProfile))
+                    {
+                        rejectedOverEngineered.Add($"DTO:{d.Name}");
+                        continue;
+                    }
                     var prevId = dtoMap.TryGetValue(d.Name, out var ex) ? ex.Id : null;
                     dtoMap[d.Name] = d with { Id = ResolveStableId(prevId, d.Id, dtoUsed, "dto") };
+                    appliedDto = true;
                 }
-                repairedSections.Add("dtoContracts");
+                if (appliedDto) repairedSections.Add("dtoContracts");
             }
 
             var errMap = bp.ErrorCodeCatalog.ToDictionary(x => x.Code, StringComparer.OrdinalIgnoreCase);
@@ -2783,9 +2997,12 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             {
                 foreach (var o in patchedOps)
                 {
-                    var key = $"{o.OwnerModule}.{o.Name}";
+                    var sanitizedOp = !scopeProfile.RequiresAuthOrRoles
+                        ? o with { ActorOrRole = "" }
+                        : o;
+                    var key = $"{sanitizedOp.OwnerModule}.{sanitizedOp.Name}";
                     var prevId = opMap.TryGetValue(key, out var ex) ? ex.Id : null;
-                    opMap[key] = o with { Id = ResolveStableId(prevId, o.Id, opUsed, "op") };
+                    opMap[key] = sanitizedOp with { Id = ResolveStableId(prevId, sanitizedOp.Id, opUsed, "op") };
                 }
                 repairedSections.Add("operationContracts");
             }
@@ -2795,12 +3012,19 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             var patchedDms = ParseDataModelSpecs(root);
             if (patchedDms.Length > 0)
             {
-                foreach (var m in patchedDms)
+                if (!scopeProfile.RequiresPersistenceOrDb)
                 {
-                    var prevId = dmMap.TryGetValue(m.EntityName, out var ex) ? ex.Id : null;
-                    dmMap[m.EntityName] = m with { Id = ResolveStableId(prevId, m.Id, dmUsed, "dm") };
+                    foreach (var m in patchedDms) rejectedOverEngineered.Add($"DataModel:{m.EntityName}");
                 }
-                repairedSections.Add("coreDataModels");
+                else
+                {
+                    foreach (var m in patchedDms)
+                    {
+                        var prevId = dmMap.TryGetValue(m.EntityName, out var ex) ? ex.Id : null;
+                        dmMap[m.EntityName] = m with { Id = ResolveStableId(prevId, m.Id, dmUsed, "dm") };
+                    }
+                    repairedSections.Add("coreDataModels");
+                }
             }
 
             var slUsed = new HashSet<string>(bp.StateLifecycles.Select(x => x.Id).Where(x => !string.IsNullOrWhiteSpace(x)), StringComparer.OrdinalIgnoreCase);
@@ -2808,12 +3032,19 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             var patchedSls = ParseStateLifecycleSpecs(root);
             if (patchedSls.Length > 0)
             {
-                foreach (var s in patchedSls)
+                if (!scopeProfile.RequiresStateMachine)
                 {
-                    var prevId = slMap.TryGetValue(s.EntityName, out var ex) ? ex.Id : null;
-                    slMap[s.EntityName] = s with { Id = ResolveStableId(prevId, s.Id, slUsed, "sl") };
+                    foreach (var s in patchedSls) rejectedOverEngineered.Add($"StateLifecycle:{s.EntityName}");
                 }
-                repairedSections.Add("stateLifecycles");
+                else
+                {
+                    foreach (var s in patchedSls)
+                    {
+                        var prevId = slMap.TryGetValue(s.EntityName, out var ex) ? ex.Id : null;
+                        slMap[s.EntityName] = s with { Id = ResolveStableId(prevId, s.Id, slUsed, "sl") };
+                    }
+                    repairedSections.Add("stateLifecycles");
+                }
             }
 
             var invUsed = new HashSet<string>(bp.BusinessInvariants.Select(x => x.Id).Where(x => !string.IsNullOrWhiteSpace(x)), StringComparer.OrdinalIgnoreCase);
@@ -2905,15 +3136,18 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 OpenQuestionsAndRisks = finalOpenRisks
             };
 
-            var (postFindings, postCoverage) = DesignContractConsistencyValidator.ValidateWithCoverage(repairedBp, confirmedDecisions: confirmedAnswers);
+            var (postFindings, postCoverage) = DesignContractConsistencyValidator.ValidateWithCoverage(repairedBp, confirmedDecisions: confirmedAnswers, requirementText: requirementText);
             var resolvedCount = Math.Max(0, blockingFindings.Length - postFindings.Count(f => f.IsBlocking));
+            var rawRepairSummary = GetStr(root, "summary") ?? $"完成第 {passNumber} 輪契約增量修補，解決 {resolvedCount} 項阻擋問題。";
+            if (rejectedOverEngineered.Count > 0)
+                rawRepairSummary += $"（已拒絕未經來源支持之過度設計補丁：{string.Join("、", rejectedOverEngineered.Distinct())}）";
             var repairRecord = new AiContractRepairRecord(
                 passNumber,
                 blockingFindings.Select(f => f.Id).ToArray(),
                 repairedSections.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
                 resolvedCount,
                 postFindings.Count(f => f.IsBlocking),
-                Truncate(GetStr(root, "summary") ?? $"完成第 1 輪契約增量修補，解決 {resolvedCount} 項阻擋問題。", 400));
+                Truncate(rawRepairSummary, 400));
 
             // Downgrade any CapabilityMappings affected by remaining blocking DesignContradictions (cannot stay Covered!)
             var updatedMappings = repairedBp.CapabilityMappings.ToArray();
@@ -2957,9 +3191,11 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 0,
                 blockingFindings.Length,
                 $"第 1 輪契約增量修補未完成（{ex.GetType().Name}），已保留原始藍圖並如實保留 {blockingFindings.Length} 項一致性問題。");
+            var fallbackCov = DesignContractConsistencyValidator.EvaluateOverallCoverage(bp, null, confirmedAnswers, initialFindings, requirementText);
             return bp with
             {
                 ContractFindings = initialFindings,
+                ContractCoverage = fallbackCov,
                 ContractRepairHistory = bp.ContractRepairHistory.Append(diag).ToArray()
             };
         }
@@ -2985,7 +3221,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         List<GateSharedInterfaceEvidence> SharedInterfaces,
         string DesignScope,
         AiDesignBlueprint? ContractBlueprint = null,
-        List<(string Key, string Question, string Answer)>? ConfirmedDecisions = null);
+        List<(string Key, string Question, string Answer)>? ConfirmedDecisions = null,
+        string RequirementText = "");
 
     private static bool IsPlaceholderEvidence(string? text)
     {
@@ -3049,6 +3286,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         var reqCaps = new List<AiRequiredCapability>();
         var sharedIfs = new List<GateSharedInterfaceEvidence>();
         var designScope = DesignMaturityGateEvaluator.ScopeUnconfirmed;
+        var requirementText = "";
         AiDesignBlueprint? contractBp = null;
         var confirmedQa = new List<(string Key, string Question, string Answer)>();
         var foundAuthoritative = false;
@@ -3185,6 +3423,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                             confirmedQa.Add((qk, qt, ea));
                     }
                 }
+                var cStage1Aops = ParseRequiredAtomicOperations(rootEl, isStage1: true, propName: "stage1AtomicOperations");
                 var cAops = ParseRequiredAtomicOperations(rootEl);
                 var cEnums = ParseEnumContracts(rootEl);
                 var cDms = ParseDataModelSpecs(rootEl);
@@ -3198,6 +3437,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 var cSec = GetStr(rootEl, "securityPermissionsAndErrors") ?? "";
                 var cRisks = GetStrArray(rootEl, "openQuestionsAndRisks");
                 var cReqSummary = GetStr(rootEl, "requirementText") ?? "";
+                if (!string.IsNullOrWhiteSpace(cReqSummary)) requirementText = cReqSummary;
                 if (cAops.Length > 0 || cEnums.Length > 0 || cDms.Length > 0 || cSls.Length > 0 || cDtos.Length > 0 || cOps.Length > 0 || cErrs.Length > 0 || cInvs.Length > 0 || cAsserts.Length > 0 || !string.IsNullOrWhiteSpace(cSec))
                 {
                     var sIfContracts = sharedIfs.Select(s => new AiSharedInterfaceContract(s.InterfaceName, s.BusinessPurpose, s.ContractOperations, s.ConcreteAdapters, "", s.UnverifiedCapabilities)).ToArray();
@@ -3207,6 +3447,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     {
                         RequiredCapabilities = reqCaps.ToArray(),
                         SharedInterfaces = sIfContracts,
+                        Stage1AtomicOperations = cStage1Aops,
                         RequiredAtomicOperations = cAops,
                         EnumContracts = cEnums,
                         CoreDataModels = cDms,
@@ -3225,7 +3466,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             throw new QualityGateEvidenceException(
                 "品質 Gate 缺少有效權威輸入證據（ai-quality-gate-input），依 Fail-Closed 原則阻止本次品質檢查完成，不得以模型自評替代。");
 
-        return new GateInputEvidence(true, selectedByName, reqCaps, sharedIfs, designScope, contractBp, confirmedQa);
+        return new GateInputEvidence(true, selectedByName, reqCaps, sharedIfs, designScope, contractBp, confirmedQa, requirementText);
     }
 
     private static List<string> EvaluateActiveModulesCoverageEvidence(

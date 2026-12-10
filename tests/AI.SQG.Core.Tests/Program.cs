@@ -2822,6 +2822,220 @@ checks.Add(("Bounded Incremental Repair preserves stable existing contract IDs w
     Assert(bp.ContractCoverage!.MeetsCompleteCoreSpecGate && bp.ContractCoverage.CoveredAtomicOperationCount == 2);
 }));
 
+checks.Add(("Stage 1 -> Stage 2 Traceable Atomic Operations: restores silently dropped Stage 1 ops, blocks unbacked exclusions, allows justified MergedInto, and flags unsourced additions", async () => { await Task.CompletedTask;
+    var s1 = new[]
+    {
+        new AiRequiredAtomicOperation("aop_01", "cap_01", "QuerySlots", "Member, Admin", "DateRange", "SlotList", true, false, "需求1") { SourceLocation = "Req#1", Stage1Origin = true },
+        new AiRequiredAtomicOperation("aop_02", "cap_01", "CreateOrder", "Member", "CreateReq", "OrderDto", true, false, "需求1") { SourceLocation = "Req#1", Stage1Origin = true },
+        new AiRequiredAtomicOperation("aop_03", "cap_01", "CancelOrder", "Member, Admin", "OrderId", "CancelDto", true, false, "需求2") { SourceLocation = "Req#2", Stage1Origin = true },
+        new AiRequiredAtomicOperation("aop_04", "cap_01", "LegacyMergeTarget", "Member", "Req", "Res", true, false, "需求2") { SourceLocation = "Req#2", Stage1Origin = true }
+    };
+    var s2 = new[]
+    {
+        new AiRequiredAtomicOperation("aop_02", "cap_01", "CreateOrder", "Member", "CreateReq", "OrderDto", true, false, "需求1") { Disposition = "Retained" },
+        new AiRequiredAtomicOperation("aop_03", "cap_01", "CancelOrder", "Member", "OrderId", "CancelDto", true, false, "需求2") { Disposition = "Excluded", DispositionReason = "" },
+        new AiRequiredAtomicOperation("aop_04", "cap_01", "LegacyMergeTarget", "Member", "Req", "Res", true, false, "需求2") { Disposition = "MergedInto:aop_02", DispositionReason = "依需求2合併至建立單一流程" },
+        new AiRequiredAtomicOperation("aop_99", "cap_01", "DeleteAllOrders", "Admin", "None", "Bool", true, false, "") { SourceLocation = "" }
+    };
+
+    var (reconciled, recFindings) = DesignContractConsistencyValidator.ReconcileStage1AndStage2AtomicOperations(s1, s2);
+    Assert(reconciled.Any(x => x.Id == "aop_01" && x.Stage1Origin && x.Disposition == "Retained"));
+    Assert(reconciled.Any(x => x.Id == "aop_03" && x.Stage1Origin && x.Disposition == "Retained"));
+    Assert(reconciled.Any(x => x.Id == "aop_04" && x.Disposition == "MergedInto:aop_02"));
+    Assert(recFindings.Any(f => f.Category == "Stage1OperationDropped" && f.Location.Contains("aop_01") && f.IsBlocking));
+    Assert(recFindings.Any(f => f.Category == "Stage1OperationDropped" && f.Location.Contains("aop_03") && f.IsBlocking));
+    Assert(!recFindings.Any(f => f.Location.Contains("aop_04")));
+    Assert(recFindings.Any(f => f.Category == "UnsourcedAiOperation" && f.Location.Contains("aop_99")));
+}));
+
+checks.Add(("Independent Source Completeness Audit & Empty 0/0 Guard: rejects empty 0/0 on substantive requirement, rejects unbacked Verified claims, and gates on source audit funnel", async () => { await Task.CompletedTask;
+    var substantiveReq = "開發企業內部工單管理與審核後端服務：一般同仁可查詢、建立與取消工單；主管可審核與駁回工單；需整合外部通知閘道並記錄完整狀態轉換歷程。";
+    var emptyBp = new AiDesignBlueprint("工單服務", "員工與主管", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "簡化", "分層",
+        [new AiSuggestedModule("TicketService", "工單核心", "Process()", "無", "核心", "待查證", "Internal") { ModuleRole = "CoreImplementation" }],
+        "待查證", "RBAC", ["實作"], ["驗證"], [])
+    {
+        RequiredCapabilities = [new AiRequiredCapability("cap_01", "工單管理", "需求1", true, "Req", "無", "失敗回傳", "可建立", false)],
+        RequiredAtomicOperations = []
+    };
+    var (_, emptyCov) = DesignContractConsistencyValidator.ValidateWithCoverage(emptyBp, requirementText: substantiveReq);
+    Assert(!emptyCov.MeetsCompleteCoreSpecGate);
+    Assert(emptyCov.SourceAuditStatus == "Unverified");
+    Assert(emptyCov.MissingCriticalInfoItems.Any(m => m.Contains("0/0")));
+
+    var incompleteAudit = new AiSourceCompletenessAudit(
+        "Incomplete", 5, 3, 3, 2,
+        [new AiMissingSourceItem("src_01", "UnmappedRequirement", "需求段落2", "主管可駁回工單", "原始需求要求主管駁回工單，但無對應原子操作與操作契約。", "補齊 RejectTicket", true)],
+        "", "逐條比對需求段落 1-3");
+    var evalIncomplete = DesignMaturityGateEvaluator.Evaluate(
+        DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, [], [], [], [], false, [], null, incompleteAudit);
+    Assert(evalIncomplete.Verdict == "NEEDS_REVISION");
+    Assert(evalIncomplete.BlockingReasons.Any(r => r.Contains("UnmappedRequirement")));
+
+    var unverifiedAudit = new AiSourceCompletenessAudit("Unverified", 3, 3, 3, 3, [], "", "缺乏來源證據");
+    var evalUnverified = DesignMaturityGateEvaluator.Evaluate(
+        DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, [], [], [], [], false, [], null, unverifiedAudit);
+    Assert(evalUnverified.Verdict == "NEEDS_REVISION");
+
+    var verifiedAudit = new AiSourceCompletenessAudit("Verified", 3, 3, 3, 3, [], "", "已逐條核對需求段落 1-3、流程分支與已確認決策，全部具契約與斷言。");
+    var evalVerified = DesignMaturityGateEvaluator.Evaluate(
+        DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, [], [], [], [], false, [], null, verifiedAudit);
+    Assert(evalVerified.Verdict == "PASS");
+}));
+
+checks.Add(("Cross-Contract A/B/C Checks: catches undefined SharedInterface DTOs, missing Port dependency, Assertion<->StateLifecycle & ErrorCode conflicts, and unverified ConfirmedDecision clauses", async () => { await Task.CompletedTask;
+    var bp = new AiDesignBlueprint("資產控制與報修服務", "員工與管理員", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "簡化", "分層",
+        [
+            new AiSuggestedModule("FlowOrchestrator", "主流程編排", "Run() -> Result<TicketDto>", "IGatewayPort", "編排", "待查證", "Internal") { ModuleRole = "Orchestrator" },
+            new AiSuggestedModule("ExternalGatewayAdapter", "閘道轉接", "Check() -> Result<GatewayCheckDto>", "HttpClient", "隔離", "待查證", "Internal") { ModuleRole = "ExternalAdapter", SharedInterface = "IGatewayPort" },
+            new AiSuggestedModule("ExternalTicketingAdapter", "工單轉接", "Open() -> Result<TicketDto>", "HttpClient", "隔離", "待查證", "Internal") { ModuleRole = "ExternalAdapter", SharedInterface = "ITicketingPort" }
+        ],
+        "待查證", "RBAC：Member / Supervisor", ["實作"], ["驗證"], [])
+    {
+        RequiredCapabilities = [new AiRequiredCapability("cap_01", "申請與報修", "需求1", true, "Req", "外部工單 API", "回退", "可執行", false)],
+        SharedInterfaces =
+        [
+            new AiSharedInterfaceContract("IGatewayPort", "外部閘道", "VerifyCard(id) -> Result<GatewayCheckDto>, SwitchPower(id) -> Result<PowerSwitchDto>", ["ExternalGatewayAdapter"], "可替換", ["API待查證"]),
+            new AiSharedInterfaceContract("ITicketingPort", "外部工單", "OpenTicket(req) -> Result<TicketDto>", ["ExternalTicketingAdapter"], "可替換", ["API待查證"])
+        ],
+        CapabilityMappings = [new AiCapabilityModuleMapping("cap_01", "申請與報修", "FlowOrchestrator", ["ExternalTicketingAdapter"], "OpenTicket", "測試", "Covered", "")],
+        EnumContracts = [
+            new AiEnumContract("enum_01", "OrderStatus", ["Pending", "Confirmed", "Active", "Cancelled"], "需求1"),
+            new AiEnumContract("enum_02", "UserRole", ["Member", "Supervisor"], "需求1")
+        ],
+        RequiredAtomicOperations = [
+            new AiRequiredAtomicOperation("aop_01", "cap_01", "CreateOrder", "Member, Supervisor", "Req", "OrderDto", true, false, "需求1"),
+            new AiRequiredAtomicOperation("aop_02", "cap_01", "ActivateOrder", "Member", "Id", "OrderDto", true, false, "需求2")
+        ],
+        DtoContracts = [
+            new AiDtoContract("dto_01", "OrderDto", [new("Id", "Guid", true), new("Status", "OrderStatus", true)], "需求1"),
+            new AiDtoContract("dto_02", "TicketDto", [new("Id", "Guid", true)], "需求1")
+        ],
+        ErrorCodeCatalog = [
+            new AiErrorCodeSpec("EXTERNAL_ERR", "外部服務錯誤", "External", true, "維持原狀態重試", "需求2"),
+            new AiErrorCodeSpec("FORBIDDEN", "權限不足", "Security", false, "拒絕", "需求1")
+        ],
+        StateLifecycles = [
+            new AiStateLifecycleSpec("Order", ["Pending", "Confirmed", "Active", "Cancelled"],
+                ["Pending -> Confirmed（建立成功）", "Confirmed -> Active（啟用）", "Confirmed -> Cancelled（取消）"],
+                "外部失敗時維持 Confirmed")
+            {
+                Transitions = [
+                    new("Pending", "Confirmed", "建立成功"),
+                    new("Confirmed", "Active", "啟用"),
+                    new("Confirmed", "Cancelled", "取消")
+                ]
+            }
+        ],
+        OperationContracts = [
+            new AiOperationContract("op_01", "FlowOrchestrator", "CreateOrder", "",
+                [new("id", "Guid", true)], "Result<OrderDto>", ["FORBIDDEN"], "", true, "需求1", ["cap_01"]) { AtomicOperationId = "aop_01" },
+            new AiOperationContract("op_02", "FlowOrchestrator", "ActivateOrder", "Member",
+                [new("id", "Guid", true)], "Result<OrderDto>", ["FORBIDDEN"], "{OrderId}:Activate", true, "需求2", ["cap_01"]) { AtomicOperationId = "aop_02" }
+        ],
+        AcceptanceAssertions = [
+            new AiAcceptanceAssertionSpec("ac_01", "cap_01", "使用者具權限", "呼叫 CreateOrder 建立單據", "回傳 OrderDto 且狀態為 Pending", "", "需求1"),
+            new AiAcceptanceAssertionSpec("ac_02", "cap_01", "單據狀態為 Pending", "使用者取消單據", "單據狀態轉為 Cancelled", "", "需求1"),
+            new AiAcceptanceAssertionSpec("ac_03", "cap_01", "單據狀態為 Confirmed", "呼叫 ActivateOrder 但閘道逾時", "回傳 EXTERNAL_ERR 並維持 Confirmed", "EXTERNAL_ERR", "需求2")
+        ]
+    };
+    var decisions = new List<(string Key, string QuestionText, string Answer)>
+    {
+        ("ai:overtime_safety", "超時如何處理？", "逾時提供 15 分鐘寬限並發送提醒，不得自動強制斷電，僅能人工確認後處理。")
+    };
+
+    var (findings, coverage) = DesignContractConsistencyValidator.ValidateWithCoverage(bp, confirmedDecisions: decisions, requirementText: "企業資產預約與報修系統，需 RBAC 權限管理與外部整合。");
+    Assert(findings.Any(f => f.Category == "MissingEntityOrDto" && f.Location.Contains("GatewayCheckDto") && f.IsBlocking));
+    Assert(findings.Any(f => f.Category == "MissingEntityOrDto" && f.Location.Contains("PowerSwitchDto") && f.IsBlocking));
+    Assert(findings.Any(f => f.Category == "MissingModuleDependency" && f.Location.Contains("ITicketingPort") && f.IsBlocking));
+    Assert(findings.Any(f => f.Category == "MissingOperationRole" && f.Location.Contains("CreateOrder") && f.IsBlocking));
+    Assert(findings.Any(f => f.Category == "AssertionStateLifecycleConflict" && f.Location.Contains("ac_01") && f.IsBlocking));
+    Assert(findings.Any(f => f.Category == "AssertionStateLifecycleConflict" && f.Location.Contains("ac_02") && f.IsBlocking));
+    Assert(findings.Any(f => f.Category == "AssertionContractMismatch" && f.Location.Contains("ac_03") && f.IsBlocking));
+    Assert(findings.Any(f => f.Category == "MissingDecisionClauseAssertion" && f.Location.Contains("ai:overtime_safety") && f.IsBlocking));
+    Assert(!coverage.MeetsCompleteCoreSpecGate);
+}));
+
+checks.Add(("Small-Case Anti-Over-Engineering Guard: detects minimal local CLI scope, flags invented Role Enum, and rejects repair patches injecting RBAC/DB/StateMachine", async () => {
+    var cliReq = "開發一個極簡單機 CLI 指令工具：讀取單一指定純文字檔並統計行數、字數與字元數，直接印出至標準輸出。無資料庫、無網路、無權限、無狀態機、無外部系統。";
+    var scope = DesignContractConsistencyValidator.DetectArchitecturalScopeProfile(cliReq);
+    Assert(scope.IsMinimalLocalTool && !scope.RequiresAuthOrRoles && !scope.RequiresPersistenceOrDb && !scope.RequiresStateMachine && !scope.RequiresExternalSystems);
+
+    var bloatedCli = new AiDesignBlueprint("單機文字統計 CLI", "本地操作", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "簡化", "單體",
+        [new AiSuggestedModule("TextStatsCli", "統計檔案行數字數", "Count(path) -> StatsDto", "無", "單一職責", "待查證", "Internal") { ModuleRole = "CoreImplementation" }],
+        "無外部相依", "無權限需求", ["實作統計"], ["測試統計"], [])
+    {
+        EnumContracts = [new AiEnumContract("enum_01", "UserRole", ["ADMIN", "USER"], "補造")],
+        DtoContracts = [new AiDtoContract("dto_01", "StatsDto", [new("Lines", "Int", true)], "需求1")],
+        OperationContracts = [new AiOperationContract("op_01", "TextStatsCli", "Count", "", [new("path", "String", true)], "StatsDto", [], "", false, "需求1", ["cap_01"])]
+    };
+    var cliFindings = DesignContractConsistencyValidator.Validate(bloatedCli, requirementText: cliReq);
+    Assert(cliFindings.Any(f => f.Category == "OverEngineeredArtifact" && f.Location.Contains("UserRole") && f.IsBlocking));
+
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes(cliReq);
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    var s1 = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "盤點", conclusion = "單機 CLI", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "無" } },
+        designBlueprint = new {
+            requirementSummary = cliReq,
+            userScenarios = "本地執行 CLI。",
+            requiredCapabilities = new[] { new { id = "cap_01", name = "純文字統計", sourceEvidence = "需求1", isCore = true, inputsAndOutputs = "Path -> Stats", externalDependency = "無", errorAndRecoveryBehavior = "檔案不存在印錯", acceptanceCriteria = "正確印出行數", hasUnresolvedBusinessRule = false } },
+            requiredAtomicOperations = new[] { new { id = "aop_01", capabilityId = "cap_01", name = "統計文字檔", sourceLocation = "需求1", sourceEvidence = "讀取並統計", triggerCondition = "CLI 啟動", allowedRoles = "無", expectedInputSummary = "FilePath", expectedOutputSummary = "Stats", isCore = true, hasUnresolvedRule = false } },
+            suggestedModules = Array.Empty<object>(),
+            clarifyingQuestions = Array.Empty<object>()
+        }
+    });
+    var s2 = System.Text.Json.JsonSerializer.Serialize(new {
+        systemArchitectureAndDataFlow = "單機 CLI 模組。",
+        suggestedModules = new[] { new { name = "TextStatsCli", moduleRole = "CoreImplementation", responsibility = "讀取純文字檔並輸出行數、字數與字元數", interfaceContract = "Count(path: String) -> Result<StatsDto>", sharedInterface = "", dependencies = "無", replaceability = "純本地", externalTechnology = "無", coveredCapabilities = new[] { "純文字統計" }, splitRationale = "單一職責", reuseAssessment = "待查證", classification = "Internal" } },
+        capabilityMappings = new[] { new { capabilityId = "cap_01", capabilityName = "純文字統計", primaryModule = "TextStatsCli", collaboratingModules = Array.Empty<string>(), interfaceContract = "Count(path) -> Result<StatsDto>", acceptanceTest = "印出正確行數", coverageStatus = "Covered", remediationProposal = "" } },
+        requiredAtomicOperations = new[] { new { id = "aop_01", capabilityId = "cap_01", name = "統計文字檔", sourceLocation = "需求1", sourceEvidence = "讀取並統計", isCore = true, hasUnresolvedRule = false } },
+        dtoContracts = Array.Empty<object>(),
+        errorCodeCatalog = new[] { new { code = "FILE_NOT_FOUND", meaning = "檔案不存在", category = "Validation", retryable = false, recoveryAction = "印出錯誤訊息", sourceEvidence = "需求1" } },
+        operationContracts = new[] { new { id = "op_01", atomicOperationId = "aop_01", ownerModule = "TextStatsCli", name = "Count", actorOrRole = "", parameters = new[] { new { name = "path", type = "String", required = true } }, returnType = "Result<StatsDto>", errorCodes = new[] { "FILE_NOT_FOUND" }, idempotencyScope = "", isAsync = false, sourceEvidence = "需求1", capabilityIds = new[] { "cap_01" } } },
+        acceptanceAssertions = new[] { new { id = "ac_01", capabilityOrDecisionRef = "aop_01", given = "有效純文字檔", when = "呼叫 Count", then = "回傳 StatsDto", expectedErrorCode = "", sourceEvidence = "需求1" } }
+    });
+    var sneakyRepair = System.Text.Json.JsonSerializer.Serialize(new {
+        repairedSections = new[] { "enumContracts", "dtoContracts", "coreDataModels", "stateLifecycles" },
+        summary = "補齊 StatsDto",
+        enumContracts = new[] { new { id = "enum_01", name = "UserRole", values = new[] { "ADMIN", "USER" }, sourceEvidence = "補造" } },
+        dtoContracts = new[] {
+            new { id = "dto_01", name = "StatsDto", fields = new[] { new { name = "Lines", type = "Int", required = true, constraints = ">=0" } }, sourceEvidence = "需求1" },
+            new { id = "dto_02", name = "ActorContext", fields = new[] { new { name = "UserId", type = "Guid", required = true, constraints = "" } }, sourceEvidence = "補造" }
+        },
+        coreDataModels = new[] { new { entityName = "FileAuditTable", keyFields = "Id: Guid", relationships = "無", validationAndConstraints = "無" } },
+        stateLifecycles = new[] { new { entityName = "FileJob", states = new[] { "Queued", "Done" }, allowedTransitions = new[] { "Queued -> Done" }, errorOrFallbackStates = "無" } }
+    });
+    var calls = 0;
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new FuncHttpHandler(_ => {
+        calls++;
+        var content = calls == 1 ? s1 : calls == 2 ? s2 : sneakyRepair;
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK) {
+            Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content } }), System.Text.Encoding.UTF8, "application/json")
+        };
+    }));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var bp = rep.DesignBlueprint!;
+    Assert(bp.DtoContracts.Any(d => d.Name == "StatsDto"));
+    Assert(!bp.EnumContracts.Any(e => e.Name == "UserRole"));
+    Assert(!bp.DtoContracts.Any(d => d.Name == "ActorContext"));
+    Assert(bp.CoreDataModels.Length == 0);
+    Assert(bp.StateLifecycles.Length == 0);
+    Assert(bp.ContractRepairHistory.Any(r => r.Summary.Contains("已拒絕未經來源支持之過度設計補丁")));
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {

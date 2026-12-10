@@ -157,6 +157,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             requiredCapabilities=latestDesignAi?.DesignBlueprint?.RequiredCapabilities ?? [],
             sharedInterfaces=latestDesignAi?.DesignBlueprint?.SharedInterfaces ?? [],
             capabilityMappings=latestDesignAi?.DesignBlueprint?.CapabilityMappings ?? [],
+            stage1AtomicOperations=latestDesignAi?.DesignBlueprint?.Stage1AtomicOperations ?? [],
             requiredAtomicOperations=latestDesignAi?.DesignBlueprint?.RequiredAtomicOperations ?? [],
             enumContracts=latestDesignAi?.DesignBlueprint?.EnumContracts ?? [],
             coreDataModels=latestDesignAi?.DesignBlueprint?.CoreDataModels ?? [],

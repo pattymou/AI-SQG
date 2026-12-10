@@ -206,6 +206,7 @@ public sealed record AiDesignBlueprint(
     public AiEnumContract[] EnumContracts {get;init;}=[];
     public AiContractConsistencyFinding[] ContractFindings {get;init;}=[];
     public AiContractRepairRecord[] ContractRepairHistory {get;init;}=[];
+    public AiRequiredAtomicOperation[] Stage1AtomicOperations {get;init;}=[];
     public AiContractCoverageSummary? ContractCoverage {get;init;}
     public string ArchitectureAnalysisMode {get;init;}="SinglePass";
 }
@@ -321,6 +322,7 @@ public sealed record AiDesignQualityReport(
     public string MaturityScopeDisclosure {get;init;}="";
     public AiContractConsistencyFinding[] ContractConsistencyFindings {get;init;}=[];
     public AiContractCoverageSummary? ContractCoverage {get;init;}
+    public AiSourceCompletenessAudit? SourceCompletenessAudit {get;init;}
 }
 
 public sealed record DesignMaturityEvaluation(
@@ -389,7 +391,8 @@ public static class DesignMaturityGateEvaluator
         IReadOnlyList<AiCapabilityCoverageFinding> coverageFindings,
         bool hasUnbackedRawBlockers = false,
         IReadOnlyList<AiContractConsistencyFinding>? contractFindings = null,
-        AiContractCoverageSummary? contractCoverage = null)
+        AiContractCoverageSummary? contractCoverage = null,
+        AiSourceCompletenessAudit? sourceAudit = null)
     {
         var scope = NormalizeScope(designScope);
         var normalizedGaps = new List<AiSpecGapFinding>(specGaps.Count);
@@ -484,11 +487,18 @@ public static class DesignMaturityGateEvaluator
                 AddReason($"契約一致性問題（{cf.Category}／{cf.IssueKind} @ {cf.Location}）：{cf.Description}");
         }
 
+        var blockingSourceItems = (sourceAudit?.MissingSourceItems ?? []).Where(x => x.IsBlocking).ToArray();
+        foreach (var ms in blockingSourceItems.Take(8))
+            AddReason($"原始來源反向稽核遺漏（{ms.Kind} @ {ms.SourceLocation}）：{ms.Description}");
+        var unverifiedSourceAudit = sourceAudit is not null && sourceAudit.AuditStatus is "Incomplete" or "Unverified";
+        if (unverifiedSourceAudit && blockingSourceItems.Length == 0)
+            AddReason($"原始來源完整性反向稽核狀態為 {sourceAudit!.AuditStatus}（未取得充分來源覆蓋證據，不可宣稱完整通過）：{sourceAudit.EvidenceSummary}");
+
         var incompleteCoreCoverage = contractCoverage is not null && !contractCoverage.MeetsCompleteCoreSpecGate;
-        if (incompleteCoreCoverage && blockingContracts.Length == 0)
+        if (incompleteCoreCoverage && blockingContracts.Length == 0 && blockingSourceItems.Length == 0 && !unverifiedSourceAudit)
             AddReason($"整體契約覆蓋未達完整門檻：{contractCoverage!.Summary}");
 
-        var hasVerifiedBlocker = blockingOverlaps.Length > 0 || blockingAnswers.Length > 0 || blockingGaps.Length > 0 || blockingCoverage.Length > 0 || blockingContracts.Length > 0 || incompleteCoreCoverage;
+        var hasVerifiedBlocker = blockingOverlaps.Length > 0 || blockingAnswers.Length > 0 || blockingGaps.Length > 0 || blockingCoverage.Length > 0 || blockingContracts.Length > 0 || blockingSourceItems.Length > 0 || unverifiedSourceAudit || incompleteCoreCoverage;
 
         string verdict;
         string disclosure = "";
