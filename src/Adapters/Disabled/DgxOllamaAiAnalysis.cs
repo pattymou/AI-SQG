@@ -588,7 +588,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     }
                   ],
                   "sourceCompletenessAudit": {
-                    "auditStatus": "Verified|Incomplete|Unverified（必須重新逐條比對 requirementText、userAttachments、flowchartAnalysis、qaRecords！不可輕信 requiredAtomicOperations 自己宣稱完整；凡發現任一原始需求動作、流程分支、異常恢復或已確認決策條款遺漏，必須為 Incomplete；無法確認則為 Unverified；唯有具明確來源比對證據且無遺漏始可為 Verified）",
+                    "auditStatus": "Verified|SemanticReviewRequired|Incomplete|Unverified（必須直接重讀原始 requirementText、userAttachments、flowchartAnalysis、qaRecords，不可只信 Stage 1/2 清單！凡發現任一原始需求動作、管理者入口、背景排程、人工例外分支、異常恢復或已確認決策條款遺漏，必須為 Incomplete；若屬自然語言／視覺語意無法確定性證明，標示 SemanticReviewRequired；缺乏依據為 Unverified）",
                     "sourceRequiredOperationCount": 0,
                     "emptyOperationListJustification": "僅當 requiredAtomicOperations 為 0 時說明原始需求是否確實無操作需求，否則空字串",
                     "evidenceSummary": "具體說明已逐條比對哪些原始需求段落、流程分支與已確認決策（空白不可宣稱 Verified）",
@@ -689,14 +689,25 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                       "hasUnresolvedBusinessRule": false
                     }
                   ],
+                  "sourceRequirements": [
+                    {
+                      "id": "src_req_01",
+                      "location": "原始需求條目編號／流程圖節點名稱／已確認決策鍵（如 ai:xxx）／附件章節",
+                      "verbatimExcerpt": "直接引述自原始輸入之可核對原文片段（禁止改寫成原文不存在的詞彙）",
+                      "expectedBehavior": "該來源要求的具體行為、條件、狀態變化或異常處置",
+                      "mappedCapabilityIds": ["cap_01"],
+                      "mappedAtomicOperationIds": ["aop_01"],
+                      "resolutionStatus": "Covered|PendingConfirmation|Unmapped|NotApplicable"
+                    }
+                  ],
                   "requiredAtomicOperations": [
                     {
                       "id": "aop_01",
                       "capabilityId": "cap_01",
-                      "name": "逐一從原始需求、流程圖節點／分支／異常路徑、已確認業務決策與附件規格盤點的具體原子操作（例：查詢、建立、修改、取消、簽到、簽退、排程檢查、人工解鎖、匯出等；嚴禁漏列任何原需求明確操作，亦禁止依通用 CRUD 模板自行補造原需求未提及的操作；若原始需求明確無權限／無資料庫／無狀態機／無外部系統，絕不可補造 RBAC 或資料庫操作！）",
+                      "name": "逐一從 sourceRequirements（原始需求、流程圖分支／恢復路徑、已確認決策與附件）拆解的具體原子操作。請系統性核對四大易漏觸發類型：(1) 管理者／維護條目括弧內每個明確提及的獨立動作（如新增／修改／停用／恢復／改派他人紀錄皆須分開列出，不可籠統合併為單一維護）；(2) 背景排程與時間驅動觸發（如逾時自動取消、違規累計、寬限期提醒、定時批次）；(3) 人工例外處置與狀態恢復分支（如人工確認後分別執行的強制終止、延時、強制解鎖或覆核）；(4) 流程圖異常／回退與跨條件分流動作。嚴禁依通用 CRUD 模板補造原來源未提及的操作；若原需求明確無權限／無資料庫／無狀態機／無外部系統，絕不可補造 RBAC、DB 或 Adapter 操作！",
                       "sourceLocation": "原始需求段落編號／流程圖節點名稱／已確認決策鍵（如 ai:xxx）／附件章節",
-                      "sourceEvidence": "對應原始需求原文依據（精煉引述）",
-                      "triggerCondition": "觸發條件（使用者主動呼叫／管理者操作／背景排程／異常恢復事件）",
+                      "sourceEvidence": "直接引述自原始需求／已確認決策之可核對原文（須與原文相符）",
+                      "triggerCondition": "觸發條件（使用者主動呼叫／管理者入口／背景排程／人工例外確認／異常恢復事件）",
                       "allowedRoles": "允許角色（僅需求有權限區分時填寫；無權限單機工具填「無」）",
                       "expectedInputSummary": "預期輸入摘要",
                       "expectedOutputSummary": "預期輸出／狀態變化結果",
@@ -1634,6 +1645,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
 
         var rawStatus = (GetStr(saEl, "auditStatus", "status") ?? "Unverified").Trim();
         var status = rawStatus.Equals("Verified", StringComparison.OrdinalIgnoreCase) ? "Verified"
+            : rawStatus.Equals("SemanticReviewRequired", StringComparison.OrdinalIgnoreCase) ? "SemanticReviewRequired"
             : rawStatus.Equals("Incomplete", StringComparison.OrdinalIgnoreCase) ? "Incomplete" : "Unverified";
         var srcReqCount = TryGetPropCI(saEl, "sourceRequiredOperationCount", out var cntEl) && cntEl.ValueKind == JsonValueKind.Number && cntEl.TryGetInt32(out var n) && n >= 0
             ? n : coreAops.Length;
@@ -1683,7 +1695,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         if (status == "Verified" && effectiveSrcCount > contractedCount)
             status = "Incomplete";
 
-        return new AiSourceCompletenessAudit(
+        var rawAudit = new AiSourceCompletenessAudit(
             status,
             effectiveSrcCount,
             coreAops.Length,
@@ -1692,6 +1704,12 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             items.ToArray(),
             emptyJustif,
             evSummary);
+
+        // Run deterministic Source Evidence Closure verification against ACTUAL raw inputs (NEVER trust LLM self-certified Verified!)
+        if (gateInput.SourceCorpus is { Count: > 0 })
+            return DesignContractConsistencyValidator.VerifySourceEvidenceClosure(bp, gateInput.SourceCorpus, gateInput.ConfirmedDecisions, rawAudit);
+
+        return rawAudit;
     }
 
     private const int MaxSupportedModules = 32;
@@ -2014,6 +2032,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             RequiredCapabilities = requiredCapabilities,
             SharedInterfaces = sharedInterfaces,
             CapabilityMappings = capabilityMappings,
+            SourceRequirements = ParseSourceRequirements(bp),
             Stage1AtomicOperations = ParseRequiredAtomicOperations(bp, isStage1: true),
             RequiredAtomicOperations = ParseRequiredAtomicOperations(bp, isStage1: true),
             ArchitectureAnalysisMode = requiredCapabilities.Length > 0 && modules.Length > 0 ? "SinglePassWithInventory" : "SinglePass"
@@ -2180,6 +2199,36 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 Truncate(name, 80),
                 vals,
                 Truncate(GetStr(item, "sourceEvidence", "source") ?? "權威列舉定義", 200)));
+        }
+        return list.ToArray();
+    }
+
+    private static AiSourceRequirementItem[] ParseSourceRequirements(JsonElement container)
+    {
+        var list = new List<AiSourceRequirementItem>();
+        if (!TryGetPropCI(container, "sourceRequirements", out var el) || el.ValueKind != JsonValueKind.Array)
+            return [];
+        foreach (var item in el.EnumerateArray().Take(64))
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var excerpt = (GetStr(item, "verbatimExcerpt", "excerpt", "sourceQuote", "quote") ?? "").Trim();
+            var behavior = (GetStr(item, "expectedBehavior", "behavior", "description") ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(excerpt) && string.IsNullOrWhiteSpace(behavior)) continue;
+            var rawSt = (GetStr(item, "resolutionStatus", "status") ?? "Covered").Trim();
+            var status = rawSt is "Covered" or "PendingConfirmation" or "Unmapped" or "NotApplicable" ? rawSt : "Covered";
+            list.Add(new AiSourceRequirementItem(
+                Truncate(GetStr(item, "id") ?? $"src_req_{list.Count + 1:00}", 40),
+                Truncate(GetStr(item, "sourceInputId") ?? "", 64),
+                Truncate(GetStr(item, "sourceVersion") ?? "", 24),
+                Truncate(GetStr(item, "sourceDigest") ?? "", 80),
+                Truncate(GetStr(item, "location", "sourceLocation") ?? "原始需求", 160),
+                Truncate(excerpt, 260),
+                Truncate(behavior, 260),
+                GetStrArray(item, "mappedCapabilityIds", "capabilityIds"),
+                GetStrArray(item, "mappedAtomicOperationIds", "atomicOperationIds"),
+                status,
+                TryGetPropCI(item, "citationVerified", out var cv) && cv.ValueKind == JsonValueKind.True,
+                Truncate(GetStr(item, "verificationNote") ?? "", 200)));
         }
         return list.ToArray();
     }
@@ -2626,9 +2675,10 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
             【強制一致性與防遺漏規則】
             1. 嚴禁靜默刪除第一階段 `stage1AtomicOperations` 的任何操作！每一項 `aop_XX` 必須完整保留並建立對應 `operationContracts`（填入 `atomicOperationId`），若確需合併或排除必須標明 `disposition`（`MergedInto:aop_YY` 或 `Excluded`）與具原始需求依據的 `dispositionReason`。
-            2. `sharedInterfaces.contractOperations`、`operationContracts` 與模組介面所引用的每一個自訂 DTO／資料模型皆須於 `dtoContracts` 或 `coreDataModels` 有正式定義。
-            3. `acceptanceAssertions` 所引用的前置／目標狀態轉移必須存在於 `stateLifecycles`，所引用錯誤碼必須存在於對應 `operationContracts.errorCodes`，且每一條已確認業務決策的關鍵數值、分支與安全禁止條款皆須有獨立 Given/When/Then 斷言。
-            4. 嚴格遵守 `architecturalScopeProfile`：若 `requiresAuthOrRoles=false` 禁止產生任何 Role Enum／RBAC／ActorContext；若 `requiresPersistenceOrDb=false` 禁止產生 `coreDataModels`；若 `requiresStateMachine=false` 禁止產生 `stateLifecycles`；若 `requiresExternalSystems=false` 禁止產生無意義 Adapter。
+            2. `sharedInterfaces.contractOperations`、`operationContracts` 與模組介面所引用的**任何自訂型別（不論名稱是否以 Dto 結尾，例如 Status/Info/Payload/Result）**皆須於 `dtoContracts`、`enumContracts` 或 `coreDataModels` 有正式定義；所有資料模型內嵌 `Enum(...)` 皆須同步登錄於 `enumContracts`。
+            3. `stateLifecycles` 中每條非自動狀態轉換（含人工例外處置、排程逾時、管理者解鎖等）必須有對應之 `operationContracts`；所有核心操作契約必須綁定真實適用之 `errorCodes`（禁止留空亦禁止虛構）與 `actorOrRole`（依 `stage1AtomicOperations.allowedRoles`），並嚴禁同一模組產生重複簽章或未綁定 `atomicOperationId` 之孤兒重複操作。
+            4. `acceptanceAssertions` 與 `acceptanceTests` 所引用之狀態、錯誤碼與禁止行為必須與 `stateLifecycles` 及 `operationContracts` 完全一致，且每條已確認業務決策的關鍵數值、分支與安全禁止條款皆須有獨立 Given/When/Then 斷言。
+            5. 嚴格遵守 `architecturalScopeProfile`：若 `requiresAuthOrRoles=false` 禁止產生 Role Enum／RBAC／ActorContext；若 `requiresPersistenceOrDb=false` 禁止產生 `coreDataModels`；若 `requiresStateMachine=false` 禁止產生 `stateLifecycles`；若 `requiresExternalSystems=false` 禁止產生 `sharedInterfaces`、`ExternalAdapter` 或無意義 Port（本地讀檔直接設為一般內部模組 `CoreImplementation` 即可）。
             """;
 
         var confirmedAnswersStage2 = ExtractConcreteAnsweredQuestions(request, store);
@@ -2642,6 +2692,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             resolvedTechnicalItems = stage1.ResolvedTechnicalItems,
             recommendedDesigns = stage1.RecommendedDesigns,
             flowchart = stage1.Flowchart,
+            sourceRequirements = stage1.SourceRequirements,
             requiredCapabilities = stage1.RequiredCapabilities,
             stage1AtomicOperations = stage1.Stage1AtomicOperations
         }, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
@@ -2748,12 +2799,18 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     : dtos.Where(d => !DesignContractConsistencyValidator.IsOverEngineeredDtoForScope(d, scopeProfile)).ToArray();
                 var filteredModels = scopeProfile.RequiresPersistenceOrDb ? dataModels : [];
                 var filteredLifecycles = scopeProfile.RequiresStateMachine ? lifecycles : [];
+                var filteredSharedIfs = scopeProfile.RequiresExternalSystems ? sharedIfs : [];
+                var filteredMods = scopeProfile.RequiresExternalSystems
+                    ? mods
+                    : mods.Select(m => m.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) || !string.IsNullOrWhiteSpace(m.SharedInterface)
+                        ? m with { ModuleRole = "CoreImplementation", SharedInterface = "" }
+                        : m).ToArray();
 
                 var merged = stage1 with
                 {
                     SystemArchitectureAndDataFlow = !string.IsNullOrWhiteSpace(archFlow) ? Truncate(archFlow, 4000) : stage1.SystemArchitectureAndDataFlow,
-                    SuggestedModules = mods,
-                    SharedInterfaces = sharedIfs,
+                    SuggestedModules = filteredMods,
+                    SharedInterfaces = filteredSharedIfs,
                     CapabilityMappings = mappings,
                     NonGoals = nonGoals.Length > 0 ? nonGoals : stage1.NonGoals,
                     CoreDataModels = filteredModels.Length > 0 ? filteredModels : (scopeProfile.RequiresPersistenceOrDb ? stage1.CoreDataModels : []),
@@ -2842,7 +2899,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
               "securityPermissionsAndErrorsPatch": "",
               "resolvedOpenRisksToRemove": []
             }
-            重要規範：所有操作一律統一以 `Result<T>` 封裝回傳；所有角色與狀態列舉必須嚴格使用 `enumContracts` 單一權威成員（禁止混用不同別名）；每項 `requiredAtomicOperations` 必須有獨立對應之 `operationContracts`（含 `atomicOperationId`）；若既有 `operationContracts` 已有對應能力之操作但尚未填入 `atomicOperationId`，請沿用既有 `id` 與英文方法名稱直接原地補填 `atomicOperationId`，禁止重複新增同功能之另一版本方法；修補既有操作（如補齊權限或欄位）時必須保留原已定義之參數與回傳 DTO 型別名稱，禁止任意改名；若確實新引用了尚未存在的自訂型別名稱，必須在同一份修補 JSON 的 `dtoContracts` 或 `enumContracts` 中一併補齊定義，嚴禁引入未定義型別。
+            重要規範：所有操作一律統一以 `Result<T>` 封裝回傳；所有角色與狀態列舉必須嚴格使用 `enumContracts` 單一權威成員（禁止混用不同別名）；每項 `requiredAtomicOperations` 必須有獨立對應之 `operationContracts`（含 `atomicOperationId`、非空且真實適用之 `errorCodes` 與對應 `actorOrRole`），禁止建立重複簽章或未綁定孤兒操作；所有非自動狀態轉移必須有對應操作契約；若既有 `operationContracts` 已有對應能力之操作但尚未填入 `atomicOperationId`，請沿用既有 `id` 與英文方法名稱直接原地補填 `atomicOperationId`，禁止重複新增同功能之另一版本方法；修補既有操作（如補齊權限或欄位）時必須保留原已定義之參數與回傳 DTO 型別名稱，禁止任意改名；若確實新引用了尚未存在的自訂型別名稱，必須在同一份修補 JSON 的 `dtoContracts` 或 `enumContracts` 中一併補齊定義，嚴禁引入未定義型別。
             """;
 
         var jsonOpt = new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
@@ -3222,7 +3279,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         string DesignScope,
         AiDesignBlueprint? ContractBlueprint = null,
         List<(string Key, string Question, string Answer)>? ConfirmedDecisions = null,
-        string RequirementText = "");
+        string RequirementText = "",
+        List<SourceCorpusDocument>? SourceCorpus = null);
 
     private static bool IsPlaceholderEvidence(string? text)
     {
@@ -3287,6 +3345,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         var sharedIfs = new List<GateSharedInterfaceEvidence>();
         var designScope = DesignMaturityGateEvaluator.ScopeUnconfirmed;
         var requirementText = "";
+        var sourceCorpus = new List<SourceCorpusDocument>();
         AiDesignBlueprint? contractBp = null;
         var confirmedQa = new List<(string Key, string Question, string Answer)>();
         var foundAuthoritative = false;
@@ -3423,6 +3482,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                             confirmedQa.Add((qk, qt, ea));
                     }
                 }
+                var cSourceReqs = ParseSourceRequirements(rootEl);
                 var cStage1Aops = ParseRequiredAtomicOperations(rootEl, isStage1: true, propName: "stage1AtomicOperations");
                 var cAops = ParseRequiredAtomicOperations(rootEl);
                 var cEnums = ParseEnumContracts(rootEl);
@@ -3437,7 +3497,38 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 var cSec = GetStr(rootEl, "securityPermissionsAndErrors") ?? "";
                 var cRisks = GetStrArray(rootEl, "openQuestionsAndRisks");
                 var cReqSummary = GetStr(rootEl, "requirementText") ?? "";
-                if (!string.IsNullOrWhiteSpace(cReqSummary)) requirementText = cReqSummary;
+                if (!string.IsNullOrWhiteSpace(cReqSummary))
+                {
+                    requirementText = cReqSummary;
+                    sourceCorpus.Add(new SourceCorpusDocument(inp.Id.ToString("D"), "1", inp.ContentDigest, "Requirement", "原始需求文件", cReqSummary));
+                }
+                if (rootEl.TryGetProperty("userAttachments", out var attEl) && attEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var a in attEl.EnumerateArray())
+                    {
+                        if (a.ValueKind != JsonValueKind.Object) continue;
+                        var fn = GetStr(a, "fileName") ?? "附件";
+                        var ver = a.TryGetProperty("version", out var vp) ? vp.ToString() : "1";
+                        var dig = GetStr(a, "digest") ?? "";
+                        var txt = $"{GetStr(a, "extractedText")}\n{GetStr(a, "humanSummary")}".Trim();
+                        if (!string.IsNullOrWhiteSpace(txt))
+                            sourceCorpus.Add(new SourceCorpusDocument(fn, ver, dig, "Attachment", fn, txt));
+                    }
+                }
+                if (rootEl.TryGetProperty("flowchartAnalysis", out var fcEl) && fcEl.ValueKind == JsonValueKind.Object)
+                {
+                    var fcText = string.Join("\n",
+                        GetStrArray(fcEl, "nodes")
+                        .Concat(GetStrArray(fcEl, "executionSequence"))
+                        .Concat(GetStrArray(fcEl, "decisionBranches"))
+                        .Concat(GetStrArray(fcEl, "recoveryAndLoopPaths"))
+                        .Concat(GetStrArray(fcEl, "inputsAndOutputs"))
+                        .Concat(GetStrArray(fcEl, "externalInteractions")));
+                    if (!string.IsNullOrWhiteSpace(fcText))
+                        sourceCorpus.Add(new SourceCorpusDocument(inp.Id.ToString("D"), "1", inp.ContentDigest, "Flowchart", "流程圖解析節點", fcText));
+                }
+                foreach (var (qk, qt, ea) in confirmedQa)
+                    sourceCorpus.Add(new SourceCorpusDocument(qk, "1", inp.ContentDigest, "ConfirmedDecision", qk, $"{qt}\n{ea}"));
                 if (cAops.Length > 0 || cEnums.Length > 0 || cDms.Length > 0 || cSls.Length > 0 || cDtos.Length > 0 || cOps.Length > 0 || cErrs.Length > 0 || cInvs.Length > 0 || cAsserts.Length > 0 || !string.IsNullOrWhiteSpace(cSec))
                 {
                     var sIfContracts = sharedIfs.Select(s => new AiSharedInterfaceContract(s.InterfaceName, s.BusinessPurpose, s.ContractOperations, s.ConcreteAdapters, "", s.UnverifiedCapabilities)).ToArray();
@@ -3447,6 +3538,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     {
                         RequiredCapabilities = reqCaps.ToArray(),
                         SharedInterfaces = sIfContracts,
+                        SourceRequirements = cSourceReqs,
                         Stage1AtomicOperations = cStage1Aops,
                         RequiredAtomicOperations = cAops,
                         EnumContracts = cEnums,
@@ -3466,7 +3558,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             throw new QualityGateEvidenceException(
                 "品質 Gate 缺少有效權威輸入證據（ai-quality-gate-input），依 Fail-Closed 原則阻止本次品質檢查完成，不得以模型自評替代。");
 
-        return new GateInputEvidence(true, selectedByName, reqCaps, sharedIfs, designScope, contractBp, confirmedQa, requirementText);
+        return new GateInputEvidence(true, selectedByName, reqCaps, sharedIfs, designScope, contractBp, confirmedQa, requirementText, sourceCorpus);
     }
 
     private static List<string> EvaluateActiveModulesCoverageEvidence(

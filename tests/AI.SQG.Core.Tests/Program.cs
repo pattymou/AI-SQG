@@ -3036,6 +3036,180 @@ checks.Add(("Small-Case Anti-Over-Engineering Guard: detects minimal local CLI s
     Assert(bp.ContractRepairHistory.Any(r => r.Summary.Contains("已拒絕未經來源支持之過度設計補丁")));
 }));
 
+checks.Add(("Source Evidence Closure: verifies real citations against raw corpus, catches fabricated quotes, audits unmapped raw clauses independently, and enforces SemanticReviewRequired", async () => {
+    await Task.CompletedTask;
+    var rawReq = """
+        1. 一般員工可查詢專案排程、建立請購單與取消自己的請購單。
+        2. 部門主管可核准或駁回待審請購單。
+        3. 若超過 48 小時未審核，系統自動排程發送催簽提醒給主管。
+        """;
+    var corpus = new List<SourceCorpusDocument>
+    {
+        new("req-001", "1", "dig-req-001", "Requirement", "原始需求文件", rawReq),
+        new("ai:escalation_policy", "1", "dig-dec-001", "ConfirmedDecision", "ai:escalation_policy", "逾時 48 小時未審核如何處理？\n超過 48 小時未審核時自動發送催簽通知，不得自動核准。")
+    };
+    var decisions = new List<(string Key, string QuestionText, string Answer)>
+    {
+        ("ai:escalation_policy", "逾時 48 小時未審核如何處理？", "超過 48 小時未審核時自動發送催簽通知，不得自動核准。")
+    };
+
+    // Case A: LLM claims "Verified" with fabricated quote & omits scheduled reminder -> deterministic closure MUST downgrade to Incomplete!
+    var badBp = new AiDesignBlueprint("請購審核系統", "員工與主管", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "簡化", "分層", [], "待查證", "RBAC", [], [], [])
+    {
+        SourceRequirements = [
+            new AiSourceRequirementItem("src_req_01", "", "", "", "需求1", "一般員工可查詢專案排程、建立請購單", "查詢與建立", ["cap_01"], ["aop_01"], "Covered"),
+            new AiSourceRequirementItem("src_req_02", "", "", "", "需求99", "完全捏造不存在於原始需求的加密區塊鏈扣款條款", "假引用", ["cap_01"], ["aop_02"], "Covered")
+        ],
+        RequiredAtomicOperations = [
+            new AiRequiredAtomicOperation("aop_01", "cap_01", "建立請購單", "Employee", "Req", "OrderDto", true, false, "一般員工可查詢專案排程、建立請購單"),
+            new AiRequiredAtomicOperation("aop_02", "cap_01", "區塊鏈扣款", "Employee", "Req", "TxDto", true, false, "完全捏造不存在於原始需求的加密區塊鏈扣款條款")
+        ],
+        OperationContracts = [
+            new AiOperationContract("op_01", "OrderService", "CreateOrder", "Employee", [], "Result<OrderDto>", ["FORBIDDEN"], "", true, "aop_01", ["cap_01"]) { AtomicOperationId = "aop_01" },
+            new AiOperationContract("op_02", "OrderService", "ChainPay", "Employee", [], "Result<TxDto>", ["FORBIDDEN"], "", true, "aop_02", ["cap_01"]) { AtomicOperationId = "aop_02" }
+        ]
+    };
+    var llmFakeVerified = new AiSourceCompletenessAudit("Verified", 2, 2, 2, 0, [], "", "全部完整無遺漏");
+    var closedBad = DesignContractConsistencyValidator.VerifySourceEvidenceClosure(badBp, corpus, decisions, llmFakeVerified);
+    Assert(closedBad.AuditStatus == "Incomplete");
+    Assert(closedBad.SourceCitationVerifiedCount == 1 && closedBad.SourceCitationTotalCount == 2);
+    Assert(closedBad.MissingSourceItems.Any(m => m.Kind == "UnsourcedAiOperation" && m.IsBlocking));
+    Assert(closedBad.MissingSourceItems.Any(m => m.Kind == "UnimplementedConfirmedDecision" && m.IsBlocking));
+
+    // Case B: All citations genuine & visual flowchart present -> SemanticReviewRequired -> REVIEW_REQUIRED (never fake PASS!)
+    var goodBp = new AiDesignBlueprint("請購審核系統", "員工與主管", new AiFlowchartAnalysis(true, "Analyzed", ["建立", "審核", "催簽"], [], [], [], [], [], [], []),
+        "簡化", "分層", [], "待查證", "RBAC", [], [], [])
+    {
+        SourceRequirements = [
+            new AiSourceRequirementItem("src_req_01", "", "", "", "需求1", "一般員工可查詢專案排程、建立請購單與取消自己的請購單", "查詢建立取消", ["cap_01"], ["aop_01"], "Covered"),
+            new AiSourceRequirementItem("src_req_02", "", "", "", "需求2", "部門主管可核准或駁回待審請購單", "主管審核駁回", ["cap_02"], ["aop_02"], "Covered"),
+            new AiSourceRequirementItem("src_req_03", "", "", "", "ai:escalation_policy", "超過 48 小時未審核時自動發送催簽通知，不得自動核准", "逾時排程催簽", ["cap_03"], ["aop_03"], "Covered")
+        ],
+        RequiredAtomicOperations = [
+            new AiRequiredAtomicOperation("aop_01", "cap_01", "查詢建立取消請購單", "Employee", "Req", "OrderDto", true, false, "一般員工可查詢專案排程、建立請購單與取消自己的請購單"),
+            new AiRequiredAtomicOperation("aop_02", "cap_02", "核准駁回請購單", "Manager", "Req", "OrderDto", true, false, "部門主管可核准或駁回待審請購單"),
+            new AiRequiredAtomicOperation("aop_03", "cap_03", "逾時48小時自動催簽提醒", "System", "NowUtc", "NotifyResult", true, false, "超過 48 小時未審核時自動發送催簽通知，不得自動核准")
+        ],
+        OperationContracts = [
+            new AiOperationContract("op_01", "OrderService", "CreateOrder", "Employee", [], "Result<OrderDto>", ["FORBIDDEN"], "", true, "aop_01", ["cap_01"]) { AtomicOperationId = "aop_01" },
+            new AiOperationContract("op_02", "OrderService", "ApproveOrder", "Manager", [], "Result<OrderDto>", ["FORBIDDEN"], "", true, "aop_02", ["cap_02"]) { AtomicOperationId = "aop_02" },
+            new AiOperationContract("op_03", "EscalationScheduler", "SendOverdueReminder", "System", [], "Result<NotifyResult>", ["EXTERNAL_ERR"], "", true, "aop_03", ["cap_03"]) { AtomicOperationId = "aop_03" }
+        ]
+    };
+    var closedGood = DesignContractConsistencyValidator.VerifySourceEvidenceClosure(goodBp, corpus, decisions, new AiSourceCompletenessAudit("Verified", 3, 3, 3, 0, [], "", "已比對來源"));
+    Assert(closedGood.AuditStatus == "SemanticReviewRequired");
+    Assert(closedGood.SourceCitationVerifiedCount == 3 && closedGood.SourceCitationTotalCount == 3);
+    var gateEval = DesignMaturityGateEvaluator.Evaluate(DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, [], [], [], [], false, [], null, closedGood);
+    Assert(gateEval.Verdict == "REVIEW_REQUIRED" && gateEval.MaturityScopeDisclosure.Contains("SemanticReviewRequired"));
+}));
+
+checks.Add(("Contract Blind-Spot Fixes 1-4: catches non-*Dto return type (SendStatus), missing inline Enum, OrphanStateTransition, empty core ErrorCodes, numeric ErrorCode category, and DuplicateOperationContract", async () => {
+    await Task.CompletedTask;
+    var bp = new AiDesignBlueprint("設備排程與工單管理", "員工與管理員", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "簡化", "分層",
+        [
+            new AiSuggestedModule("CoreOrchestrator", "主流程", "Run()", "INotifyPort", "編排", "待查證", "Internal") { ModuleRole = "Orchestrator" },
+            new AiSuggestedModule("NotifyAdapter", "通知轉接", "Send()", "HttpClient", "隔離", "待查證", "Internal") { ModuleRole = "ExternalAdapter", SharedInterface = "INotifyPort" }
+        ],
+        "待查證", "RBAC：Staff / Admin", [], [], [])
+    {
+        RequiredCapabilities = [new AiRequiredCapability("cap_01", "工單與通知", "需求1", true, "Req", "外部通知 API", "失敗重試", "可送出", false)],
+        SharedInterfaces = [
+            // Non-*Dto return type "SendStatus" MUST be caught!
+            new AiSharedInterfaceContract("INotifyPort", "外部通知", "SendNotification(msg: String) -> Result<SendStatus>", ["NotifyAdapter"], "可替換", ["API規格待查證"])
+        ],
+        EnumContracts = [
+            new AiEnumContract("enum_01", "TicketState", ["Open", "OvertimeGrace", "Closed"], "需求1"),
+            new AiEnumContract("enum_02", "UserRole", ["Staff", "Admin"], "需求1")
+        ],
+        CoreDataModels = [
+            // Inline Enum(Submitted, Synced, Failed) NOT in EnumContracts MUST be caught!
+            new AiDataModelSpec("IssueReport", "Id: Guid, Status: Enum(Submitted, Synced, Failed)", "獨立", "Id 唯一")
+        ],
+        StateLifecycles = [
+            new AiStateLifecycleSpec("Ticket", ["Open", "OvertimeGrace", "Closed"],
+                ["Open -> OvertimeGrace（超時寬限）", "OvertimeGrace -> Closed（人工確認斷電）", "OvertimeGrace -> Open（人工延時）"],
+                "失敗維持原狀態")
+            {
+                Transitions = [
+                    new("Open", "OvertimeGrace", "超過結束時間 15 分鐘"),
+                    // Orphan non-automatic transitions with NO OperationContract!
+                    new("OvertimeGrace", "Closed", "人工確認斷電"),
+                    new("OvertimeGrace", "Open", "人工延時")
+                ]
+            }
+        ],
+        DtoContracts = [new AiDtoContract("dto_01", "IssueDto", [new("Id", "Guid", true)], "需求1")],
+        ErrorCodeCatalog = [
+            new AiErrorCodeSpec("FORBIDDEN", "權限不足", "Security", false, "拒絕", "需求1"),
+            // Corrupted numeric HTTP status category + code-as-meaning!
+            new AiErrorCodeSpec("NOTIFY_FAILED", "NOTIFY_FAILED", "502", false, "重試", "需求1")
+        ],
+        RequiredAtomicOperations = [new AiRequiredAtomicOperation("aop_01", "cap_01", "提交問題單", "Staff", "Desc", "IssueDto", true, false, "需求1")],
+        OperationContracts = [
+            // Competing duplicate pair: ReportIssue (unlinked) vs UploadIssueReport (aop_01) with identical signature + shared stem "Issue"!
+            new AiOperationContract("op_01", "CoreOrchestrator", "ReportIssue", "Staff", [new("desc", "String", true)], "Result<IssueDto>", ["FORBIDDEN"], "", true, "需求1", ["cap_01"]),
+            new AiOperationContract("op_02", "CoreOrchestrator", "UploadIssueReport", "Staff", [new("desc", "String", true)], "Result<IssueDto>", [], "", true, "需求1", ["cap_01"]) { AtomicOperationId = "aop_01" }
+        ]
+    };
+
+    var findings = DesignContractConsistencyValidator.Validate(bp, requirementText: "企業設備排程與工單管理系統，含 RBAC 權限管理、狀態流轉與外部通知整合。");
+    Assert(findings.Any(f => f.Category == "MissingEntityOrDto" && f.Location.Contains("SendStatus") && f.IsBlocking));
+    Assert(findings.Any(f => f.Category == "MissingCanonicalEnum" && f.Location.Contains("IssueReport.Status") && f.IsBlocking));
+    Assert(findings.Any(f => f.Category == "OrphanStateTransition" && f.Location.Contains("OvertimeGrace->Closed") && f.IsBlocking));
+    Assert(findings.Any(f => f.Category == "OrphanStateTransition" && f.Location.Contains("OvertimeGrace->Open") && f.IsBlocking));
+    Assert(findings.Any(f => f.Category == "MissingOperationErrorCodes" && f.Location.Contains("UploadIssueReport") && f.IsBlocking));
+    Assert(findings.Any(f => f.Category == "InvalidErrorCodeCatalogEntry" && f.Location.Contains("NOTIFY_FAILED")));
+    Assert(findings.Any(f => f.Category == "DuplicateOperationContract" && f.Location.Contains("op_01") && f.Location.Contains("op_02") && f.IsBlocking));
+}));
+
+checks.Add(("Contract Blind-Spot Fix 5: cross-checks plain-text AcceptanceTests against OperationContracts ErrorCodes and StateLifecycles", async () => {
+    await Task.CompletedTask;
+    var bp = new AiDesignBlueprint("簽到與供電流程", "員工", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "簡化", "分層",
+        [new AiSuggestedModule("SessionService", "簽到服務", "CheckIn()", "無", "核心", "待查證", "Internal") { ModuleRole = "CoreImplementation" }],
+        "待查證", "RBAC", [],
+        [
+            "異常測試：呼叫 CheckIn 時閘道發生 TIMEOUT，系統應維持原狀態",
+            "正常測試：When 員工刷卡簽到並開啟電源成功，Then 系統驗證通過，預約狀態變為 CheckedIn"
+        ], [])
+    {
+        EnumContracts = [new AiEnumContract("enum_01", "SessionState", ["Pending", "CheckedIn", "InUse"], "需求1")],
+        StateLifecycles = [
+            new AiStateLifecycleSpec("Session", ["Pending", "CheckedIn", "InUse"], ["Pending -> CheckedIn（刷卡驗證）", "CheckedIn -> InUse（開啟電源成功）"], "失敗維持原狀態")
+            { Transitions = [new("Pending", "CheckedIn", "刷卡驗證"), new("CheckedIn", "InUse", "開啟電源成功")] }
+        ],
+        DtoContracts = [new AiDtoContract("dto_01", "SessionDto", [new("Id", "Guid", true)], "需求1")],
+        ErrorCodeCatalog = [new AiErrorCodeSpec("TIMEOUT", "外部逾時", "External", true, "重試", "需求1"), new AiErrorCodeSpec("FORBIDDEN", "越權", "Security", false, "拒絕", "需求1")],
+        OperationContracts = [
+            new AiOperationContract("op_01", "SessionService", "CheckIn", "Employee", [new("id", "Guid", true)], "Result<SessionDto>", ["FORBIDDEN"], "", true, "需求1", ["cap_01"])
+        ]
+    };
+    var findings = DesignContractConsistencyValidator.Validate(bp, requirementText: "現場刷卡簽到與供電授權系統，包含權限控制與狀態流轉。");
+    Assert(findings.Any(f => f.Category == "TextTestContractConflict" && f.Location.Contains("TIMEOUT") && f.IsBlocking));
+    Assert(findings.Any(f => f.Category == "TextTestContractConflict" && f.Location.Contains("CheckedIn vs InUse")));
+}));
+
+checks.Add(("Contract Blind-Spot Fix 6: minimal no-external CLI tool is NOT forced into ExternalAdapter DIP or fake Port dependencies", async () => {
+    await Task.CompletedTask;
+    var cliReq = "開發一個極簡單機 CLI 指令工具：讀取單一指定純文字檔並統計行數、字數與字元數，直接印出至標準輸出。無資料庫、無網路、無權限、無狀態機、無外部系統。";
+    var cliBp = new AiDesignBlueprint("純文字統計 CLI", "本地執行", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "簡化", "單機",
+        [
+            new AiSuggestedModule("CliOrchestrator", "解析命令列參數並協調統計", "Run(path)", "FileReaderAdapter", "協調", "待查證", "Internal") { ModuleRole = "Orchestrator" },
+            new AiSuggestedModule("FileReaderAdapter", "讀取本地純文字檔", "Read(path) -> String", "無", "本地讀檔", "待查證", "Internal") { ModuleRole = "CoreImplementation" }
+        ],
+        "無外部相依", "無權限", [], [], [])
+    {
+        DtoContracts = [new AiDtoContract("dto_01", "StatsDto", [new("Lines", "Int", true)], "需求1")],
+        RequiredAtomicOperations = [new AiRequiredAtomicOperation("aop_01", "cap_01", "統計檔案", "無", "Path", "StatsDto", true, false, "讀取單一指定純文字檔並統計行數")],
+        OperationContracts = [new AiOperationContract("op_01", "CliOrchestrator", "Run", "", [new("path", "String", true)], "Result<StatsDto>", [], "", false, "aop_01", ["cap_01"]) { AtomicOperationId = "aop_01" }]
+    };
+    var findings = DesignContractConsistencyValidator.Validate(cliBp, requirementText: cliReq);
+    Assert(!findings.Any(f => f.Category is "OrchestratorAdapterCoupling" or "UndefinedDependency" or "MissingOperationErrorCodes"));
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {

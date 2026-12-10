@@ -43,15 +43,43 @@ public sealed record AiMissingSourceItem(
     string SuggestedFix,
     bool IsBlocking);
 
+public sealed record AiSourceRequirementItem(
+    string Id,
+    string SourceInputId,
+    string SourceVersion,
+    string SourceDigest,
+    string Location,
+    string VerbatimExcerpt,
+    string ExpectedBehavior,
+    string[] MappedCapabilityIds,
+    string[] MappedAtomicOperationIds,
+    string ResolutionStatus, // Covered | PendingConfirmation | Unmapped | NotApplicable
+    bool CitationVerified = false,
+    string VerificationNote = "");
+
+public sealed record SourceCorpusDocument(
+    string InputId,
+    string Version,
+    string Digest,
+    string Kind,
+    string Label,
+    string RawText);
+
 public sealed record AiSourceCompletenessAudit(
-    string AuditStatus, // Verified | Incomplete | Unverified
+    string AuditStatus, // Verified | SemanticReviewRequired | Incomplete | Unverified
     int SourceRequiredOperationCount,
     int IdentifiedAtomicOperationCount,
     int ContractedOperationCount,
     int AssertedOperationCount,
     AiMissingSourceItem[] MissingSourceItems,
     string EmptyOperationListJustification,
-    string EvidenceSummary);
+    string EvidenceSummary)
+{
+    public AiSourceRequirementItem[] SourceItems { get; init; } = [];
+    public int SourceCitationTotalCount { get; init; } = 0;
+    public int SourceCitationVerifiedCount { get; init; } = 0;
+    public int SemanticReviewRequiredCount { get; init; } = 0;
+}
 
 public sealed record AiArchitecturalScopeProfile(
     bool RequiresAuthOrRoles,
@@ -159,8 +187,11 @@ public sealed record AiContractCoverageSummary(
 {
     public int SourceRequiredOperationCount { get; init; } = RequiredAtomicOperationCount;
     public int AssertedOperationCount { get; init; } = 0;
-    public string SourceAuditStatus { get; init; } = "NotRun"; // Verified | Incomplete | Unverified | NotRun
+    public string SourceAuditStatus { get; init; } = "NotRun"; // Verified | SemanticReviewRequired | Incomplete | Unverified | NotRun
     public int MissingSourceCount { get; init; } = 0;
+    public int SourceCitationTotalCount { get; init; } = 0;
+    public int SourceCitationVerifiedCount { get; init; } = 0;
+    public int SemanticReviewRequiredCount { get; init; } = 0;
 }
 
 public sealed record ContractModuleRef(
@@ -401,6 +432,335 @@ public static class DesignContractConsistencyValidator
         return Regex.IsMatch(n, @"(?:ActorContext|UserContext|AuthContext|RoleDto|PermissionDto|LoginRequest|TokenDto)", RegexOptions.IgnoreCase);
     }
 
+    public static AiSourceCompletenessAudit VerifySourceEvidenceClosure(
+        AiDesignBlueprint? bp,
+        IReadOnlyList<SourceCorpusDocument> sourceCorpus,
+        IReadOnlyList<(string Key, string QuestionText, string Answer)>? confirmedDecisions,
+        AiSourceCompletenessAudit? llmAudit)
+    {
+        var corpus = sourceCorpus ?? [];
+        var normalizedCorpus = corpus.Select(c => new
+        {
+            Doc = c,
+            Norm = NormalizeForSourceMatch(c.RawText)
+        }).ToArray();
+
+        bool VerifyQuoteAgainstCorpus(string? quote, string? location, out string matchedInputId, out string matchedVersion, out string matchedDigest, out string note)
+        {
+            matchedInputId = "";
+            matchedVersion = "";
+            matchedDigest = "";
+            note = "";
+            if (normalizedCorpus.Length == 0)
+            {
+                note = "無原始來源語料可供機械核對（需人工檢核）";
+                return false;
+            }
+            var q = (quote ?? "").Trim();
+            if (q.Length < 2)
+            {
+                note = "引用原文為空或過短，無法核對原始來源";
+                return false;
+            }
+            var normQ = NormalizeForSourceMatch(q);
+            // 1. Direct normalized substring match against actual raw source text
+            foreach (var entry in normalizedCorpus)
+            {
+                if (normQ.Length >= 4 && entry.Norm.Contains(normQ, StringComparison.OrdinalIgnoreCase))
+                {
+                    matchedInputId = entry.Doc.InputId;
+                    matchedVersion = entry.Doc.Version;
+                    matchedDigest = entry.Doc.Digest;
+                    note = $"原文完全命中來源「{entry.Doc.Label}」";
+                    return true;
+                }
+            }
+            // 2. Multi-anchor token verification (>= 50% of substantive tokens and at least 2 tokens present in same source doc)
+            var anchors = ExtractSourceMatchTokens(q);
+            if (anchors.Count > 0)
+            {
+                foreach (var entry in normalizedCorpus)
+                {
+                    var hits = anchors.Count(t => entry.Norm.Contains(t, StringComparison.OrdinalIgnoreCase));
+                    var requiredHits = anchors.Count == 1 ? 1 : Math.Max(2, (int)Math.Ceiling(anchors.Count * 0.5));
+                    if (hits >= requiredHits)
+                    {
+                        matchedInputId = entry.Doc.InputId;
+                        matchedVersion = entry.Doc.Version;
+                        matchedDigest = entry.Doc.Digest;
+                        note = $"多詞錨點命中來源「{entry.Doc.Label}」（{hits}/{anchors.Count}）";
+                        return true;
+                    }
+                }
+            }
+            // 3. Fallback: check location label match ONLY if it references a confirmed decision key present in corpus
+            var loc = (location ?? "").Trim();
+            if (!string.IsNullOrWhiteSpace(loc))
+            {
+                var normLoc = NormalizeForSourceMatch(loc);
+                foreach (var entry in normalizedCorpus)
+                {
+                    if (entry.Doc.Kind == "ConfirmedDecision" && normLoc.Contains(NormalizeForSourceMatch(entry.Doc.Label), StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchedInputId = entry.Doc.InputId;
+                        matchedVersion = entry.Doc.Version;
+                        matchedDigest = entry.Doc.Digest;
+                        note = $"命中已確認決策鍵「{entry.Doc.Label}」（語意細節仍需覆核）";
+                        return true;
+                    }
+                }
+            }
+            note = $"無法於原始需求／附件／流程圖／已確認決策中核對引用原文「{Truncate(q, 50)}」";
+            return false;
+        }
+
+        var verifiedItems = new List<AiSourceRequirementItem>();
+        var totalCitations = 0;
+        var verifiedCitations = 0;
+        var semanticReviewCount = 0;
+        var extraMissing = new List<AiMissingSourceItem>();
+
+        var rawSourceItems = bp?.SourceRequirements ?? [];
+        var allAops = bp?.RequiredAtomicOperations ?? [];
+        var ops = bp?.OperationContracts ?? [];
+
+        // Verify explicit SourceRequirementItems from Stage 1
+        foreach (var item in rawSourceItems)
+        {
+            totalCitations++;
+            var ok = VerifyQuoteAgainstCorpus(item.VerbatimExcerpt, item.Location, out var mid, out var mver, out var mdig, out var note);
+            if (ok) verifiedCitations++;
+            else
+            {
+                extraMissing.Add(new AiMissingSourceItem(
+                    $"cit_{extraMissing.Count + 1:00}", "UnsourcedAiOperation",
+                    string.IsNullOrWhiteSpace(item.Location) ? item.Id : item.Location,
+                    item.VerbatimExcerpt,
+                    $"來源紀錄「{item.Id}」引用的原文或節點在原始輸入中無法核對：{note}",
+                    "修正為原始需求／流程圖／已確認決策中的真實原文，或移除無來源依據的項目。",
+                    IsBlocking: true));
+            }
+            var status = item.ResolutionStatus;
+            if (status == "Covered" && item.MappedAtomicOperationIds.Length == 0 && item.MappedCapabilityIds.Length == 0)
+                status = "Unmapped";
+            verifiedItems.Add(item with
+            {
+                SourceInputId = string.IsNullOrWhiteSpace(item.SourceInputId) ? mid : item.SourceInputId,
+                SourceVersion = string.IsNullOrWhiteSpace(item.SourceVersion) ? mver : item.SourceVersion,
+                SourceDigest = string.IsNullOrWhiteSpace(item.SourceDigest) ? mdig : item.SourceDigest,
+                ResolutionStatus = status,
+                CitationVerified = ok,
+                VerificationNote = note
+            });
+        }
+
+        // Also verify every Stage 1 / Reconciled RequiredAtomicOperation's source citation against raw corpus!
+        foreach (var aop in allAops.Where(a => !IsMergedOrExcluded(a)))
+        {
+            if (rawSourceItems.Any(si => si.MappedAtomicOperationIds.Any(id => id.Equals(aop.Id, StringComparison.OrdinalIgnoreCase))))
+                continue;
+            totalCitations++;
+            var quote = !string.IsNullOrWhiteSpace(aop.SourceEvidence) ? aop.SourceEvidence : aop.Name;
+            var ok = VerifyQuoteAgainstCorpus(quote, aop.SourceLocation, out var mid, out var mver, out var mdig, out var note);
+            if (ok) verifiedCitations++;
+            var hasOp = FindMatchingOperationContract(aop, ops) is not null;
+            verifiedItems.Add(new AiSourceRequirementItem(
+                $"src_{aop.Id}", mid, mver, mdig,
+                string.IsNullOrWhiteSpace(aop.SourceLocation) ? "原始需求" : aop.SourceLocation,
+                quote,
+                aop.Name,
+                string.IsNullOrWhiteSpace(aop.CapabilityId) ? [] : [aop.CapabilityId],
+                [aop.Id],
+                aop.HasUnresolvedRule ? "PendingConfirmation" : (hasOp ? "Covered" : "Unmapped"),
+                ok,
+                note));
+            if (!ok)
+            {
+                extraMissing.Add(new AiMissingSourceItem(
+                    $"cit_{extraMissing.Count + 1:00}", "UnsourcedAiOperation",
+                    string.IsNullOrWhiteSpace(aop.SourceLocation) ? aop.Id : aop.SourceLocation,
+                    quote,
+                    $"原子操作「{aop.Id} {aop.Name}」宣稱之來源依據無法在原始輸入語料中核對：{note}",
+                    "補齊可核對之原始需求原文與位置，或移除 AI 自行補造的操作。",
+                    IsBlocking: false));
+            }
+        }
+
+        // Independent deterministic clause audit on RAW requirement & confirmed decisions (NEVER rely only on Stage 1's own list!)
+        var rawClauses = ExtractDeterministicSourceClauses(corpus, confirmedDecisions);
+        var mappedPool = string.Join("\n",
+            allAops.Select(a => $"{a.Name} {a.SourceEvidence} {a.SourceLocation} {a.TriggerCondition} {a.ExpectedOutputSummary}")
+              .Concat(ops.Select(o => $"{o.Name} {o.SourceEvidence}"))
+              .Concat(rawSourceItems.Select(s => $"{s.VerbatimExcerpt} {s.ExpectedBehavior}")));
+        var normMappedPool = NormalizeForSourceMatch(mappedPool);
+
+        var unmappedRawClauses = 0;
+        foreach (var (clauseLoc, clauseText, isDecision) in rawClauses)
+        {
+            var tokens = ExtractSourceMatchTokens(clauseText);
+            if (tokens.Count == 0) continue;
+            var hitTokens = tokens.Count(t => normMappedPool.Contains(t, StringComparison.OrdinalIgnoreCase));
+            var ratio = (double)hitTokens / tokens.Count;
+            if (hitTokens == 0 || (tokens.Count >= 3 && ratio < 0.25))
+            {
+                unmappedRawClauses++;
+                extraMissing.Add(new AiMissingSourceItem(
+                    $"raw_{unmappedRawClauses:00}",
+                    isDecision ? "UnimplementedConfirmedDecision" : "UnmappedRequirement",
+                    clauseLoc,
+                    Truncate(clauseText, 120),
+                    $"獨立原始來源條目「{clauseLoc}」尚未在原子操作清單或操作契約中找到明確對應承接（原文：「{Truncate(clauseText, 80)}」）。",
+                    "確認該原始條目是否需要新增原子操作與操作契約，或明確標註為非需求／待業務確認。",
+                    IsBlocking: isDecision));
+                verifiedItems.Add(new AiSourceRequirementItem(
+                    $"raw_item_{unmappedRawClauses:00}",
+                    corpus.FirstOrDefault()?.InputId ?? "",
+                    corpus.FirstOrDefault()?.Version ?? "1",
+                    corpus.FirstOrDefault()?.Digest ?? "",
+                    clauseLoc,
+                    Truncate(clauseText, 120),
+                    "原始來源行為／條件",
+                    [], [], "Unmapped", true, "由獨立原始來源分段器直接萃取"));
+            }
+            else if (ratio < 0.55)
+            {
+                // Cannot prove full semantic equivalence mechanically -> explicitly flag SemanticReviewRequired!
+                semanticReviewCount++;
+            }
+        }
+
+        // Merge with LLM audit items (dedup by description)
+        var mergedMissing = new List<AiMissingSourceItem>(llmAudit?.MissingSourceItems ?? []);
+        foreach (var em in extraMissing)
+        {
+            if (!mergedMissing.Any(m => m.SourceLocation.Equals(em.SourceLocation, StringComparison.OrdinalIgnoreCase) && m.Kind == em.Kind))
+                mergedMissing.Add(em);
+        }
+
+        // Flowchart visual semantics cannot be 100% mechanically proven by text matching alone -> require SemanticReviewRequired when visual flowchart exists!
+        if (bp?.Flowchart?.HasVisualInput == true && semanticReviewCount == 0)
+            semanticReviewCount = 1;
+
+        var coreAops = allAops.Where(x => x.IsCore && !x.HasUnresolvedRule && !IsMergedOrExcluded(x)).ToArray();
+        var contractedCount = coreAops.Count(a => FindMatchingOperationContract(a, ops) is not null);
+        var assertedCount = coreAops.Count(a =>
+        {
+            var op = FindMatchingOperationContract(a, ops);
+            if (op is null) return false;
+            return (bp?.AcceptanceAssertions ?? []).Any(asrt =>
+                asrt.CapabilityOrDecisionRef.Contains(a.Id, StringComparison.OrdinalIgnoreCase) ||
+                asrt.CapabilityOrDecisionRef.Contains(op.Id, StringComparison.OrdinalIgnoreCase) ||
+                asrt.When.Contains(op.Name, StringComparison.OrdinalIgnoreCase) ||
+                asrt.When.Contains(a.Name, StringComparison.OrdinalIgnoreCase));
+        });
+
+        var blockingMissing = mergedMissing.Count(x => x.IsBlocking);
+        var unverifiedCitationCount = totalCitations - verifiedCitations;
+        var baseSrcCount = Math.Max(llmAudit?.SourceRequiredOperationCount ?? 0, coreAops.Length + blockingMissing);
+
+        // Determine honest AuditStatus: NEVER let LLM self-certify "Verified" without real corpus verification!
+        string finalStatus;
+        if (llmAudit?.AuditStatus == "Unverified" || (corpus.Count == 0 && (llmAudit is null || string.IsNullOrWhiteSpace(llmAudit.EvidenceSummary))))
+            finalStatus = "Unverified";
+        else if (blockingMissing > 0 || contractedCount < coreAops.Length || baseSrcCount > contractedCount || (totalCitations > 0 && verifiedCitations == 0))
+            finalStatus = "Incomplete";
+        else if (semanticReviewCount > 0 || unverifiedCitationCount > 0 || unmappedRawClauses > 0)
+            finalStatus = "SemanticReviewRequired";
+        else if (llmAudit?.AuditStatus == "Verified" && !string.IsNullOrWhiteSpace(llmAudit.EvidenceSummary) && verifiedCitations > 0)
+            finalStatus = "Verified";
+        else
+            finalStatus = "SemanticReviewRequired";
+
+        var closureSummary = $"來源引用真實性核對 {verifiedCitations}/{totalCitations} 筆命中原始語料；獨立原始條目反查未對應 {unmappedRawClauses} 項、需語意人工覆核 {semanticReviewCount} 項。";
+        var combinedEv = string.IsNullOrWhiteSpace(llmAudit?.EvidenceSummary)
+            ? closureSummary
+            : $"{llmAudit.EvidenceSummary}｜{closureSummary}";
+
+        return new AiSourceCompletenessAudit(
+            finalStatus,
+            baseSrcCount,
+            coreAops.Length,
+            contractedCount,
+            assertedCount,
+            mergedMissing.ToArray(),
+            llmAudit?.EmptyOperationListJustification ?? "",
+            Truncate(combinedEv, 700))
+        {
+            SourceItems = verifiedItems.Take(64).ToArray(),
+            SourceCitationTotalCount = totalCitations,
+            SourceCitationVerifiedCount = verifiedCitations,
+            SemanticReviewRequiredCount = semanticReviewCount
+        };
+    }
+
+    private static List<(string Location, string Text, bool IsDecision)> ExtractDeterministicSourceClauses(
+        IReadOnlyList<SourceCorpusDocument> corpus,
+        IReadOnlyList<(string Key, string QuestionText, string Answer)>? confirmedDecisions)
+    {
+        var clauses = new List<(string Location, string Text, bool IsDecision)>();
+        var actionSignal = new Regex(@"(?:查詢|建立|新增|修改|更新|取消|刪除|停用|恢復|解除|簽到|簽退|開啟|關閉|上傳|回報|串接|通知|匯出|排程|自動|人工|審核|核准|駁回|改派|統計|驗證|啟動|停機|鎖定|復歸|query|create|update|cancel|delete|export|notify|approve|reject|schedule)", RegexOptions.IgnoreCase);
+        var skipHeading = new Regex(@"^(?:需求名稱|【背景|【目前|【技術|我們研發部門共有|目前全靠)", RegexOptions.IgnoreCase);
+
+        foreach (var doc in corpus.Where(c => c.Kind is "Requirement" or "Attachment"))
+        {
+            var lines = (doc.RawText ?? "").Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+            var inOpenQuestionsSection = false;
+            for (var i = 0; i < lines.Length; i++)
+            {
+                var line = lines[i].Trim().TrimStart('-', '*', '•', ' ');
+                if (line.Contains("還沒有定案") || line.Contains("待討論") || line.Contains("待確認問題"))
+                {
+                    inOpenQuestionsSection = true;
+                    continue;
+                }
+                if (line.StartsWith("【") && !line.Contains("還沒有定案"))
+                    inOpenQuestionsSection = false;
+                if (inOpenQuestionsSection || line.Length < 10 || skipHeading.IsMatch(line)) continue;
+                if (actionSignal.IsMatch(line))
+                    clauses.Add(($"{doc.Label}#L{i + 1}", line, false));
+            }
+        }
+        foreach (var (key, _, ans) in confirmedDecisions ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(ans)) continue;
+            foreach (var sub in ExtractSubstantiveDecisionClauses(ans))
+            {
+                if (actionSignal.IsMatch(sub))
+                    clauses.Add(($"ConfirmedDecision:{key}", sub, true));
+            }
+        }
+        return clauses.Take(40).ToList();
+    }
+
+    private static string NormalizeForSourceMatch(string? s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return "";
+        return Regex.Replace(s, @"[\s\p{P}\p{S}]+", "").ToLowerInvariant();
+    }
+
+    private static HashSet<string> ExtractSourceMatchTokens(string text)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Match m in Regex.Matches(text ?? "", @"[A-Za-z][A-Za-z0-9_]{2,}|\d+\s*(?:分鐘|小時|天|點|次|張|%|秒)"))
+            set.Add(m.Value.Replace(" ", "").ToLowerInvariant());
+        string[] stopWords = ["系統", "功能", "操作", "需求", "進行", "處理", "相關", "透過", "使用", "可以", "必須", "應該", "資料", "支援", "提供", "完成", "執行", "自動", "方式", "情況"];
+        foreach (Match m in Regex.Matches(text ?? "", @"[\u4e00-\u9fff]{2,}"))
+        {
+            var seg = m.Value;
+            for (var i = 0; i <= seg.Length - 2; i += 2)
+            {
+                var tok = seg.Substring(i, 2);
+                if (!stopWords.Contains(tok)) set.Add(tok);
+            }
+            if (seg.Length >= 3 && seg.Length % 2 == 1)
+            {
+                var tail = seg[^2..];
+                if (!stopWords.Contains(tail)) set.Add(tail);
+            }
+        }
+        return set.Take(14).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
     public static (AiContractConsistencyFinding[] Findings, AiContractCoverageSummary Coverage) ValidateWithCoverage(
         AiDesignBlueprint bp,
         IReadOnlyList<ContractModuleRef>? activeModules = null,
@@ -499,20 +859,36 @@ public static class DesignContractConsistencyValidator
         foreach (var n in dtoByName.Keys) knownTypes.Add(n);
         foreach (var n in enumByName.Keys) knownTypes.Add(n);
         foreach (var sl in bp.StateLifecycles) knownTypes.Add(sl.EntityName.Trim());
-        var enumScanText = string.Join(" ",
-            bp.CoreDataModels.Select(m => m.KeyFields)
-              .Concat(bp.SharedInterfaces.Select(s => s.ContractOperations))
-              .Concat(bp.DtoContracts.SelectMany(d => d.Fields.Select(f => f.Type))));
-        foreach (Match em in Regex.Matches(enumScanText, @"\b([A-Z][A-Za-z0-9]*(?:Status|Role|State|Type|Mode|Level|Kind|Category|Action))\b"))
-            knownTypes.Add(em.Groups[1].Value);
+        // Only infer {Entity}Status/{Entity}State for legacy blueprints lacking EnumContracts; NEVER auto-whitelist undefined types like SendStatus from SharedInterfaces!
+        if (bp.EnumContracts.Length == 0)
+        {
+            foreach (var sl in bp.StateLifecycles)
+            {
+                knownTypes.Add(sl.EntityName.Trim() + "Status");
+                knownTypes.Add(sl.EntityName.Trim() + "State");
+            }
+        }
 
         var errorCodesDefined = new HashSet<string>(bp.ErrorCodeCatalog.Select(e => e.Code.Trim()), StringComparer.OrdinalIgnoreCase);
 
         // ---------------------------------------------------------------------
         // CHECK 1: Orchestrator direct coupling to concrete Adapter & undefined dependencies
         // ---------------------------------------------------------------------
+        if (!scopeProfile.RequiresExternalSystems)
+        {
+            foreach (var mod in modules.Where(m => m.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) || !string.IsNullOrWhiteSpace(m.SharedInterface)))
+            {
+                Add("OverEngineeredArtifact", "DesignContradiction", "Medium",
+                    $"Module:{mod.Name}", $"模組 {mod.Name}",
+                    $"原始需求不含外部系統或可替換硬體依賴，但模組「{mod.Name}」被設計為外部 Adapter／Port（{mod.SharedInterface}），屬於非必要過度設計。",
+                    $"將「{mod.Name}」改為一般內部模組（CoreImplementation）並移除非必要的外部 Port／Adapter 包裝。",
+                    isBlocking: false);
+            }
+        }
+
         foreach (var mod in modules)
         {
+            if (!scopeProfile.RequiresExternalSystems) continue; // Small local tools MUST NOT be forced into external Adapter/Port DIP!
             var isOrch = mod.ModuleRole.Equals("Orchestrator", StringComparison.OrdinalIgnoreCase) ||
                          mod.Name.Contains("Orchestrator", StringComparison.OrdinalIgnoreCase) ||
                          mod.Name.Contains("Coordinator", StringComparison.OrdinalIgnoreCase);
@@ -666,6 +1042,34 @@ public static class DesignContractConsistencyValidator
                         $"操作「{op.OwnerModule}.{op.Name}」使用未定義於權威角色列舉的角色名稱「{string.Join("、", invalidRoles)}」（權威角色為 [{string.Join(", ", roleDefs[0].Values)}]）。",
                         $"將操作允許角色統一改為權威角色列舉成員（不可混用未映射別名）。",
                         isBlocking: true);
+                }
+            }
+        }
+
+        // Blind-Spot Fix 1b: Any inline Enum(A, B, C) in CoreDataModels must be registered in Canonical EnumContracts!
+        if (!isSmall && bp.EnumContracts.Length > 0)
+        {
+            foreach (var dm in bp.CoreDataModels)
+            {
+                foreach (Match em in Regex.Matches(dm.KeyFields ?? "", @"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*Enum\s*\(([^)]+)\)", RegexOptions.IgnoreCase))
+                {
+                    var fieldName = em.Groups[1].Value.Trim();
+                    var members = ParseEnumMembers(em.Groups[2].Value);
+                    if (members.Count < 2) continue;
+                    var hasRegistered = bp.EnumContracts.Any(ec =>
+                    {
+                        var ecSet = new HashSet<string>(ec.Values.Select(v => v.Trim()), StringComparer.OrdinalIgnoreCase);
+                        return ecSet.SetEquals(members) || ecSet.IsSupersetOf(members);
+                    });
+                    if (!hasRegistered)
+                    {
+                        Add("MissingCanonicalEnum", "MissingContract", "High",
+                            $"DataModel:{dm.EntityName}.{fieldName} (Enum({string.Join(", ", members)}))",
+                            $"資料模型 {dm.EntityName}",
+                            $"資料模型「{dm.EntityName}.{fieldName}」使用內嵌列舉 Enum({string.Join(", ", members)})，但權威列舉清冊（enumContracts）缺少對應定義，易造成跨章節成員漂移。",
+                            $"於 enumContracts 補齊「{dm.EntityName}{fieldName}」權威列舉定義（成員：[{string.Join(", ", members)}]）。",
+                            isBlocking: true);
+                    }
                 }
             }
         }
@@ -838,20 +1242,41 @@ public static class DesignContractConsistencyValidator
         // CHECK 4B (Cross-Contract A): SharedInterfaces.ContractOperations & Module InterfaceContract DTOs + Port Dependencies
         // ---------------------------------------------------------------------
         var dtoSuffixRegex = new Regex(@"(?:Dto|Request|Response|Result|Payload|Context|Command|Query|Record|Report|Spec|Summary|Info|Event|Filter|Criteria|Item|Token)$", RegexOptions.IgnoreCase);
+        var commonNonTypeWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Errors", "Error", "Throws", "Returns", "Async", "Sync", "Optional", "Required",
+            "HTTP", "REST", "API", "JSON", "CSV", "PDF", "PNG", "JPG", "UTC", "GET", "POST", "PUT", "DELETE", "PATCH",
+            "RBAC", "OIDC", "JWT", "SQL", "URL", "URI", "UUID", "GUID", "Email", "Teams", "SMS", "Webhook", "System", "Admin", "User"
+        };
         void CheckTextualInterfaceDtos(string location, string sourceEvidence, string contractText, bool requireDtoSuffixOrReturn)
         {
             if (string.IsNullOrWhiteSpace(contractText)) return;
             var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // Extract custom types strictly from TYPE positions: return types (-> T), parameter types (: T), and generic args (<T>) — catches SendStatus without false-flagging shorthand method names like StartBelt/StopBelt!
             foreach (Match m in Regex.Matches(contractText, @"(?:->|:\s*)\s*([A-Za-z0-9_]+(?:<[A-Za-z0-9_<>,\s\?]+>)?(?:\[\])?)"))
             {
                 foreach (var t in ExtractCustomTypeNames(m.Groups[1].Value))
-                    candidates.Add(t);
+                {
+                    if (!commonNonTypeWords.Contains(t) && !Regex.IsMatch(t, @"^[A-Z0-9_]+$"))
+                        candidates.Add(t);
+                }
             }
-            var textWithoutMethodNames = Regex.Replace(contractText, @"\b[A-Za-z_][A-Za-z0-9_]*\s*\(", "(");
-            foreach (var t in ExtractCustomTypeNames(textWithoutMethodNames))
+            foreach (Match gm in Regex.Matches(contractText, @"<([^<>]+)>"))
             {
-                if (!requireDtoSuffixOrReturn || dtoSuffixRegex.IsMatch(t))
-                    candidates.Add(t);
+                foreach (var t in ExtractCustomTypeNames(gm.Groups[1].Value))
+                {
+                    if (!commonNonTypeWords.Contains(t) && !Regex.IsMatch(t, @"^[A-Z0-9_]+$"))
+                        candidates.Add(t);
+                }
+            }
+            if (requireDtoSuffixOrReturn)
+            {
+                var textWithoutMethodNames = Regex.Replace(contractText, @"\b[A-Za-z_][A-Za-z0-9_]*\s*\(", "(");
+                foreach (var t in ExtractCustomTypeNames(textWithoutMethodNames))
+                {
+                    if (!commonNonTypeWords.Contains(t) && dtoSuffixRegex.IsMatch(t) && !Regex.IsMatch(t, @"^[A-Z0-9_]+$"))
+                        candidates.Add(t);
+                }
             }
             foreach (var t in candidates)
             {
@@ -866,9 +1291,128 @@ public static class DesignContractConsistencyValidator
             }
         }
 
+        // Blind-Spot Fix 1a: Resolve ANY custom return/parameter type in SharedInterfaces (NOT restricted to *Dto suffix — catches e.g. SendStatus!)
         foreach (var si in bp.SharedInterfaces)
         {
-            CheckTextualInterfaceDtos($"SharedInterface:{si.InterfaceName}", si.BusinessPurpose, si.ContractOperations, requireDtoSuffixOrReturn: true);
+            CheckTextualInterfaceDtos($"SharedInterface:{si.InterfaceName}", si.BusinessPurpose, si.ContractOperations, requireDtoSuffixOrReturn: false);
+        }
+
+        // Blind-Spot Fix 3: Core operations forbid empty ErrorCodes when catalog exists (without inventing fake codes) + ErrorCodeCatalog sanity check
+        if (!isSmall && bp.ErrorCodeCatalog.Length > 0)
+        {
+            foreach (var ec in bp.ErrorCodeCatalog)
+            {
+                if (Regex.IsMatch(ec.Category ?? "", @"^\d{3}$") ||
+                    ec.Meaning.Trim().Equals(ec.Code.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    Add("InvalidErrorCodeCatalogEntry", "MissingContract", "Medium",
+                        $"ErrorCodeCatalog:{ec.Code}",
+                        ec.SourceEvidence,
+                        $"錯誤碼清冊「{ec.Code}」之分類或語意欄位異常（分類為純數字 HTTP 狀態碼「{ec.Category}」或語意僅重複錯誤碼名稱）。",
+                        $"將「{ec.Code}」之 category 修正為 Domain|Security|Validation|External|System，並填寫清楚的失敗語意與恢復動作。",
+                        isBlocking: false);
+                }
+            }
+            foreach (var op in bp.OperationContracts)
+            {
+                var isExtAdapter = adapterNames.Contains(op.OwnerModule) || sharedIfNames.Contains(op.OwnerModule);
+                if (!isExtAdapter && op.ErrorCodes.Length == 0)
+                {
+                    Add("MissingOperationErrorCodes", "MissingContract", "High",
+                        $"Operation:{op.OwnerModule}.{op.Name}.ErrorCodes",
+                        op.SourceEvidence,
+                        $"核心操作「{op.OwnerModule}.{op.Name}」的錯誤碼契約（errorCodes）為空；實作端無法確認預期失敗語意（僅應綁定實際適用之既定錯誤碼，嚴禁為通過檢查虛構錯誤碼）。",
+                        $"檢視 errorCodeCatalog 與原始需求，為「{op.OwnerModule}.{op.Name}」補上真實適用的錯誤碼（如權限不足、驗證錯誤、資源不存在或外部失敗）。",
+                        isBlocking: true);
+                }
+            }
+        }
+
+        // Blind-Spot Fix 4: Detect duplicate operation signatures & duplicate atomic-op / capability ownership
+        if (bp.OperationContracts.Length > 1)
+        {
+            var seenAopOwner = new Dictionary<string, AiOperationContract>(StringComparer.OrdinalIgnoreCase);
+            var seenSig = new Dictionary<string, AiOperationContract>(StringComparer.OrdinalIgnoreCase);
+            foreach (var op in bp.OperationContracts)
+            {
+                if (!string.IsNullOrWhiteSpace(op.AtomicOperationId))
+                {
+                    if (seenAopOwner.TryGetValue(op.AtomicOperationId, out var prevAopOp))
+                    {
+                        Add("DuplicateOperationContract", "DesignContradiction", "High",
+                            $"Operation:{op.Id} vs {prevAopOp.Id} (AtomicOp:{op.AtomicOperationId})",
+                            op.SourceEvidence,
+                            $"原子操作「{op.AtomicOperationId}」同時被兩個重複操作契約「{prevAopOp.Id} {prevAopOp.OwnerModule}.{prevAopOp.Name}」與「{op.Id} {op.OwnerModule}.{op.Name}」重複承接。",
+                            $"保留單一權威操作契約並移除重複項目。",
+                            isBlocking: true);
+                    }
+                    else seenAopOwner[op.AtomicOperationId] = op;
+                }
+
+                var normParams = string.Join(",", op.Parameters.Select(p => p.Type.Trim().ToLowerInvariant()));
+                var sigKey = $"{op.OwnerModule.Trim().ToLowerInvariant()}|({normParams})->{op.ReturnType.Trim().ToLowerInvariant()}";
+                if (seenSig.TryGetValue(sigKey, out var prevSigOp) && !prevSigOp.Name.Equals(op.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    static string VerbGroup(string n)
+                    {
+                        var v = Regex.Match(n ?? "", @"^(Start|Stop|Begin|End|TurnOn|TurnOff|Enable|Disable|Lock|Unlock|CheckIn|CheckOut|Create|Add|Register|Insert|Cancel|Delete|Remove|Modify|Update|Edit|Reassign|Query|Get|List|Search|Find|Report|Upload|Submit|Export|Generate|Send|Notify|Approve|Reject|Charge|Refund)", RegexOptions.IgnoreCase).Value.ToLowerInvariant();
+                        return v switch
+                        {
+                            "report" or "upload" or "submit" => "submit_report",
+                            "export" or "generate" => "export_gen",
+                            "query" or "get" or "list" or "search" or "find" => "read",
+                            "create" or "add" or "register" or "insert" => "create",
+                            "modify" or "update" or "edit" or "reassign" => "update",
+                            "cancel" or "delete" or "remove" => "cancel",
+                            "send" or "notify" => "notify",
+                            _ => v
+                        };
+                    }
+                    static HashSet<string> SplitPascal(string n) =>
+                        Regex.Matches(n ?? "", @"[A-Z][a-z0-9]+|[a-z0-9]+|[\u4e00-\u9fff]{2,}")
+                             .Select(x => x.Value.ToLowerInvariant())
+                             .Where(x => x.Length >= 3)
+                             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var vg1 = VerbGroup(prevSigOp.Name);
+                    var vg2 = VerbGroup(op.Name);
+                    var compatibleVerb = string.IsNullOrEmpty(vg1) || string.IsNullOrEmpty(vg2) || vg1 == vg2;
+                    var sharedStems = SplitPascal(prevSigOp.Name).Intersect(SplitPascal(op.Name), StringComparer.OrdinalIgnoreCase).Any();
+                    var sameCap = prevSigOp.CapabilityIds.Intersect(op.CapabilityIds, StringComparer.OrdinalIgnoreCase).Any() ||
+                                  string.IsNullOrWhiteSpace(prevSigOp.AtomicOperationId) || string.IsNullOrWhiteSpace(op.AtomicOperationId);
+                    if (sameCap && sharedStems && compatibleVerb)
+                    {
+                        Add("DuplicateOperationContract", "DesignContradiction", "High",
+                            $"Operation:{prevSigOp.Id} ({prevSigOp.Name}) vs {op.Id} ({op.Name})",
+                            op.SourceEvidence,
+                            $"模組「{op.OwnerModule}」存在兩個簽章完全重疊之競爭操作契約：「{prevSigOp.Id} {prevSigOp.Name}」與「{op.Id} {op.Name}」（參數與回傳型別相同），易導致實作分歧。",
+                            $"整併為單一權威操作契約並明確對應唯一的 atomicOperationId。",
+                            isBlocking: true);
+                    }
+                }
+                else seenSig[sigKey] = op;
+            }
+
+            // Detect unlinked orphan op duplicating a linked op on the same OwnerModule + CapabilityId with overlapping verb
+            foreach (var orphan in bp.OperationContracts.Where(o => string.IsNullOrWhiteSpace(o.AtomicOperationId)))
+            {
+                var verb = Regex.Match(orphan.Name, @"^(Create|Query|Get|List|Update|Modify|Cancel|Delete|CheckIn|CheckOut|Report|Upload|Export|Generate|Send|Notify|Process)", RegexOptions.IgnoreCase).Value;
+                if (string.IsNullOrWhiteSpace(verb)) continue;
+                var twin = bp.OperationContracts.FirstOrDefault(o =>
+                    !o.Id.Equals(orphan.Id, StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(o.AtomicOperationId) &&
+                    o.OwnerModule.Equals(orphan.OwnerModule, StringComparison.OrdinalIgnoreCase) &&
+                    o.CapabilityIds.Intersect(orphan.CapabilityIds, StringComparer.OrdinalIgnoreCase).Any() &&
+                    o.Name.StartsWith(verb, StringComparison.OrdinalIgnoreCase));
+                if (twin is not null)
+                {
+                    Add("DuplicateOperationContract", "DesignContradiction", "High",
+                        $"Operation:{orphan.Id} ({orphan.Name}) vs {twin.Id} ({twin.Name})",
+                        orphan.SourceEvidence,
+                        $"未綁定原子操作之孤兒契約「{orphan.Id} {orphan.OwnerModule}.{orphan.Name}」與已綁定「{twin.AtomicOperationId}」的操作「{twin.Id} {twin.OwnerModule}.{twin.Name}」職責重複。",
+                        $"移除重複之未綁定操作「{orphan.Id}」，統一使用權威操作「{twin.Id}」。",
+                        isBlocking: true);
+                }
+            }
         }
         foreach (var m in modules)
         {
@@ -1058,6 +1602,58 @@ public static class DesignContractConsistencyValidator
                             $"狀態機 {sl.EntityName}",
                             $"狀態機「{sl.EntityName}」的非終止狀態「{st}」缺少任何後續結束或恢復轉換路徑（無出口懸空狀態）。",
                             $"於「{sl.EntityName}」補齊由「{st}」轉出至恢復或終止狀態的合法轉換規則。",
+                            isBlocking: true);
+                    }
+                }
+            }
+        }
+
+        // Blind-Spot Fix 2: Non-automatic StateLifecycle transitions MUST have a corresponding OperationContract or verifiable trigger!
+        if (!isSmall && bp.StateLifecycles.Length > 0 && bp.OperationContracts.Length > 0)
+        {
+            var opCorpus = bp.OperationContracts.Select(o => new
+            {
+                Op = o,
+                Norm = NormalizeForSourceMatch($"{o.Name} {o.OwnerModule} {o.SourceEvidence} {o.ReturnType} {string.Join(" ", o.Parameters.Select(p => p.Name + " " + p.Type))}")
+            }).ToArray();
+            var aopCorpus = bp.RequiredAtomicOperations.Select(a => NormalizeForSourceMatch($"{a.Name} {a.TriggerCondition} {a.ExpectedOutputSummary}")).ToArray();
+            var assertCorpus = bp.AcceptanceAssertions.Select(a => new { a.When, a.Then, Norm = NormalizeForSourceMatch($"{a.When} {a.Then}") }).ToArray();
+            var autoInitRegex = new Regex(@"(?:建立成功|初始化|系統初始化|auto[- ]?init|on\s+create)", RegexOptions.IgnoreCase);
+
+            foreach (var sl in bp.StateLifecycles)
+            {
+                var transList = sl.Transitions.Length > 0
+                    ? sl.Transitions.Select(t => (t.FromState, t.ToState, t.Trigger, t.IsRollback)).ToList()
+                    : sl.AllowedTransitions.Select(raw =>
+                    {
+                        var m = Regex.Match(raw, @"([A-Za-z0-9_]+)\s*(?:->|→)\s*([A-Za-z0-9_]+)(?:\s*[（(]([^）)]+)[）)])?");
+                        return m.Success ? (m.Groups[1].Value, m.Groups[2].Value, m.Groups[3].Value, false) : ("", "", "", false);
+                    }).Where(x => !string.IsNullOrWhiteSpace(x.Item1)).ToList();
+
+                foreach (var (fromSt, toSt, trigger, isRb) in transList)
+                {
+                    if (isRb || autoInitRegex.IsMatch(trigger ?? "")) continue;
+                    var isManualOrScheduled = Regex.IsMatch(trigger ?? "", @"(?:人工|手動|延時|延長|斷電|解鎖|解除|強制|停用|恢復|核准|駁回|取消|簽到|簽退|排程|逾時|超時|超過|manual|extend|power|unlock|cancel|approve|reject|schedule|timeout|overtime)", RegexOptions.IgnoreCase);
+                    if (!isManualOrScheduled) continue;
+
+                    var triggerTokens = ExtractSourceMatchTokens($"{trigger} {toSt}");
+                    var hasOp = opCorpus.Any(o =>
+                        o.Norm.Contains(NormalizeForSourceMatch(toSt), StringComparison.OrdinalIgnoreCase) ||
+                        (triggerTokens.Count > 0 && triggerTokens.Count(t => o.Norm.Contains(t, StringComparison.OrdinalIgnoreCase)) >= Math.Min(2, triggerTokens.Count)));
+                    var hasAopAndOp = !hasOp && bp.RequiredAtomicOperations.Any(a =>
+                    {
+                        var aNorm = NormalizeForSourceMatch($"{a.Name} {a.TriggerCondition} {a.ExpectedOutputSummary}");
+                        var hitAop = triggerTokens.Count > 0 && triggerTokens.Count(t => aNorm.Contains(t, StringComparison.OrdinalIgnoreCase)) >= Math.Min(2, triggerTokens.Count);
+                        return hitAop && FindMatchingOperationContract(a, bp.OperationContracts) is not null;
+                    });
+
+                    if (!hasOp && !hasAopAndOp)
+                    {
+                        Add("OrphanStateTransition", "MissingContract", "High",
+                            $"StateLifecycle:{sl.EntityName} ({fromSt}->{toSt} / {Truncate(trigger ?? "", 30)})",
+                            $"狀態機 {sl.EntityName}",
+                            $"狀態機「{sl.EntityName}」定義了非自動狀態轉換「{fromSt} → {toSt}（觸發：{trigger}）」，但 operationContracts 中找不到對應的實作操作契約或可驗證觸發入口。",
+                            $"於 operationContracts 補齊負責執行「{fromSt} → {toSt}（{trigger}）」的具體操作契約（含角色與錯誤碼），或移除無對應入口的孤兒轉換。",
                             isBlocking: true);
                     }
                 }
@@ -1394,6 +1990,70 @@ public static class DesignContractConsistencyValidator
             }
         }
 
+        // Blind-Spot Fix 5: Cross-check plain-text AcceptanceTests against authoritative OperationContracts.ErrorCodes & StateLifecycles!
+        if (!isSmall && bp.AcceptanceTests.Length > 0)
+        {
+            for (var ti = 0; ti < bp.AcceptanceTests.Length; ti++)
+            {
+                var testText = bp.AcceptanceTests[ti] ?? "";
+                if (string.IsNullOrWhiteSpace(testText)) continue;
+
+                // 5a. Explicit error code symbol mentioned alongside a single OperationContract name
+                if (errorCodesDefined.Count > 0 && bp.OperationContracts.Length > 0)
+                {
+                    var mentionedCodes = errorCodesDefined.Where(c => Regex.IsMatch(testText, $@"(?<![A-Za-z0-9_]){Regex.Escape(c)}(?![A-Za-z0-9_])")).ToArray();
+                    if (mentionedCodes.Length > 0)
+                    {
+                        var matchedOps = bp.OperationContracts.Where(op => Regex.IsMatch(testText, $@"(?<![A-Za-z0-9_]){Regex.Escape(op.Name)}(?![A-Za-z0-9_])", RegexOptions.IgnoreCase)).ToArray();
+                        if (matchedOps.Length == 1)
+                        {
+                            var op = matchedOps[0];
+                            foreach (var code in mentionedCodes)
+                            {
+                                if (!op.ErrorCodes.Any(x => x.Equals(code, StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    Add("TextTestContractConflict", "DesignContradiction", "High",
+                                        $"AcceptanceTests[{ti + 1}] vs Operation:{op.OwnerModule}.{op.Name} (ErrorCode:{code})",
+                                        $"補充驗收測試 #{ti + 1}",
+                                        $"純文字驗收測試「{Truncate(testText, 70)}」引用操作「{op.OwnerModule}.{op.Name}」回傳錯誤碼「{code}」，但該權威操作契約未宣告「{code}」。",
+                                        $"補齊「{op.OwnerModule}.{op.Name}」的錯誤碼「{code}」或修正測試描述以對齊權威契約。",
+                                        isBlocking: true);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 5b. Explicit target state in "Then ... 狀態變為/轉為 <State>" vs StateLifecycle transitions triggered by the same action!
+                var thenMatch = Regex.Match(testText, @"(?:Then|預期|結果)[^。；\n]*?(?:狀態(?:變為|轉為|切換為|維持為?)|status\s*(?:=|becomes|is))\s*([A-Z][A-Za-z0-9_]{2,})", RegexOptions.IgnoreCase);
+                if (thenMatch.Success)
+                {
+                    var claimedState = thenMatch.Groups[1].Value.Trim();
+                    foreach (var sl in bp.StateLifecycles)
+                    {
+                        if (!sl.States.Any(s => s.Equals(claimedState, StringComparison.OrdinalIgnoreCase))) continue;
+                        // Check if test also mentions a subsequent trigger phrase whose lifecycle transition actually lands in a DIFFERENT state (e.g. 開啟電源 -> InUse vs text saying CheckedIn!)
+                        var conflictingTrans = sl.Transitions.FirstOrDefault(t =>
+                            t.FromState.Equals(claimedState, StringComparison.OrdinalIgnoreCase) &&
+                            !t.ToState.Equals(claimedState, StringComparison.OrdinalIgnoreCase) &&
+                            !t.IsRollback &&
+                            !string.IsNullOrWhiteSpace(t.Trigger) &&
+                            ExtractSourceMatchTokens(t.Trigger).Count >= 2 &&
+                            ExtractSourceMatchTokens(t.Trigger).Count(tok => NormalizeForSourceMatch(testText).Contains(tok, StringComparison.OrdinalIgnoreCase)) >= 2);
+                        if (conflictingTrans is not null)
+                        {
+                            Add("TextTestContractConflict", "DesignContradiction", "Medium",
+                                $"AcceptanceTests[{ti + 1}] vs StateLifecycle:{sl.EntityName} ({claimedState} vs {conflictingTrans.ToState})",
+                                $"補充驗收測試 #{ti + 1}（SemanticReviewRequired）",
+                                $"純文字驗收測試「{Truncate(testText, 80)}」同時觸發「{conflictingTrans.Trigger}」並宣稱結果狀態為「{claimedState}」，但狀態機定義觸發「{conflictingTrans.Trigger}」應轉移至「{conflictingTrans.ToState}」（語意需人工核對確認）。",
+                                $"核對並統一純文字測試與狀態機「{sl.EntityName}」之最終狀態（{claimedState} 或 {conflictingTrans.ToState}）。",
+                                isBlocking: false);
+                        }
+                    }
+                }
+            }
+        }
+
         // Cross-Contract Check C: Substantive Confirmed-Decision Clause Verification (NO single-keyword rubber-stamping!)
         if (!isSmall && confirmedDecisions is { Count: > 0 })
         {
@@ -1493,12 +2153,21 @@ public static class DesignContractConsistencyValidator
                     referencedDtos.Add(t);
             }
         }
+        var skipNonTypeTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Errors", "Error", "Throws", "Returns", "Async", "Sync", "Optional", "Required",
+            "HTTP", "REST", "API", "JSON", "CSV", "PDF", "PNG", "JPG", "UTC", "GET", "POST", "PUT", "DELETE", "PATCH",
+            "RBAC", "OIDC", "JWT", "SQL", "URL", "URI", "UUID", "GUID", "Email", "Teams", "SMS", "Webhook", "System", "Admin", "User"
+        };
         foreach (var si in bp.SharedInterfaces)
         {
-            foreach (var t in ExtractCustomTypeNames(si.ContractOperations).Where(x => dtoSuffixRx.IsMatch(x)))
+            foreach (Match m in Regex.Matches(si.ContractOperations ?? "", @"(?:->|:\s*)\s*([A-Za-z0-9_]+(?:<[A-Za-z0-9_<>,\s\?]+>)?(?:\[\])?)"))
             {
-                if (!dataModels.Contains(t) && !enums.Contains(t))
-                    referencedDtos.Add(t);
+                foreach (var t in ExtractCustomTypeNames(m.Groups[1].Value))
+                {
+                    if (!dataModels.Contains(t) && !enums.Contains(t) && !skipNonTypeTokens.Contains(t) && !Regex.IsMatch(t, @"^[A-Z0-9_]+$"))
+                        referencedDtos.Add(t);
+                }
             }
         }
         var definedReferencedDtos = referencedDtos.Count(r => definedDtos.Contains(r));
@@ -1543,7 +2212,7 @@ public static class DesignContractConsistencyValidator
         var blockingFindingsCount = findings.Count(f => f.IsBlocking);
         var sourceAuditPassed = sourceAudit is null
             ? !emptyOpListUnverified
-            : sourceAudit.AuditStatus == "Verified" && missingSourceBlockingCount == 0 && sourceRequiredCount <= coveredAtomicOps;
+            : sourceAudit.AuditStatus is "Verified" or "SemanticReviewRequired" && missingSourceBlockingCount == 0 && sourceRequiredCount <= coveredAtomicOps;
         var atomicComplete = !emptyOpListUnverified && (coreAtomicOps.Length == 0 || coveredAtomicOps == coreAtomicOps.Length);
         var dtoComplete = isSmall || referencedDtos.Count == 0 || definedReferencedDtos == referencedDtos.Count;
         var decisionsComplete = confirmedCount == 0 || coveredDecisions == confirmedCount;
@@ -1570,7 +2239,10 @@ public static class DesignContractConsistencyValidator
             SourceRequiredOperationCount = sourceRequiredCount,
             AssertedOperationCount = assertedOps,
             SourceAuditStatus = sourceAuditStatus,
-            MissingSourceCount = missingSourceBlockingCount
+            MissingSourceCount = missingSourceBlockingCount,
+            SourceCitationTotalCount = sourceAudit?.SourceCitationTotalCount ?? 0,
+            SourceCitationVerifiedCount = sourceAudit?.SourceCitationVerifiedCount ?? 0,
+            SemanticReviewRequiredCount = sourceAudit?.SemanticReviewRequiredCount ?? 0
         };
     }
 

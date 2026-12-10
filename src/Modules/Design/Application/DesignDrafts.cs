@@ -556,8 +556,9 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
         if(qg?.SourceCompletenessAudit is not null) {
             var sa=qg.SourceCompletenessAudit;
             sb.AppendLine("### 獨立原始需求完整性反向稽核（Independent Source Completeness Audit）");
-            sb.AppendLine($"- **稽核狀態**：`{sa.AuditStatus}`（僅具來源證據且無阻擋缺漏時始可為 `Verified`）");
-            sb.AppendLine($"- **需求覆蓋漏斗**：來源要求必要操作 `{sa.SourceRequiredOperationCount}` → 已識別原子操作 `{sa.IdentifiedAtomicOperationCount}` → 已具操作契約 `{sa.ContractedOperationCount}` → 已具驗收斷言 `{sa.AssertedOperationCount}`");
+            sb.AppendLine($"- **稽核狀態**：`{sa.AuditStatus}`（僅具可核對來源證據且無阻擋缺漏時始可為 `Verified`；無法機械證明之語意覆蓋一律標示 `SemanticReviewRequired`）");
+            sb.AppendLine($"- **來源證據閉環核對**：引用真實性命中 `{sa.SourceCitationVerifiedCount}/{sa.SourceCitationTotalCount}`｜需語意人工覆核 `{sa.SemanticReviewRequiredCount}` 項");
+            sb.AppendLine($"- **六層需求覆蓋漏斗**：原始來源要求 `{sa.SourceRequiredOperationCount}` → 已識別原子操作 `{sa.IdentifiedAtomicOperationCount}` → 已具操作契約 `{sa.ContractedOperationCount}` → 已具驗收斷言 `{sa.AssertedOperationCount}`");
             if(!string.IsNullOrWhiteSpace(sa.EvidenceSummary))
                 sb.AppendLine($"- **稽核證據摘要**：{sa.EvidenceSummary}");
             if(!string.IsNullOrWhiteSpace(sa.EmptyOperationListJustification))

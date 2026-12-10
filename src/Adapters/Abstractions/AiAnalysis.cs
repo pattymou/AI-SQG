@@ -206,6 +206,7 @@ public sealed record AiDesignBlueprint(
     public AiEnumContract[] EnumContracts {get;init;}=[];
     public AiContractConsistencyFinding[] ContractFindings {get;init;}=[];
     public AiContractRepairRecord[] ContractRepairHistory {get;init;}=[];
+    public AiSourceRequirementItem[] SourceRequirements {get;init;}=[];
     public AiRequiredAtomicOperation[] Stage1AtomicOperations {get;init;}=[];
     public AiContractCoverageSummary? ContractCoverage {get;init;}
     public string ArchitectureAnalysisMode {get;init;}="SinglePass";
@@ -519,14 +520,18 @@ public static class DesignMaturityGateEvaluator
         }
         else
         {
+            var requiresSemanticReview = sourceAudit is not null && (sourceAudit.AuditStatus == "SemanticReviewRequired" || sourceAudit.SemanticReviewRequiredCount > 0);
             var hasAdvisoryOrPending = normalizedGaps.Count > 0 || overlaps.Count > 0 ||
                                        consistency.Any(c => c.FindingType is "Unresolved" or "Ambiguous") ||
                                        coverageFindings.Any(c => c.CoverageStatus != "Covered") ||
                                        (contractFindings is { Count: > 0 }) ||
+                                       requiresSemanticReview ||
                                        hasUnbackedRawBlockers;
             verdict = hasAdvisoryOrPending ? "REVIEW_REQUIRED" : "PASS";
             if (verdict == "REVIEW_REQUIRED" && hasExternalPendingMockable)
                 disclosure = "限定範圍之核心設計可先以明確標示之 Mock 啟動開發（外部依賴已透過共用介面與 Adapter 隔離）；未取得之外部 API 規格仍待查證，本判定不代表實際外部整合已通過。";
+            if (verdict == "REVIEW_REQUIRED" && requiresSemanticReview)
+                disclosure = (string.IsNullOrWhiteSpace(disclosure) ? "" : disclosure + "｜") + "來源證據閉環存在需人工覆核之自然語言／流程語意項目（SemanticReviewRequired），不可視為 100% 確定性驗證通過，請工程師確認後再封存。";
         }
 
         return new DesignMaturityEvaluation(
