@@ -3469,6 +3469,68 @@ checks.Add(("Performance Streamlining: Project-isolated InputDigest/Model cache 
     Assert(res1Mod.Status == AdapterStatus.Completed && callCount == 6);
 }));
 
+checks.Add(("Slim AI Schema & C# Assembly: synthesizes observations, capabilityMappings, developmentTasks, and acceptanceTests when AI emits slim JSON", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var text = "Develop a local CLI tool to read a text file and count words, printing to stdout. No database, no auth, no state machine, no external systems.";
+    var bytes = System.Text.Encoding.UTF8.GetBytes(text);
+    var id = Guid.NewGuid();
+    var key = store.Put(pid.Value, iid, id, ".txt", bytes);
+    var dig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [new(pid, id, AiInputKind.Requirement, new("phase1-dev", key), dig, "text/plain", "ReadSuccess")]);
+
+    // Slim Stage 1A JSON (NO observations key!)
+    var slimS1a = System.Text.Json.JsonSerializer.Serialize(new {
+        designBlueprint = new {
+            requirementSummary = "Local CLI word counter.",
+            userScenarios = "Developer runs CLI.",
+            requiredCapabilities = new[] {
+                new { id = "cap_01", name = "Count words in text file", sourceEvidence = "Req", isCore = true, inputsAndOutputs = "path->int", externalDependency = "None", errorAndRecoveryBehavior = "Return FILE_NOT_FOUND", acceptanceCriteria = "Accurate word count", hasUnresolvedBusinessRule = false }
+            },
+            clarifyingQuestions = Array.Empty<object>()
+        }
+    });
+    // Slim Stage 2 JSON (NO capabilityMappings, NO developmentTasks, NO acceptanceTests, NO reuseAndModularityAssessment!)
+    var slimS2 = System.Text.Json.JsonSerializer.Serialize(new {
+        systemArchitectureAndDataFlow = "Single-module CLI reads file and counts words.",
+        suggestedModules = new[] {
+            new { name = "WordCounterCli", moduleRole = "CoreImplementation", responsibility = "Read text file and count words", interfaceContract = "CountWords(path)->int", dependencies = "None", coveredCapabilities = new[] { "cap_01" } }
+        },
+        requiredAtomicOperations = new[] {
+            new { id = "aop_01", capabilityId = "cap_01", name = "CountWords", expectedInputSummary = "path", expectedOutputSummary = "int", isCore = true }
+        },
+        operationContracts = new[] {
+            new { id = "op_01", atomicOperationId = "aop_01", ownerModule = "WordCounterCli", name = "CountWords", parameters = new[] { new { name = "path", type = "string", required = true } }, returnType = "int", errorCodes = new[] { "FILE_NOT_FOUND" }, isAsync = false, capabilityIds = new[] { "cap_01" } }
+        },
+        errorCodeCatalog = new[] {
+            new { code = "FILE_NOT_FOUND", meaning = "File not found", category = "Validation", retryable = false, recoveryAction = "Check file path" }
+        },
+        acceptanceAssertions = new[] {
+            new { id = "ac_01", capabilityOrDecisionRef = "cap_01", given = "Existing text file", when = "Run CountWords", then = "Returns accurate word count", expectedErrorCode = "" }
+        }
+    });
+
+    var calls = 0;
+    using var handler = new FuncHttpHandler(_ => {
+        calls++;
+        var content = calls == 1 ? slimS1a : slimS2;
+        var ollama = System.Text.Json.JsonSerializer.Serialize(new { model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content } });
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(ollama, System.Text.Encoding.UTF8, "application/json") };
+    });
+    var ai = new DgxOllamaAiAnalysis(store, dgxCfg, handler);
+    var res = await ai.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed && calls == 2);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    Assert(rep.Observations.Length >= 1 && rep.Observations[0].Citations.Any(c => c.InputId == id));
+    var bp = rep.DesignBlueprint!;
+    Assert(bp.CapabilityMappings.Length == 1 && bp.CapabilityMappings[0].CoverageStatus == "Covered");
+    Assert(bp.DevelopmentTasks.Length >= 1);
+    Assert(bp.AcceptanceTests.Length == 1 && bp.AcceptanceTests[0].Contains("Given Existing text file"));
+    Assert(!string.IsNullOrWhiteSpace(bp.ReuseAndModularityAssessment));
+    Assert(!string.IsNullOrWhiteSpace(bp.SecurityPermissionsAndErrors));
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {

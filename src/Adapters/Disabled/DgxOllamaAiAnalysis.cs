@@ -49,7 +49,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
     private readonly DgxAiConfig config;
     private readonly HttpClient http;
     private readonly string? bearerToken;
-    private const string PipelineCacheVersion = "v8-lean-1";
+    private const string PipelineCacheVersion = "v9-slim-schema";
     private const int MaxCacheEntries = 64;
     private const int RepairBudgetCutoffSeconds = 180;
     private const int MaxAutoRepairPasses = 1;
@@ -483,277 +483,123 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
               """
             : request.Task == AiAnalysisTask.DesignQualityGate
             ? """
-              你是企業軟體品質治理平台（AI-SQG）的「AI 設計品質 Gate 與模組化審查顧問」。你的任務不是重寫需求摘要，而是以資深系統架構師的嚴謹證據標準，審查輸入中的：原始需求、流程圖判讀結果（含既有失敗恢復回圈）、工程師問答紀錄、已選模組清單、設計說明與授權目錄範圍。
-              【嚴格證據與審查規則】
-              1. **區分事實、AI 技術解法、AI 建議與真正業務阻擋（嚴禁靠假設或技術問題拉高阻擋等級）**：
-                 - `DefinedFact`（原始需求／流程圖已明確定義的事實）：**若流程圖已繪製失敗處理、人工檢查後返回、重新輸入設定或重新選取失敗項目重測等回圈（見 `flowchartAnalysis.recoveryAndLoopPaths` 或 `decisionBranches`），絕不可判定異常恢復流程完全缺失，亦不可強制要求額外增加「自動重試」來阻擋封存！** 同時必須嚴格遵守圖中硬體與介面歸屬。
-                 - `AiResolvedTechnical`（AI 自行以通用技術知識可解決的技術問題，見 `resolvedTechnicalItems`，如標準語法、協定原理、工具參數或一般實作方式）：**絕不得列為使用者未回答造成的阻擋！一律設 `isBlocking=false`。**
-                 - `AiRecommendedPendingAdoption`（AI 推薦但尚未採納的技術設計方案，如同步機制、架構分層或優化建議）：**一律設 `isBlocking=false`（列為建議改善）**；同時注意，若使用者勾選「由 AI 建議」，不得自動認定所有業務假設皆已確認，必須明確揭露待核對的業務假設。
-                 - `AiHypothesisOrRisk`（AI 推論或風險假設，例如在尚未確認是否並行操作前假設需要互斥鎖）：**一律設 `isBlocking=false`、`severity="Low"` 或 `"Medium"`（列為建議改善）**。
-                 - `UserDecisionRequired`（真正需要使用者決定的關鍵業務／操作決策，如多個作業點依序或並行執行、關鍵業務規則、權限範圍或驗收門檻，且原始資料確實無法判斷）：若尚未決定且直接影響核心開發實作，設 `isBlocking=true`（維持 Fail-Closed）；否則列為 `UnresolvedRequirement`（`isBlocking=false`）。
-                 - `UnresolvedRequirement`（不影響核心設計的待確認事項，例如非阻擋細節或「由 AI 建議」之次要假設）：設 `isBlocking=false` 列為待確認。
-                 - `ExternalSpecPending`（外部系統／硬體閘道／第三方 API 的詳細欄位、認證方式或錯誤碼尚未取得，但核心業務規則與安全行為已確認，且外部依賴已透過共用抽象介面與獨立 Adapter 隔離，可先以 Mock 開發核心）：明確標記 `evidenceBasis="ExternalSpecPending"`、`hasPortAdapterIsolation=true|false`、`involvesUndefinedSafetyControl=true|false`（若安全行為本身未定義，必須設 `involvesUndefinedSafetyControl=true`）；最終是否阻擋由系統確定性政策依設計範圍決定。
-                 - `MissingMandatorySpec`（確實阻礙開發的重大缺漏，例如缺少核心介面契約、核心能力遺漏、高風險安全控制未定義或版本衝突）：設 `isBlocking=true`、`severity="High"` 或 `"Critical"`，並附上具體證據來源與修正方式。
-              2. **模組化深度審查（絕不可只看模組名稱字串是否相同）**：綜合比較已選模組的「實際職責、I/O 契約、相依方向、在流程圖負責的節點」，精準找出：
-                 - Duplicate（功能重複）、Overlap（職責重疊）、BoundaryCrossover（編排層包辦底層執行／工具呼叫，標記 High）、CircularDependency（循環相依，標記 High）、OverSplit（過度拆分）或 MissingCapability（缺少必要模組責任）。
-                 - 若設計中並無重複與邊界衝突，不可硬湊問題；每個發現必須引用具體模組名稱與流程節點。
-              3. **模組化建議必須「自我一致」且保留完整功能承接對照（handoffMappings）**：
-                 - `mergeSuggestions` 中每個 `targetModuleName` 與 `splitSuggestions` 中每個 `targetModules` 成員，**必須實際出現在 `normalizedModules` 清單中**，絕不可建議拆出某模組卻遺漏於最終清單！
-                 - **強制產出 `consolidationPlan.handoffMappings`**：針對輸入 `selectedModules` 中的**每一個原模組**，明確列出其處置（`Keep|Merge|Split|Replace`）、對應之 `targetModules`（必須存在於 `normalizedModules`）、承接的具體職責與理由，確保任何核心需求能力不會在正規化過程中默默遺失！
-                 - `normalizedModules` 數量完全依必要功能、單一職責與相依關係決定（小型案件允許 1 個模組，複雜案件允許超過 6 個模組；絕不可為控制數量而合併不同實作責任，亦不可為增加數量而無意義拆分），不可有重複職責、不可有循環相依，且正規化後必須保留所有必要功能。
-                 - **設計覆蓋證據規則（設計覆蓋不等於 Runtime 實作驗收）**：審查 `capabilityCoverageFindings` 時，僅能計入目前 `selectedModules`（已採納有效模組），**絕不可將已拒絕／已取代模組計入覆蓋**；亦不可僅因模組名稱相似或調度模組提及而判 `Covered`；必須核對實際職責、明確 I/O 契約、外部工具實作邊界與錯誤處理歸屬——證據充足才標 `Covered`，有承接者但契約／責任不足標 `Partial`，無有效承接者標 `Missing`。
-                 - 絕不可因授權目錄為空就擅自假設企業既有 API 不存在或全部必須新開發！
-              3.5 **核心功能覆蓋檢查（capabilityCoverageFindings，依本案實際需求與流程圖動態比對）**：
-                 - 從本案實際需求文字與流程圖節點／分支／外部交互／輸入輸出中，萃取出所有必要核心能力（例如初始化與連線、關鍵驗證檢查、各外部工具／協定實際執行、量測或核心運算、配置管理、資料結果持久化與報表等——**僅依本案實際需求萃取，絕不套用固定清單**），逐一核對目前採納的 `selectedModules` 是否都有明確實作模組承接：
-                   - `Covered`：目前採納的模組於實際職責與 I/O 契約中確實涵蓋該能力（**不可僅因模組名稱不同就誤判為遺漏**！）。
-                   - `Missing` 或 `Partial`：核心必要能力在 `selectedModules` 中找不到具體實作承接者（**重要原則：抽象的共用調度／編排模組不等於具體外部工具／硬體／協定執行模組！**若流程圖要求具體工具或硬體操作，而目前只選中調度模組卻遺漏實作模組，或有重要能力停留在 `unselectedCandidateModules` 未採納，必須標記 `Missing` 且 `isBlocking=true`，列為 `NEEDS_REVISION`）。
-              4. **嚴格四類問答分類（answerConsistencyFindings）**：
-                 - 針對輸入中每一筆 (questionKey, questionText, engineerAnswer) 完整保留原問題文字、原回答與來源，先判定切題性（`Unresolved`／`OffTopic`／`Consistent`），若同時存在跨來源版本或規則衝突則**額外再列一筆 `Conflict`**（不可因已列出 `Conflict` 而省略 `OffTopic`！）：
-                   (a) `Unresolved`：工程師回答「待確認／不知道／尚未決定／未定／空白」等未決定內容（**絕不可誤判為 `OffTopic`！**）。
-                   (b) `OffTopic`：明顯答非所問（回答與問題主題完全無關，阻擋封存）。
-                   (c) `Conflict`：與原始需求、流程圖節點（含版本號、協定、工具型號、規則或門檻數值）或其他回答存在衝突（即使該題同時為 `OffTopic`，只要出現跨來源版本或規則衝突，必須額外列出一筆 `Conflict` 並於 `conflictingSources` 同時列出雙邊原文來源，**嚴禁 AI 自行猜測正確版本**，阻擋封存）。
-                   (d) `Consistent`：已明確切題回答且與需求、流程圖無衝突。
-              5. **嚴格且公平的品質 Gate 判定（verdict）**：
-                 - `NEEDS_REVISION`：確實存在任一實質阻擋項（High/Critical 模組重複／重疊／邊界衝突／循環相依、或任一 `OffTopic`／`Conflict`、或任一 `isBlocking=true` 的 `MissingMandatorySpec`／阻擋級 `UnresolvedRequirement`）。絕不可為了放行而降低實質門檻或強制輸出 PASS！
-                 - `REVIEW_REQUIRED`：無上述實質阻擋項，但存在非阻擋的 `Unresolved` 待確認項目、`AiHypothesisOrRisk` 建議改善或低／中風險提醒。
-                 - `PASS`：規格完整、模組無重複與邊界衝突、回答切題一致且無待確認風險。
-              6. 請精煉輸出且避免重複列出相同問題（observations 2～3 則，每個欄位 1～2 句），確保輸出完整合法閉合的單一 JSON 物件。
-
-              請以繁體中文輸出**嚴格 JSON**（不要加 Markdown 圍欄或額外文字），格式如下：
+              你是企業軟體品質治理平台（AI-SQG）的「語意設計品質審查顧問」。結構契約、DTO、狀態機、來源引述與覆蓋率已由系統 C# 引擎確定性驗證，請勿重寫整個 Blueprint 或模組清單，僅專注於需語意判斷的審查項目。
+              嚴格原則：
+              1. 區分已定義事實（DefinedFact）、AI 推論風險（AiHypothesisOrRisk，非阻擋）、待確認需求（UnresolvedRequirement）、外部規格待查證（ExternalSpecPending）與真正阻礙開發之必要缺漏（MissingMandatorySpec）。不可將流程圖既有恢復回圈判為缺失，不可靠猜測拉高阻擋等級。
+              2. 逐筆檢查工程師回答是否切題：答非所問標 `OffTopic`、跨來源版本或規格衝突標 `Conflict`、待確認標 `Unresolved`、明確一致標 `Consistent`。
+              3. 外部 API／設備規格待查證時，誠實判斷 `hasPortAdapterIsolation` 與 `involvesUndefinedSafetyControl`；授權目錄查無紀錄時標示「未查得」，不可宣稱必須全部新開發。
+              4. 請以繁體中文精簡輸出嚴格單一 JSON（每欄 1 句、無 Markdown 圍欄）：
               {
-                "observations": [
-                  {
-                    "topic": "審查重點主題",
-                    "conclusion": "精煉核心審查結論（1～2 句）",
-                    "severity": "Informational|Low|Medium|High|Critical",
-                    "certainty": "Verified|Inferred|InsufficientInformation",
-                    "citations": [{ "inputId": "上方清單中的確切 GUID", "locator": "模組名稱／流程節點／問答編號" }],
-                    "improvement": "具體修正動作（1 句）"
-                  }
-                ],
                 "qualityGate": {
-                  "verdict": "PASS|NEEDS_REVISION|REVIEW_REQUIRED",
-                  "verdictSummary": "整體設計品質判定摘要（2～3 句）",
-                  "blockingReasons": ["若為 NEEDS_REVISION，精簡列出不重複的核心阻擋原因"],
+                  "verdict": "PASS|REVIEW_REQUIRED|NEEDS_REVISION",
+                  "verdictSummary": "整體判定摘要（1-2句）",
                   "moduleOverlaps": [
                     {
-                      "severity": "Low|Medium|High|Critical",
                       "involvedModules": ["模組A", "模組B"],
                       "overlapType": "Duplicate|Overlap|BoundaryCrossover|CircularDependency|OverSplit|MissingCapability",
-                      "reason": "依實際職責、I/O 與流程節點說明問題",
-                      "evidenceSource": "引用模組契約或流程圖節點",
-                      "suggestedAction": "具體合併、拆分或釐清建議"
-                    }
-                  ],
-                  "consolidationPlan": {
-                    "keepModules": ["建議保留且存在於 normalizedModules 的模組名稱"],
-                    "mergeSuggestions": [
-                      {
-                        "sourceModules": ["原模組1", "原模組2"],
-                        "targetModuleName": "建議合併後模組名稱（必須存在於 normalizedModules）",
-                        "primaryResponsibility": "合併後的唯一主要職責",
-                        "reason": "合併理由與消除的重疊"
-                      }
-                    ],
-                    "splitSuggestions": [
-                      {
-                        "sourceModule": "過大或混雜之原模組",
-                        "targetModules": ["拆分模組A（必須存在於 normalizedModules）", "拆分模組B（必須存在於 normalizedModules）"],
-                        "reason": "拆分理由"
-                      }
-                    ],
-                    "unifiedResourceManagement": "設備／共享資源管理邊界說明（若尚未確認是否並行，先註明前提條件，勿假設過度複雜鎖定）",
-                    "handoffMappings": [
-                      {
-                        "sourceModuleName": "原已選模組名稱",
-                        "disposition": "Keep|Merge|Split|Replace",
-                        "targetModules": ["承接之正規化模組名稱（必須存在於 normalizedModules）"],
-                        "coveredResponsibilities": "由目標模組承接之具體職責",
-                        "reason": "保留／合併／拆分／替換理由"
-                      }
-                    ],
-                    "normalizedModules": [
-                      {
-                        "name": "正規化後具體模組名稱（數量依需求複雜度自然決定，不限 2～6 個，複雜需求可超過 6 個，小型需求可少於 2 個）",
-                        "moduleRole": "Orchestrator|SharedInterface|ExternalAdapter|CoreImplementation|SharedFoundation|DataProcessing",
-                        "uniqueResponsibility": "唯一主要職責（1 句）",
-                        "interfaceContract": "明確 I/O 契約、資料格式與錯誤碼（1 句）",
-                        "sharedInterface": "若實作或定義共用抽象介面請填介面名稱，無則空字串",
-                        "dependencies": "單向相依目標（不可循環相依）",
-                        "replaceability": "可獨立升級／替換之邊界與條件（1 句）",
-                        "coveredCapabilities": ["對應承接的必要功能名稱"],
-                        "splitRationale": "拆分與不應過度拆分理由",
-                        "reuseVerificationStatus": "授權目錄查證狀態（未查得須標註待人工查證，不可假設企業 API 不存在）",
-                        "classification": "Internal|SharedCandidate"
-                      }
-                    ]
-                  },
-                  "capabilityCoverageFindings": [
-                    {
-                      "capabilityName": "本案需求／流程圖／必要功能清單之核心能力名稱",
-                      "sourceEvidence": "對應流程圖節點、必要功能 ID 或原始需求段落",
-                      "coverageStatus": "Covered|Partial|Missing",
-                      "coveredByModules": ["實際承接此能力的已採納模組名稱（Missing 時為空陣列；編排層不等於具體外部執行）"],
-                      "reason": "說明已由哪個模組承接；若為 Missing 或 Partial，必須同時提出具體補齊模組／契約方案（不可丟給工程師自行設計）",
-                      "isBlocking": false
-                    }
-                  ],
-                  "architectureChecks": [
-                    {
-                      "dimension": "ResponsibilityCoverage|ModuleCohesion|CouplingAndDependencies|InterfaceContractCompleteness|ExternalDependencyIsolation|Replaceability|ErrorRecoveryOwnership|Testability|FunctionalTraceability",
-                      "status": "Pass|Advisory|Blocking",
-                      "summary": "針對該架構維度之具體證據評估（推測風險、可選優化或風格偏好一律為 Advisory，不得設為 Blocking）",
-                      "evidenceSource": "對應模組契約、必要功能或流程圖節點",
-                      "suggestedFix": "具體改善或補齊作法（Pass 可為空字串）"
+                      "reason": "重疊或衝突原因",
+                      "evidenceSource": "引用模組或需求依據",
+                      "suggestedAction": "具體修正建議"
                     }
                   ],
                   "answerConsistencyFindings": [
                     {
-                      "questionKey": "原問答 key",
-                      "questionText": "完整原始問題文字",
-                      "engineerAnswer": "工程師實際回答原文",
-                      "findingType": "Unresolved|OffTopic|Conflict|Consistent",
-                      "severity": "Informational|Low|Medium|High|Critical",
-                      "explanation": "為何歸類為 Unresolved／OffTopic／Conflict／Consistent",
-                      "conflictingSources": ["來源1（如流程圖節點原文）", "來源2（如工程師回答原文）"],
-                      "suggestedResolution": "要求工程師確認或選擇的具體動作（禁止 AI 自行猜測版本）"
+                      "questionKey": "問題鍵",
+                      "findingType": "Consistent|OffTopic|Conflict|Unresolved",
+                      "explanation": "判定理由",
+                      "conflictingSources": ["來源1", "來源2"],
+                      "suggestedResolution": "建議處置"
                     }
                   ],
                   "specGaps": [
                     {
-                      "category": "InterfaceContract|DataFormat|ErrorHandling|PassFailCriteria|DeviceResourceSafety|PermissionSecurity|AcceptanceTest|ReuseVerification",
-                      "evidenceBasis": "MissingMandatorySpec|ExternalSpecPending|UserDecisionRequired|UnresolvedRequirement|AiResolvedTechnical|AiRecommendedPendingAdoption|AiHypothesisOrRisk|DefinedFact",
+                      "category": "Interface|DataContract|ErrorHandling|AcceptanceCriteria|ResourceControl|Security|VersionConflict|ExternalApi|Safety",
+                      "evidenceBasis": "DefinedFact|AiHypothesisOrRisk|UnresolvedRequirement|ExternalSpecPending|MissingMandatorySpec",
                       "hasPortAdapterIsolation": false,
                       "involvesUndefinedSafetyControl": false,
-                      "severity": "Low|Medium|High|Critical",
-                      "title": "項目名稱",
-                      "blockingReason": "依據實際證據說明影響（禁止僅憑假設拉高嚴重度）",
-                      "concreteFix": "具體可執行之修改或確認方式",
-                      "evidenceSource": "對應原始需求段落、流程圖節點或問答來源",
+                      "title": "缺漏標題",
+                      "blockingReason": "影響與證據",
+                      "concreteFix": "具體補齊方式",
                       "isBlocking": true
                     }
                   ],
-                  "sourceCompletenessAudit": {
-                    "auditStatus": "Verified|SemanticReviewRequired|Incomplete|Unverified（必須直接重讀原始 requirementText、userAttachments、flowchartAnalysis、qaRecords，不可只信 Stage 1/2 清單！凡發現任一原始需求動作、管理者入口、背景排程、人工例外分支、異常恢復或已確認決策條款遺漏，必須為 Incomplete；若屬自然語言／視覺語意無法確定性證明，標示 SemanticReviewRequired；缺乏依據為 Unverified）",
-                    "sourceRequiredOperationCount": 0,
-                    "emptyOperationListJustification": "僅當 requiredAtomicOperations 為 0 時說明原始需求是否確實無操作需求，否則空字串",
-                    "evidenceSummary": "具體說明已逐條比對哪些原始需求段落、流程分支與已確認決策（空白不可宣稱 Verified）",
-                    "missingSourceItems": [
-                      {
-                        "id": "src_01",
-                        "kind": "UnmappedRequirement|UnhandledBranch|MissingErrorRecovery|UnimplementedConfirmedDecision|UnsourcedAiOperation",
-                        "sourceLocation": "原始需求段落／流程圖節點／決策鍵（如 ai:xxx）",
-                        "sourceQuote": "原始需求或已確認決策的原文依據",
-                        "description": "具體說明哪項必要操作、分支、異常恢復或決策條款尚未落實到操作契約或 Given/When/Then 斷言（或指出 AI 無來源補造的項目）",
-                        "suggestedFix": "具體補齊或移除作法",
-                        "isBlocking": true
-                      }
-                    ]
-                  },
-                  "reuseVerificationAssessment": "依據授權目錄範圍的誠實重用查證說明（未查得不等於公司不存在）",
-                  "engineerNextActions": ["具體修正步驟 1", "具體修正步驟 2"]
+                  "reuseVerificationAssessment": "授權目錄查證結論（1句）",
+                  "engineerNextActions": ["具體下一步 1"]
                 }
               }
               """
-            : """
-              你是企業軟體品質治理平台（AI-SQG）的「通用智慧架構師與需求設計引導顧問」（本機 DGX 推論），適用所有軟體開發領域（桌面程式、Web 系統、API 與後端服務、設備控制與自動化、資料分析與報表、企業簽核與工作流程等）。
-              你的定位是**協助工程師理解需求、主動先解決技術問題並比較架構方案、只在真正存在業務／操作歧義時提出白話選擇題**——絕不是技術考試平台，也不是硬湊題數的問卷系統！你的推薦設計僅供參考，不得冒充已核准的使用者需求。
-
-              【一、先解題，再提問：五大發現分類（嚴格遵守）】
-              請將所有分析發現精準歸類，而非全部丟給使用者回答：
-              - A. `knownFacts`（已知事實）：原始需求、流程圖、附件或既有回答**已明確提供**的事實與規格，直接引用來源，**絕不可重複提問**！
-              - B. `resolvedTechnicalItems`（AI 自行解決的技術知識）：常見程式語法、工具指令與參數、協定分層原理、標準設計模式、資料庫交易／分頁／編碼／驗證等一般工程實作方法，**由 AI 自行解釋並直接納入設計方案，絕不可拿來考使用者或列進 clarifyingQuestions！**
-              - C. `recommendedDesigns`（AI 推薦設計與方案比較）：同步機制、架構分層、錯誤處理策略、介面抽象、模組化與資源管理等技術設計問題，**由 AI 主動提出推薦方案、替代方案比較、理由與待核對業務假設**，不得直接要求使用者自己設計技術架構！
-              - D. `clarifyingQuestions`（真正需要使用者決定的業務／操作需求，**允許 0 題！**）：唯有原始資料無法判斷、且屬於真正的業務／操作選擇（例如：執行順序與模式——多個作業點或分支究竟是依序執行、同時執行還是由使用者手動選擇？注意：**流程圖畫出多個分支不代表一定同時執行，不可擅自假設！**——或是業務規則、異常時的人工介入界線、權限範圍、驗收門檻）時才提問。
-                - 提問必備條件：**白話表達（不故意考技術術語）**、清楚說明為何影響設計（`whyNeeded`）、標明來源（`sourceReference`）、提供 **2～4 個互斥且完整的具體白話選項（`options`）**、提供 `aiSuggestedOption`（若使用者選「由 AI 建議」時採用的具體提案假設）與 `blocksConfirmation`（是否會直接影響核心開發）。
-                - **嚴禁為了湊題數而發問！** 若原始資料與 AI 技術解法已涵蓋核心需求（或問題已有明確回答），`clarifyingQuestions` **必須輸出空陣列 `[]`（0 題）**！
-              - E. `unresolvedItems`（尚無足夠證據且影響未明確之事項）：先分析影響範圍（`impactAnalysis`），只有確實涉及關鍵業務決策時才轉入 `clarifyingQuestions`（`escalatedToUserDecision: true`）。
-
-              【二、流程圖視覺判讀與模組設計規範】
-              1. 若有附加 PNG/JPG 流程圖，必須忠實從影像判讀並填寫 `designBlueprint.flowchart`：
-                 - 在 `nodes` 保留關鍵方框／菱形原文（特別是軟體／工具版本號、參數、錯誤提示、點位與方向模式，不可概括省略）。
-                 - 在 `executionSequence` 分列多條獨立路徑並標明分支與匯流點；在 `recoveryAndLoopPaths` 逐一獨立列出原圖已有的失敗返回／人工重測回圈（原圖已有者絕不可誤判為異常恢復完全缺失！）。
-                 - 嚴格忠實還原硬體與介面歸屬，模糊無法辨識的箭頭與字跡絕不猜測，一律列入 `unclearItems`。
-                 - 在 `observations` 建立一項 topic 為「流程圖／架構圖視覺判讀」（`certainty` 必須為 `Inferred`，引用圖片 `inputId`）。
-              2. 若未附加 PNG/JPG（或附件為 SVG/PDF/DOCX），絕不可憑空捏造流程圖節點，須於 `flowchart.unclearItems` 誠實說明。
-              3. **【第一階段核心任務：先建立完整必要功能清單（`requiredCapabilities`），再由第二階段設計模組架構】**：
-                 - 從使用者需求、流程圖與每個執行分支、附件技術文件、使用者已確認決策、以及已知的外部系統／設備／工具互動，完整盤點每一項必要與選用能力。
-                 - 若流程中包含多種不同外部工具、API、協定、驅動、設備或資料來源（即使業務目的相似），**每一種具體外部執行能力都必須獨立列出為各自的功能項目**，不可在盤點階段就被籠統合併！
-                 - 同時完整盤點：前置驗證／初始化、核心流程控制、錯誤與恢復回圈、數據收集／持久化／報表產出等必要能力。
-                 - 本階段（第一階段）**請將 `suggestedModules` 輸出為空陣列 `[]`**，系統將於下一階段根據這份完整 `requiredCapabilities` 進行深度模組責任與可替換性設計，避免輸出過長截斷或跳過盤點！
-              4. 請精煉輸出（`observations` 2～3 則，每欄位 1～2 句），確保輸出完整合法閉合的單一 JSON 物件。
-
-              請以繁體中文輸出**嚴格 JSON**（不要加 Markdown 圍欄或額外文字），格式如下：
+            : images.Count > 0
+            ? """
+              你是企業軟體品質治理平台（AI-SQG）的需求分析專家（Stage 1A）。僅負責需求語意理解、流程圖判讀、盤點核心能力與真正需要使用者決定的業務問題；模組化與契約將於下一階段處理，請勿輸出其他階段欄位。
+              規則：
+              1. 已知事實、一般技術知識與可推薦實作方案勿轉成問題；僅真正未決且影響業務規則的決策才列入 `clarifyingQuestions`（允許 0 題）。
+              2. 準確辨識流程圖節點、條件分支與既有的失敗恢復回圈；無法辨識處列於 `flowchart.unclearItems`，不可臆測。
+              3. 每個字串保持精簡（1 句內），以繁體中文輸出嚴格單一 JSON（無 Markdown 圍欄）：
               {
-                "observations": [
-                  {
-                    "topic": "簡短主題（2～3 則；若有流程圖，第一項須為「流程圖／架構圖視覺判讀」）",
-                    "conclusion": "精煉核心結論（1～2 句）",
-                    "severity": "Informational|Low|Medium|High|Critical",
-                    "certainty": "Verified|Inferred|InsufficientInformation",
-                    "citations": [{ "inputId": "上方清單中的確切 GUID", "locator": "需求段落／文件章節／流程圖節點" }],
-                    "improvement": "具體可執行建議（1 句）"
-                  }
-                ],
                 "designBlueprint": {
-                  "requirementSummary": "精煉需求目標與範圍摘要（2～3 句）",
-                  "userScenarios": "具體使用角色與實際操作情境（2～3 句）",
-                  "questionDecisionSummary": "簡述本次五步提問判斷結論（例如：已於需求確認 N 項事實、AI 自行解決 M 項技術問題，僅剩 K 題關鍵業務決定／或無須額外提問 0 題）",
-                  "knownFacts": [
-                    { "topic": "已確認主題", "fact": "原始資料明確提供的事實或規則", "sourceReference": "需求段落／流程圖節點／既有回答" }
-                  ],
-                  "resolvedTechnicalItems": [
-                    { "topic": "AI 自行解決之技術主題", "explanation": "白話技術原理解釋", "appliedApproach": "直接採用的標準實作方式", "sourceReference": "對應需求或流程節點" }
-                  ],
-                  "recommendedDesigns": [
-                    { "topic": "架構／設計決策主題", "recommendedOption": "AI 推薦方案", "alternatives": ["替代方案1（適用情境）", "替代方案2（適用情境）"], "rationale": "為何推薦此方案", "businessAssumptions": ["待工程師核對的業務假設（非正式核准）"] }
-                  ],
-                  "unresolvedItems": [
-                    { "topic": "資訊不足項目", "impactAnalysis": "影響範圍分析（是否影響核心開發）", "escalatedToUserDecision": false, "sourceReference": "來源" }
-                  ],
+                  "requirementSummary": "系統核心目標與範圍摘要（1-2句）",
+                  "userScenarios": "主要角色與使用情境（1句）",
                   "flowchart": {
-                    "nodes": ["原圖節點原文（保留版本號、參數、錯誤提示與點位）"],
-                    "executionSequence": ["路徑1完整步驟A → B → C", "路徑2完整步驟..."],
-                    "decisionBranches": ["判斷條件：Yes 走 ...；No 走 ..."],
-                    "recoveryAndLoopPaths": ["既有失敗恢復回圈：失敗節點 → 處置動作 → 返回目標節點"],
-                    "inputsAndOutputs": ["輸入：...；輸出：...（標示各介面所屬設備／系統）"],
-                    "externalInteractions": ["外部系統／設備互動（未確認者標註待查證）"],
-                    "missingOrExceptionPaths": ["圖中真正未處理的異常或逾時路徑"],
-                    "simplificationOpportunities": ["可減少重複操作或合併的步驟"],
-                    "unclearItems": ["模糊無法辨識之箭頭／標籤或未視覺判讀檔案"]
+                    "nodes": ["節點1"],
+                    "decisionBranches": ["條件分支"],
+                    "recoveryAndLoopPaths": ["既有失敗恢復回圈"],
+                    "unclearItems": ["待核對處"]
                   },
                   "requiredCapabilities": [
                     {
                       "id": "cap_01",
-                      "name": "具體能力名稱（每項核心與外部執行能力皆須獨立列出，不可籠統合併）",
-                      "sourceEvidence": "對應需求段落、流程圖節點或既有回答",
+                      "name": "核心能力名稱",
+                      "sourceEvidence": "來源條目或節點",
                       "isCore": true,
-                      "inputsAndOutputs": "明確輸入與輸出資料／訊號",
-                      "externalDependency": "依賴的外部工具、API、協定、驅動、設備、資料庫或「無（純內部邏輯）」",
-                      "errorAndRecoveryBehavior": "失敗時的錯誤處理或原流程圖已定義之恢復行為",
-                      "acceptanceCriteria": "可驗證之驗收條件",
+                      "inputsAndOutputs": "輸入 -> 輸出",
+                      "externalDependency": "外部工具/API/設備（無則填無）",
+                      "errorAndRecoveryBehavior": "錯誤或恢復行為",
+                      "acceptanceCriteria": "驗收條件",
                       "hasUnresolvedBusinessRule": false
                     }
                   ],
-                  "sourceRequirements": [],
-                  "requiredAtomicOperations": [],
-                  "proposedWorkflowAndSimplification": "建議業務流程與操作簡化方案（精煉）",
-                  "systemArchitectureAndDataFlow": "第一階段系統概觀（第二階段將補齊完整模組分層與介面資料流）",
-                  "suggestedModules": [],
-                  "reuseAndModularityAssessment": "整體拆分邊界與授權目錄查證範圍說明",
-                  "securityPermissionsAndErrors": "權限隔離、輸入驗證、敏感資料防護、錯誤處理與復原機制",
-                  "developmentTasks": ["具體開發工作項目 1", "具體開發工作項目 2"],
-                  "acceptanceTests": ["正常情境測試：...", "異常情境測試：..."],
-                  "openQuestionsAndRisks": ["待工程師核對之風險或未取得外部規格"],
                   "clarifyingQuestions": [
                     {
-                      "id": "semantic_key",
-                      "category": "UserDecisionRequired",
-                      "question": "僅針對真正需要使用者決定的白話業務問題（若無必要提問，整個陣列必須為 [] 0 題！）",
-                      "whyNeeded": "說明為何此業務選擇會影響系統行為或架構",
-                      "sourceReference": "對應需求段落或流程圖節點",
-                      "options": ["互斥具體選項A", "互斥具體選項B", "互斥具體選項C"],
-                      "aiSuggestedOption": "若選「由 AI 建議」時採用的具體設計提案與假設",
+                      "category": "業務決策",
+                      "question": "白話業務問題",
+                      "whyNeeded": "影響範圍",
+                      "options": ["選項A", "選項B", "由 AI 建議", "尚未決定"],
+                      "aiSuggestedOption": "建議選項",
+                      "blocksConfirmation": true
+                    }
+                  ]
+                }
+              }
+              """
+            : """
+              你是企業軟體品質治理平台（AI-SQG）的需求分析專家（Stage 1A）。僅負責需求語意理解、盤點核心能力與真正需要使用者決定的業務問題；模組化與契約將於下一階段處理，請勿輸出其他階段欄位或空陣列。
+              規則：
+              1. 已知事實、一般技術知識與可推薦實作方案勿轉成問題；僅真正未決且影響業務規則的決策才列入 `clarifyingQuestions`（允許 0 題）。
+              2. 每個字串保持精簡（1 句內），以繁體中文輸出嚴格單一 JSON（無 Markdown 圍欄）：
+              {
+                "designBlueprint": {
+                  "requirementSummary": "系統核心目標與範圍摘要（1-2句）",
+                  "userScenarios": "主要角色與使用情境（1句）",
+                  "requiredCapabilities": [
+                    {
+                      "id": "cap_01",
+                      "name": "核心能力名稱",
+                      "sourceEvidence": "來源條目",
+                      "isCore": true,
+                      "inputsAndOutputs": "輸入 -> 輸出",
+                      "externalDependency": "外部工具/API/設備（無則填無）",
+                      "errorAndRecoveryBehavior": "錯誤或恢復行為",
+                      "acceptanceCriteria": "驗收條件",
+                      "hasUnresolvedBusinessRule": false
+                    }
+                  ],
+                  "clarifyingQuestions": [
+                    {
+                      "category": "業務決策",
+                      "question": "白話業務問題",
+                      "whyNeeded": "影響範圍",
+                      "options": ["選項A", "選項B", "由 AI 建議", "尚未決定"],
+                      "aiSuggestedOption": "建議選項",
                       "blocksConfirmation": true
                     }
                   ]
@@ -776,13 +622,18 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         AiDesignBlueprint? blueprint = null;
         AiDesignQualityReport? qualityGate = null;
 
-        if (request.Task == AiAnalysisTask.Design &&
-            doc.RootElement.ValueKind == JsonValueKind.Object &&
-            doc.RootElement.TryGetProperty("designBlueprint", out var bpEl) &&
-            bpEl.ValueKind == JsonValueKind.Object)
+        if (request.Task == AiAnalysisTask.Design && doc.RootElement.ValueKind == JsonValueKind.Object)
         {
-            var concreteAnswered = ExtractConcreteAnsweredQuestions(request, store);
-            blueprint = ParseDesignBlueprint(bpEl, sentRasterImages, unparsedVisualFiles, concreteAnswered);
+            var bpEl = doc.RootElement.TryGetProperty("designBlueprint", out var innerBp) && innerBp.ValueKind == JsonValueKind.Object
+                ? innerBp
+                : (doc.RootElement.TryGetProperty("requiredCapabilities", out _) || doc.RootElement.TryGetProperty("requirementSummary", out _)
+                    ? doc.RootElement
+                    : default);
+            if (bpEl.ValueKind == JsonValueKind.Object)
+            {
+                var concreteAnswered = ExtractConcreteAnsweredQuestions(request, store);
+                blueprint = ParseDesignBlueprint(bpEl, sentRasterImages, unparsedVisualFiles, concreteAnswered);
+            }
         }
 
         if (request.Task == AiAnalysisTask.DesignQualityGate)
@@ -816,6 +667,27 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     "Inferred",
                     [new AiCitation(defaultInput.Id, defaultInput.ContentDigest, "設計品質 Gate 整體評估")],
                     Truncate(qualityGate.EngineerNextActions.FirstOrDefault() ?? "請依設計品質 Gate 審查結果逐項修正後重新檢查。", 1000))
+            ];
+        }
+        catch (JsonException) when (request.Task == AiAnalysisTask.Design && blueprint is not null)
+        {
+            var defaultInput = request.Inputs.FirstOrDefault(x => x.Kind == AiInputKind.Requirement && x.ReadStatus == "ReadSuccess")
+                            ?? request.Inputs.FirstOrDefault(x => x.ReadStatus == "ReadSuccess")
+                            ?? request.Inputs[0];
+            var capList = blueprint.RequiredCapabilities.Length > 0
+                ? "；核心能力：" + string.Join("、", blueprint.RequiredCapabilities.Select(c => c.Name).Take(8))
+                : "";
+            observations =
+            [
+                new AiObservation(
+                    "需求理解與核心能力盤點",
+                    Truncate((string.IsNullOrWhiteSpace(blueprint.RequirementSummary) ? "已完成需求分析" : blueprint.RequirementSummary) + capList, 4000),
+                    "Informational",
+                    "Verified",
+                    [new AiCitation(defaultInput.Id, defaultInput.ContentDigest, "原始需求文件")],
+                    Truncate(blueprint.ClarifyingQuestions.Length > 0
+                        ? $"請確認 {blueprint.ClarifyingQuestions.Length} 項業務決策後進行設計封存。"
+                        : "需求明確，可直接檢視模組化設計與契約。", 1000))
             ];
         }
 
@@ -2758,207 +2630,73 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         var textModel = config.TextModel;
         ValidateLocalModelName(textModel);
 
-        var stage2SystemPrompt = """
-            你是企業軟體品質治理平台（AI-SQG）的「通用模組化架構分析引擎（第二階段：模組責任、可替換性與功能承接設計）」。
-            你適用任何軟體開發領域（設備控制與測試自動化、Web／API 後端服務、桌面應用、資料處理管線、企業簽核與工作流程等）。
-            模組是**程式架構的邏輯邊界**，不代表每個模組都要獨立部署。
-
-            【一、八項通用模組責任分析準則（對第一階段每項必要能力逐一評估）】
-            1. 是否具有獨立的核心責任？
-            2. 是否有不同的外部技術依賴（不同工具、SDK、API、協定、驅動、硬體介面或資料來源）？
-            3. 是否可能獨立升級、切換版本或被其他方案替換？
-            4. 是否需要獨立進行單元測試或整合測試（Mock／Stub）？
-            5. 是否與其他能力共享相同業務目的與抽象介面（Port）？
-            6. 是否涉及獨立的錯誤處理、逾時控制或資源生命週期？
-            7. 強行合併後是否造成高耦合或單一類別膨脹？
-            8. 拆開後是否只增加無意義的間接層與維護複雜度？
-
-            【二、取消固定模組數量限制（嚴格遵守）】
-            - **沒有 2～6 個模組的數量限制！**
-            - 小型單純需求可設計為 1～3 個精簡模組，**禁止無意義過度拆分**。
-            - 複雜或多外部整合需求，應依實際責任邊界自然產出所需模組數（**可超過 6 個，例如 7～14 個**），**禁止為了壓低數量而把不同外部工具的執行能力硬塞進單一通用模組！**
-            - 明確區分模組角色（`moduleRole`）：
-              - `Orchestrator`（流程編排／狀態流轉，**絕不可直接包辦底層外部工具或外部服務的具體執行細節！**）
-              - `SharedInterface`（共用抽象介面／Port，定義穩定契約）
-              - `ExternalAdapter`（特定外部工具、API、設備或資料來源的獨立具體實作）
-              - `CoreImplementation`（核心業務規則或領域運算實作）
-              - `SharedFoundation`（共用基礎能力，如設定管理、驗證、稽核、日誌）
-              - `DataProcessing`（資料擷取、轉換、持久化與報表匯出）
-
-            【三、通用可替換性與共用抽象介面設計原則】
-            - 當多個必要能力**具有相同業務目的，但使用不同外部工具、API、協定、驅動、設備或資料來源**時，請評估建立：
-              「共用抽象介面（`sharedInterfaces`）→ 各自獨立的具體實作 Adapter（`ExternalAdapter` 模組）」。
-            - 確保：上層流程只依賴抽象介面、各 Adapter 封裝自身技術細節並可獨立升級與測試、共用介面不吞掉工具特有能力、未證實之外部 API／指令能力列於 `unverifiedCapabilities`。
-            - **不可過度套用**：若只有單一固定實作且無替換邊界，不要硬套 Adapter Pattern。
-
-            【四、完整必要功能到模組的承接對照與自我補齊（必做）】
-            - 第一階段 `requiredCapabilities` 中的**每一項能力**，都必須在 `capabilityMappings` 中有明確對照（`primaryModule` 必須完全對應 `suggestedModules` 中的模組名稱）。
-            - 確認沒有遺漏任何必要功能、沒有把「流程調度」誤當成「具體執行」、沒有無法解釋的循環相依、原本已定義的錯誤恢復行為皆有負責模組。
-            - 若你自檢發現某必要功能尚未被完整承接，請直接補足對應模組或於 `remediationProposal` 給出具體補齊方案，絕不可丟給工程師自己設計！
-            - **開發級契約與一致性要求（供未參與討論之開發者直接實作）**：
-              1. `nonGoals`：明確列出本系統**不做**的項目與外部系統邊界，避免範圍膨脹。
-              2. `coreDataModels`：列出**所有**核心資料實體（凡關聯或權限規則引用到的主體如使用者／角色實體皆須明確定義，不可只出現在關聯欄位卻缺實體定義），包含關鍵欄位與型別、時區約定（如 UTC）、關聯及資料庫級唯一／並發約束。
-              3. `stateLifecycles`：列出具狀態流轉之核心實體、所有合法狀態、允許轉換規則及失敗／異常回退狀態；**每個異常或寬限狀態皆須明確定義後續恢復或終止轉換**，不可留下無出口的懸空狀態。
-              4. `interfaceContract` 與 `contractOperations` 必須寫出**具體方法簽章（涵蓋主流程、查詢、取消／修改、管理員維護與背景排程操作）、操作者身份／權限上下文（若有 RBAC）、主要 DTO 欄位與統一錯誤碼**（如 `Create(actor, itemId, startUtc, endUtc) -> Result<RecordDto{id,status}> | Errors: CONFLICT, FORBIDDEN, VALIDATION_ERROR`），不可只寫籠統敘述！
-              5. `dependencies` 中引用之所有內部模組或介面名稱，**必須與 `suggestedModules` 或 `sharedInterfaces` 名稱完全一致**；上層編排模組（`Orchestrator`）須依賴**抽象 `sharedInterfaces`（依賴反轉）**而非具體 `ExternalAdapter`，且禁止兩個模組重複宣告相同核心計算職責。
-              6. `securityPermissionsAndErrors`：不可只寫一句口號，必須具體列出：(a) 角色權限矩陣（RBAC）；(b) 並發競態與資料庫鎖定防護；(c) 外部呼叫逾時、重試／退避、冪等鍵與部分失敗補償策略；(d) 輸入檢核與稽核日誌關鍵欄位。
-              7. `acceptanceTests`：必須提供可對應單元／整合測試斷言的具體案例，涵蓋正常主流程、數值與時間邊界、並發競態、RBAC 越權拒絕、外部失敗復原與報表／資料正確性。
-            - `reuseAssessment` 必須誠實：僅依授權目錄比對，未查得者標示「授權目錄未查得，待人工查證既有公司能力，不可假設不存在」。
-
-            請以繁體中文輸出**嚴格單一 JSON 物件**（不要加 Markdown 圍欄或額外文字）：
-            {
-              "systemArchitectureAndDataFlow": "完整系統分層架構、抽象邊界與資料流向說明（2～4 句）",
-              "nonGoals": ["明確非目標項目 1（不涵蓋之系統責任）", "明確非目標項目 2"],
-              "coreDataModels": [
-                {
-                  "entityName": "核心資料實體名稱",
-                  "keyFields": "主鍵與主要欄位（含型別，如 Id: Guid, Status: Enum, CreatedAtUtc: DateTime）",
-                  "relationships": "與其他實體的關聯（1:N / N:1）",
-                  "validationAndConstraints": "必填、唯一鍵、時間重疊約束或並發鎖定規則"
-                }
-              ],
-              "stateLifecycles": [
-                {
-                  "entityName": "具狀態機之實體名稱",
-                  "states": ["InitialState", "ActiveState", "CompletedState", "FailedOrCancelledState"],
-                  "allowedTransitions": ["InitialState -> ActiveState（觸發條件與權限）", "ActiveState -> CompletedState（觸發條件）"],
-                  "errorOrFallbackStates": "外部呼叫失敗、逾時或異常時之狀態保留／回退策略"
-                }
-              ],
-              "sharedInterfaces": [
-                {
-                  "interfaceName": "共用抽象介面名稱（若本案無多實作替換邊界可為空陣列 []）",
-                  "businessPurpose": "共用業務目的（1 句）",
-                  "contractOperations": "抽象介面定義之核心操作與統一輸入／輸出契約",
-                  "concreteAdapters": ["獨立具體實作 Adapter 模組名稱1", "獨立具體實作 Adapter 模組名稱2"],
-                  "replaceabilityBoundary": "說明為何各實作可獨立升級、測試與替換，且不吞掉各自特有能力",
-                  "unverifiedCapabilities": ["尚未證實之外部 API／工具指令能力（無則空陣列）"]
-                }
-              ],
-              "suggestedModules": [
-                {
-                  "name": "具體模組名稱",
-                  "moduleRole": "Orchestrator|SharedInterface|ExternalAdapter|CoreImplementation|SharedFoundation|DataProcessing",
-                  "responsibility": "唯一核心單一職責（1 句）",
-                  "interfaceContract": "明確輸入／輸出契約、資料格式與錯誤回傳（1 句）",
-                  "sharedInterface": "若定義或實作共用抽象介面請填介面名稱，無則空字串",
-                  "dependencies": "單向相依目標（不可循環相依）",
-                  "replaceability": "變更與可替換性邊界說明（1 句）",
-                  "externalTechnology": "封裝之外部工具／API／協定／設備，或「無（純內部邏輯）」",
-                  "coveredCapabilities": ["此模組直接承接之必要功能名稱"],
-                  "splitRationale": "依八項準則說明為何獨立拆分或合併（1 句）",
-                  "reuseAssessment": "授權目錄查證狀態（未查得須標示待人工查證，不可假設不存在）",
-                  "classification": "Internal|SharedCandidate"
-                }
-              ],
-              "capabilityMappings": [
-                {
-                  "capabilityId": "對應第一階段 requiredCapabilities.id",
-                  "capabilityName": "對應第一階段 requiredCapabilities.name",
-                  "primaryModule": "主要負責模組名稱（必須存在於 suggestedModules）",
-                  "collaboratingModules": ["協作模組名稱（無則空陣列）"],
-                  "interfaceContract": "該能力在模組間之具體呼叫契約",
-                  "acceptanceTest": "對應可執行之驗收測試條件",
-                  "coverageStatus": "Covered|Partial|Missing",
-                  "remediationProposal": "若非 Covered 時由 AI 提出之具體補齊方案（Covered 時為空字串）"
-                }
-              ],
-              "enumContracts": [
-                {
-                  "id": "enum_01",
-                  "name": "權威列舉名稱（如 BookingStatus／UserRole；全文件唯一基準，禁止別名混用）",
-                  "values": ["MemberA", "MemberB"],
-                  "sourceEvidence": "需求與狀態機"
-                }
-              ],
-              "requiredAtomicOperations": [
-                {
-                  "id": "aop_01",
-                  "capabilityId": "cap_01",
-                  "name": "依原始需求／流程圖／已確認決策盤點之單一原子操作（如查詢、建立、取消、簽到、簽退；禁止臆測原需求未要求之 CRUD！）",
-                  "allowedRoles": "引用 enumContracts 權威角色成員",
-                  "expectedInputSummary": "輸入摘要",
-                  "expectedOutputSummary": "輸出摘要",
-                  "isCore": true,
-                  "hasUnresolvedRule": false,
-                  "sourceEvidence": "原始需求段落或流程節點"
-                }
-              ],
-              "dtoContracts": [
-                {
-                  "id": "dto_01",
-                  "name": "具體 DTO 名稱（小型無複雜契約案件可為空陣列 []）",
-                  "fields": [{ "name": "Id", "type": "Guid", "required": true, "constraints": "非空" }],
-                  "sourceEvidence": "對應需求或操作契約"
-                }
-              ],
-              "errorCodeCatalog": [
-                {
-                  "code": "CONFLICT",
-                  "meaning": "資源競態或規則衝突",
-                  "category": "Domain",
-                  "retryable": false,
-                  "recoveryAction": "提示呼叫端調整參數或重選時段",
-                  "sourceEvidence": "業務規則"
-                }
-              ],
-              "operationContracts": [
-                {
-                  "id": "op_01",
-                  "ownerModule": "負責模組或共用介面名稱",
-                  "name": "操作方法名稱",
-                  "actorOrRole": "允許角色（無 RBAC 可空字串）",
-                  "parameters": [{ "name": "actor", "type": "ActorContext", "required": true }],
-                  "returnType": "Result<具體Dto名稱>",
-                  "errorCodes": ["CONFLICT", "FORBIDDEN"],
-                  "idempotencyScope": "外部變更操作須含操作識別如 {EntityId}:ActionName，純查詢空字串",
-                  "isAsync": true,
-                  "sourceEvidence": "對應需求或決策",
-                  "capabilityIds": ["cap_01"]
-                }
-              ],
-              "businessInvariants": [
-                {
-                  "id": "inv_01",
-                  "ruleStatement": "不可違反之核心業務不變條件",
-                  "scope": "PerEntity|PerActorAndCategory|PerTimeWindow|Global",
-                  "concurrencyProtection": "對應此規則的資料庫排他約束（EXCLUDE/鎖定）或交易策略",
-                  "requiresHistoricalLog": false,
-                  "sourceEvidence": "需求或已確認決策"
-                }
-              ],
-              "acceptanceAssertions": [
-                {
-                  "id": "ac_01",
-                  "capabilityOrDecisionRef": "cap_01 或已確認決策鍵",
-                  "given": "前置狀態與測試資料",
-                  "when": "觸發操作與邊界輸入",
-                  "then": "可驗證之狀態變化或回傳結果",
-                  "expectedErrorCode": "預期錯誤碼（正常情境空字串）",
-                  "sourceEvidence": "需求或已確認決策"
-                }
-              ],
-              "reuseAndModularityAssessment": "整體模組化設計、高內聚低耦合與授權目錄查證說明",
-              "securityPermissionsAndErrors": "具體條列：(1) RBAC 角色權限矩陣與操作者驗證方式；(2) 並發競態保護（區間重疊須用排他約束／悲觀鎖而非單純唯一索引）；(3) 外部介面逾時、重試、含操作範圍之複合冪等鍵與分情境補償策略；(4) 輸入安全驗證與稽核日誌欄位。",
-              "developmentTasks": ["具體開發工作項目 1", "具體開發工作項目 2"],
-              "acceptanceTests": [
-                "正常主流程：Given ... When ... Then ...",
-                "邊界條件：驗證時間／數量／大小上下限邊界值",
-                "並發競態：多請求同時競爭同一資源時僅一筆成功且其餘回傳 CONFLICT",
-                "權限隔離：一般角色執行受限操作或操作他人資源時回傳 FORBIDDEN",
-                "外部異常與恢復：模擬外部介面失敗／逾時時不靜默失敗且狀態正確回退或可重試"
-              ]
-            }
-            【強制一致性與防遺漏規則】
-            1. 嚴禁靜默刪除第一階段 `stage1AtomicOperations` 的任何操作！每一項 `aop_XX` 必須完整保留並建立對應 `operationContracts`（填入 `atomicOperationId`），若確需合併或排除必須標明 `disposition`（`MergedInto:aop_YY` 或 `Excluded`）與具原始需求依據的 `dispositionReason`。
-            2. `sharedInterfaces.contractOperations`、`operationContracts` 與模組介面所引用的**任何自訂型別（不論名稱是否以 Dto 結尾，例如 Status/Info/Payload/Result）**皆須於 `dtoContracts`、`enumContracts` 或 `coreDataModels` 有正式定義；所有資料模型內嵌 `Enum(...)` 皆須同步登錄於 `enumContracts`。
-            3. `stateLifecycles` 中每條非自動狀態轉換（含人工例外處置、排程逾時、管理者解鎖等）必須有對應之 `operationContracts`；所有核心操作契約必須綁定真實適用之 `errorCodes`（禁止留空亦禁止虛構）與 `actorOrRole`（依 `stage1AtomicOperations.allowedRoles`），並嚴禁同一模組產生重複簽章或未綁定 `atomicOperationId` 之孤兒重複操作。
-            4. `acceptanceAssertions` 與 `acceptanceTests` 所引用之狀態、錯誤碼與禁止行為必須與 `stateLifecycles` 及 `operationContracts` 完全一致，且每條已確認業務決策的關鍵數值、分支與安全禁止條款皆須有獨立 Given/When/Then 斷言。
-            5. 嚴格遵守 `architecturalScopeProfile`：若 `requiresAuthOrRoles=false` 禁止產生 Role Enum／RBAC／ActorContext；若 `requiresPersistenceOrDb=false` 禁止產生 `coreDataModels`；若 `requiresStateMachine=false` 禁止產生 `stateLifecycles`；若 `requiresExternalSystems=false` 禁止產生 `sharedInterfaces`、`ExternalAdapter` 或無意義 Port（本地讀檔直接設為一般內部模組 `CoreImplementation` 即可）。
-            """;
-
         var confirmedAnswersStage2 = ExtractConcreteAnsweredQuestions(request, store);
         var scopeProfile = DesignContractConsistencyValidator.DetectArchitecturalScopeProfile(originalUserPrompt, stage1, confirmedAnswersStage2);
+        var hasStage1Ops = stage1.Stage1AtomicOperations.Length > 0;
+
+        string stage2SystemPrompt;
+        if (scopeProfile.IsMinimalLocalTool)
+        {
+            stage2SystemPrompt = """
+                你是企業軟體架構師（Stage 2 極簡模式）。本案為無權限、無資料庫、無狀態機、無外部系統之單機輕量工具，嚴禁產生 DB 模型、狀態機、Role Enum、ActorContext 或外部 Adapter。
+                規則：
+                1. 模組數依實際職責精簡設計（1～2 個核心模組即可），禁止過度拆分。
+                2. 每項必要能力須有具體操作契約（`operationContracts`，禁止空白 `errorCodes`）與結構化驗收斷言（`acceptanceAssertions`）。
+                3. `capabilityMappings`、`developmentTasks`、`acceptanceTests` 將由系統自動組裝，請勿輸出以節省時間。
+                4. 每個字串請精簡至 15–30 字內，輸出嚴格單一 JSON（無 Markdown 圍欄）：
+                {
+                  "systemArchitectureAndDataFlow": "簡短流程說明（1句）",
+                  "suggestedModules": [
+                    { "name": "模組名", "moduleRole": "CoreImplementation", "responsibility": "核心職責", "interfaceContract": "主方法簽章", "dependencies": "無", "coveredCapabilities": ["cap_01"] }
+                  ],
+                  "requiredAtomicOperations": [
+                    { "id": "aop_01", "capabilityId": "cap_01", "name": "操作名", "expectedInputSummary": "輸入", "expectedOutputSummary": "輸出", "isCore": true }
+                  ],
+                  "operationContracts": [
+                    { "id": "op_01", "atomicOperationId": "aop_01", "ownerModule": "模組名", "name": "MethodName", "parameters": [{ "name": "arg", "type": "string", "required": true }], "returnType": "int", "errorCodes": ["FILE_NOT_FOUND"], "isAsync": false, "capabilityIds": ["cap_01"] }
+                  ],
+                  "errorCodeCatalog": [
+                    { "code": "FILE_NOT_FOUND", "meaning": "檔案不存在", "category": "Validation", "retryable": false, "recoveryAction": "提示檢查路徑" }
+                  ],
+                  "acceptanceAssertions": [
+                    { "id": "ac_01", "capabilityOrDecisionRef": "cap_01", "given": "前提", "when": "執行", "then": "結果", "expectedErrorCode": "" }
+                  ]
+                }
+                """;
+        }
+        else
+        {
+            var sbS2 = new StringBuilder();
+            sbS2.AppendLine("你是企業軟體架構師（Stage 2）。依第一階段的 `requiredCapabilities`、`stage1AtomicOperations` 與 `architecturalScopeProfile` 產出模組與核心開發契約。");
+            sbS2.AppendLine("嚴格規則：");
+            sbS2.AppendLine("1. 模組數依實際職責決定（無 2～6 個限制）；Orchestrator 僅能依賴抽象介面（Port），不可直接依賴具體 ExternalAdapter。");
+            sbS2.AppendLine("2. 不可遺漏任何 `stage1AtomicOperations`（每項須有對應 `operationContracts` 並填 `atomicOperationId` 與真實 `errorCodes`，禁止同一模組重複簽章）。");
+            sbS2.AppendLine("3. 所有操作引用的自訂型別須定義於 `dtoContracts`/`enumContracts`/`coreDataModels`；非自動狀態轉換須有對應操作；已確認決策須有對應 `acceptanceAssertions`。");
+            sbS2.AppendLine("4. `capabilityMappings`、`developmentTasks`、`acceptanceTests` 與重複的來源說明由系統自動組裝，請勿輸出。每個字串精簡（1 句內），輸出嚴格單一 JSON：");
+            sbS2.AppendLine("{");
+            sbS2.AppendLine("  \"systemArchitectureAndDataFlow\": \"分層與資料流（1-2句）\",");
+            sbS2.AppendLine("  \"suggestedModules\": [{ \"name\": \"模組名\", \"moduleRole\": \"Orchestrator|SharedInterface|ExternalAdapter|CoreImplementation|SharedFoundation|DataProcessing\", \"responsibility\": \"單一職責\", \"interfaceContract\": \"對外契約\", \"sharedInterface\": \"實作之Port(無則空)\", \"dependencies\": \"依賴介面或模組\", \"replaceability\": \"可替換性\", \"coveredCapabilities\": [\"cap_01\"] }],");
+            if (scopeProfile.RequiresExternalSystems)
+                sbS2.AppendLine("  \"sharedInterfaces\": [{ \"interfaceName\": \"IXxxPort\", \"businessPurpose\": \"業務目的\", \"contractOperations\": [\"Method(Req)->Res\"], \"concreteAdapters\": [\"XxxAdapter\"], \"replaceabilityBoundary\": \"可替換邊界\", \"unverifiedCapabilities\": [\"待查證規格\"] }],");
+            if (scopeProfile.RequiresAuthOrRoles || scopeProfile.RequiresStateMachine || scopeProfile.RequiresPersistenceOrDb)
+                sbS2.AppendLine("  \"enumContracts\": [{ \"id\": \"enum_01\", \"name\": \"StatusEnum\", \"values\": [\"A\", \"B\"], \"sourceEvidence\": \"來源\" }],");
+            if (scopeProfile.RequiresPersistenceOrDb)
+                sbS2.AppendLine("  \"coreDataModels\": [{ \"entityName\": \"Entity\", \"keyFields\": \"Id: Guid, Status: Enum(StatusEnum)\", \"relationships\": \"關聯\", \"validationAndConstraints\": \"唯一/排他約束\" }],");
+            if (scopeProfile.RequiresStateMachine)
+                sbS2.AppendLine("  \"stateLifecycles\": [{ \"entityName\": \"Entity\", \"states\": [\"A\", \"B\"], \"allowedTransitions\": [\"A -> B（觸發：OpName）\"], \"errorOrFallbackStates\": [\"FaultLocked（人工解鎖 -> Idle）\"] }],");
+            if (!hasStage1Ops)
+                sbS2.AppendLine("  \"requiredAtomicOperations\": [{ \"id\": \"aop_01\", \"capabilityId\": \"cap_01\", \"name\": \"操作名\", \"allowedRoles\": \"角色\", \"expectedInputSummary\": \"輸入\", \"expectedOutputSummary\": \"輸出\", \"isCore\": true, \"hasUnresolvedRule\": false, \"sourceEvidence\": \"來源\" }],");
+            sbS2.AppendLine("  \"dtoContracts\": [{ \"id\": \"dto_01\", \"name\": \"XxxDto\", \"fields\": [{ \"name\": \"Id\", \"type\": \"Guid\", \"required\": true, \"constraints\": \"\" }], \"sourceEvidence\": \"來源\" }],");
+            sbS2.AppendLine("  \"operationContracts\": [{ \"id\": \"op_01\", \"atomicOperationId\": \"aop_01\", \"ownerModule\": \"模組名\", \"name\": \"MethodName\", \"actorOrRole\": \"角色\", \"parameters\": [{ \"name\": \"req\", \"type\": \"XxxDto\", \"required\": true }], \"returnType\": \"Result<XxxDto>\", \"errorCodes\": [\"FORBIDDEN\"], \"idempotencyScope\": \"\", \"isAsync\": true, \"capabilityIds\": [\"cap_01\"] }],");
+            sbS2.AppendLine("  \"errorCodeCatalog\": [{ \"code\": \"FORBIDDEN\", \"meaning\": \"無權限\", \"category\": \"Security\", \"retryable\": false, \"recoveryAction\": \"拒絕並記錄\" }],");
+            if (scopeProfile.RequiresPersistenceOrDb || scopeProfile.RequiresExternalSystems)
+                sbS2.AppendLine("  \"businessInvariants\": [{ \"id\": \"inv_01\", \"ruleStatement\": \"關鍵不變條件\", \"scope\": \"Entity\", \"concurrencyProtection\": \"排他鎖/唯一約束\", \"requiresHistoricalLog\": false, \"sourceEvidence\": \"來源\" }],");
+            sbS2.AppendLine("  \"acceptanceAssertions\": [{ \"id\": \"ac_01\", \"capabilityOrDecisionRef\": \"cap_01 或 ai:decision_key\", \"given\": \"前置狀態\", \"when\": \"觸發操作\", \"then\": \"可驗證結果\", \"expectedErrorCode\": \"\" }],");
+            sbS2.AppendLine("  \"securityPermissionsAndErrors\": \"權限、並發與異常策略（1-2句）\"");
+            sbS2.AppendLine("}");
+            stage2SystemPrompt = sbS2.ToString();
+        }
+
         var stage1SummaryJson = JsonSerializer.Serialize(new
         {
             architecturalScopeProfile = scopeProfile,
@@ -3079,6 +2817,60 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     : mods.Select(m => m.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) || !string.IsNullOrWhiteSpace(m.SharedInterface)
                         ? m with { ModuleRole = "CoreImplementation", SharedInterface = "" }
                         : m).ToArray();
+
+                // Deterministic C# assembly for redundant Stage 2 fields omitted from slim AI JSON output
+                if (mappings.Length == 0 && stage1.RequiredCapabilities.Length > 0 && filteredMods.Length > 0)
+                {
+                    mappings = stage1.RequiredCapabilities.Select(cap =>
+                    {
+                        var owners = filteredMods.Where(m =>
+                            m.CoveredCapabilities.Any(cc => cc.Equals(cap.Id, StringComparison.OrdinalIgnoreCase) || cc.Equals(cap.Name, StringComparison.OrdinalIgnoreCase)) ||
+                            ops.Any(o => o.OwnerModule.Equals(m.Name, StringComparison.OrdinalIgnoreCase) && o.CapabilityIds.Contains(cap.Id, StringComparer.OrdinalIgnoreCase))).ToArray();
+                        var primary = owners.FirstOrDefault() ?? filteredMods[0];
+                        var collabs = owners.Skip(1).Select(m => m.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                        var capOps = ops.Where(o => o.CapabilityIds.Contains(cap.Id, StringComparer.OrdinalIgnoreCase)).Select(o => $"{o.OwnerModule}.{o.Name}").ToArray();
+                        var capAsserts = assertions.Where(a => a.CapabilityOrDecisionRef.Contains(cap.Id, StringComparison.OrdinalIgnoreCase)).Select(a => $"{a.When} -> {a.Then}").ToArray();
+                        var status = owners.Length > 0 && capOps.Length > 0 ? "Covered" : (owners.Length > 0 ? "Partial" : "Missing");
+                        return new AiCapabilityModuleMapping(
+                            cap.Id,
+                            cap.Name,
+                            primary.Name,
+                            collabs,
+                            capOps.Length > 0 ? string.Join("；", capOps.Take(4)) : primary.InterfaceContract,
+                            capAsserts.Length > 0 ? string.Join("；", capAsserts.Take(2)) : cap.AcceptanceCriteria,
+                            status,
+                            status == "Covered" ? "" : $"請確認模組「{primary.Name}」之操作契約完整承接「{cap.Name}」。");
+                    }).ToArray();
+                }
+                if (devTasks.Length == 0 && filteredMods.Length > 0)
+                {
+                    devTasks = filteredMods.Select(m =>
+                    {
+                        var mOps = ops.Where(o => o.OwnerModule.Equals(m.Name, StringComparison.OrdinalIgnoreCase)).Select(o => o.Name).ToArray();
+                        return mOps.Length > 0
+                            ? $"實作模組 {m.Name}（{m.ModuleRole}）：{m.Responsibility}，包含操作 {string.Join("、", mOps.Take(6))}。"
+                            : $"實作模組 {m.Name}（{m.ModuleRole}）：{m.Responsibility}。";
+                    }).ToArray();
+                }
+                if (accTests.Length == 0 && assertions.Length > 0)
+                {
+                    accTests = assertions.Select(a =>
+                        $"{a.Id}（{a.CapabilityOrDecisionRef}）：Given {a.Given} When {a.When} Then {a.Then}" +
+                        (string.IsNullOrWhiteSpace(a.ExpectedErrorCode) ? "" : $"（預期錯誤碼：{a.ExpectedErrorCode}）")).ToArray();
+                }
+                if (string.IsNullOrWhiteSpace(reuseMod) && filteredMods.Length > 0)
+                {
+                    reuseMod = $"共劃分 {filteredMods.Length} 個模組" +
+                               (filteredSharedIfs.Length > 0 ? $"與 {filteredSharedIfs.Length} 個可替換抽象介面（{string.Join("、", filteredSharedIfs.Select(x => x.InterfaceName))}）" : "") +
+                               "；授權重用目錄未檢出可直接重用之既有模組（標示待查證，不代表企業內部不存在）。";
+                }
+                if (string.IsNullOrWhiteSpace(secErr))
+                {
+                    var errSummary = errCodes.Length > 0 ? string.Join("、", errCodes.Select(e => e.Code).Take(8)) : "標準驗證與系統錯誤";
+                    secErr = scopeProfile.IsMinimalLocalTool
+                        ? $"本機輕量工具無需帳號權限與資料庫並發鎖；錯誤處理涵蓋：{errSummary}。"
+                        : $"依需求邊界落實權限控管與異常處理；已定義錯誤碼：{errSummary}。";
+                }
 
                 var merged = stage1 with
                 {
