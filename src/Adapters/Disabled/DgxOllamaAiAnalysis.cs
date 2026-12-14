@@ -49,12 +49,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
     private readonly DgxAiConfig config;
     private readonly HttpClient http;
     private readonly string? bearerToken;
-    private const string PipelineCacheVersion = "v10-budget-remediated";
+    private const string PipelineCacheVersion = "v11-full-unbounded";
     private const int MaxCacheEntries = 64;
-    private const int NormalAnalysisBudgetSeconds = 180;
-    private const int LargeAnalysisBudgetSeconds = 300;
-    private const int MinSecondsForRetry = 45;
-    private const int MinSecondsForRepair = 40;
     private const int MaxAutoRepairPasses = 1;
     private readonly ConcurrentDictionary<string, (DateTimeOffset CachedAtUtc, string ModelVersion, AiAnalysisReport Report)> analysisCache = new(StringComparer.Ordinal);
 
@@ -69,17 +65,15 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             bearerToken = LoadDpapiSecret(repositoryRoot, this.config.CredentialDpapiFile);
         }
         http = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
-        // End-to-end budget is enforced by a linked per-request CancellationTokenSource across ALL stages.
-        http.Timeout = TimeSpan.FromSeconds(360);
+        // Full-quality analysis mode: do NOT abort normal AI analysis with fixed 180s/300s HTTP timeouts;
+        // user-initiated cancellation via CancellationToken and network/service error handling remain active.
+        http.Timeout = Timeout.InfiniteTimeSpan;
     }
 
-    public static int ComputeEndToEndBudgetSeconds(AiAnalysisRequest request, int configuredTimeoutSeconds)
+    public static bool IsDbOnlyHallucinatedModel(AiDataModelSpec model)
     {
-        var nonReqAttachments = request.Inputs.Count(i => i.Kind != AiInputKind.Requirement);
-        var isLarge = nonReqAttachments >= 3 || request.Inputs.Count() >= 5;
-        if (isLarge)
-            return Math.Clamp(Math.Max(configuredTimeoutSeconds, LargeAnalysisBudgetSeconds), 60, LargeAnalysisBudgetSeconds);
-        return Math.Clamp(Math.Min(configuredTimeoutSeconds, NormalAnalysisBudgetSeconds), 5, NormalAnalysisBudgetSeconds);
+        if (model is null || string.IsNullOrWhiteSpace(model.EntityName)) return false;
+        return Regex.IsMatch(model.EntityName.Trim(), @"(?i)(?:Table|DbEntity|DbRecord|AuditTable|SqlRecord|SqlEntity)$|^Db[A-Z]|^Sql[A-Z]");
     }
 
     public AiAvailability Availability => new(true, true, [])
@@ -181,13 +175,9 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         ValidateLocalModelName(selectedModel);
 
         var analysisSw = Stopwatch.StartNew();
-        var totalBudgetSeconds = ComputeEndToEndBudgetSeconds(request, config.TimeoutSeconds);
-        using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        budgetCts.CancelAfter(TimeSpan.FromSeconds(totalBudgetSeconds));
-        var effectiveCt = budgetCts.Token;
+        var effectiveCt = cancellationToken;
 
         double stage1ASec = 0, stage1BCSec = 0, stage2Sec = 0;
-        var timedOutWithPartial = false;
 
         var cacheKey = $"{request.Project.Value:D}|{request.Task}|{request.InputDigest}|{selectedModel}|{config.TextModel}|{PipelineCacheVersion}";
         if (analysisCache.TryGetValue(cacheKey, out var cachedHit))
@@ -226,8 +216,6 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             var s1aSw = Stopwatch.StartNew();
             for (var attempt = 1; attempt <= maxAttempts; attempt++)
             {
-                if (attempt > 1 && (totalBudgetSeconds - analysisSw.Elapsed.TotalSeconds) < MinSecondsForRetry)
-                    break;
                 var attemptSystemPrompt = attempt == 1
                     ? systemPrompt
                     : systemPrompt + "\n\n【受控精簡重試模式】前次回應因長度遭截斷或 JSON 未閉合。本次請嚴格精簡：observations 最多 2 項（每項 1 句）、每個陣列元素精煉至 1 句以內、模組與問題各保留最關鍵項目，務必輸出完整且合法閉合的單一 JSON 物件，不可超長截斷。";
@@ -328,29 +316,20 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                                           (rawReqTextForS1.Trim().Length >= 60 || blueprint.Flowchart.HasVisualInput || confirmedForS1.Count > 0);
                 if (shouldOffloadStage1)
                 {
-                    blueprint = await RunStage1SourceAndOperationOffloadAsync(request, rawReqTextForS1, blueprint, confirmedForS1, config.TextModel, bearerToken, analysisSw, totalBudgetSeconds, effectiveCt);
+                    blueprint = await RunStage1SourceAndOperationOffloadAsync(request, rawReqTextForS1, blueprint, confirmedForS1, config.TextModel, bearerToken, effectiveCt);
                 }
                 stage1BCSec = s1bcSw.Elapsed.TotalSeconds;
 
                 var s2Sw = Stopwatch.StartNew();
-                try
+                var (stage2Bp, stage2Err) = await RunArchitectureStage2Async(request, userPrompt, blueprint, analysisSw, effectiveCt);
+                stage2Sec = s2Sw.Elapsed.TotalSeconds;
+                if (stage2Err is not null || stage2Bp is null)
                 {
-                    var (stage2Bp, stage2Err) = await RunArchitectureStage2Async(request, userPrompt, blueprint, analysisSw, totalBudgetSeconds, effectiveCt);
-                    stage2Sec = s2Sw.Elapsed.TotalSeconds;
-                    if (stage2Err is not null || stage2Bp is null)
-                    {
-                        return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
-                            config.Provider, usedModel, request.InputDigest, null,
-                            stage2Err ?? "DGX AI 第二階段模組架構分析失敗：未取得完整架構結果，系統未改用不完整 JSON，請重試。");
-                    }
-                    blueprint = stage2Bp;
+                    return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
+                        config.Provider, usedModel, request.InputDigest, null,
+                        stage2Err ?? "DGX AI 第二階段模組架構分析失敗：未取得完整架構結果，系統未改用不完整 JSON，請重試。");
                 }
-                catch (OperationCanceledException) when (budgetCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-                {
-                    stage2Sec = s2Sw.Elapsed.TotalSeconds;
-                    timedOutWithPartial = true;
-                    blueprint = MarkPartialAnalysisTimeout(blueprint, analysisSw.Elapsed.TotalSeconds, totalBudgetSeconds, "Stage 2 架構與契約設計");
-                }
+                blueprint = stage2Bp;
             }
             else if (request.Task == AiAnalysisTask.Design && blueprint is not null && blueprint.RequiredCapabilities.Length > 0)
             {
@@ -358,28 +337,14 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 var spRawReq = ExtractPrimaryRequirementText(request, store);
                 blueprint = DesignContractConsistencyValidator.RemediateTechnicalDesign(ReconcileBlueprintTraceability(blueprint), spRawReq, spConfirmed);
                 var spFindings = DesignContractConsistencyValidator.Validate(blueprint, confirmedDecisions: spConfirmed, requirementText: spRawReq);
-                if (spFindings.Any(f => f.IsBlocking) && (totalBudgetSeconds - analysisSw.Elapsed.TotalSeconds) >= MinSecondsForRepair)
-                {
-                    try
-                    {
-                        blueprint = await RunBoundedContractRepairAsync(blueprint, spFindings, spConfirmed, config.TextModel, bearerToken, effectiveCt);
-                    }
-                    catch (OperationCanceledException) when (budgetCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-                    {
-                        timedOutWithPartial = true;
-                        blueprint = MarkPartialAnalysisTimeout(blueprint, analysisSw.Elapsed.TotalSeconds, totalBudgetSeconds, "契約修補階段");
-                    }
-                }
-                else
-                {
-                    blueprint = blueprint with { ContractFindings = spFindings };
-                }
+                blueprint = spFindings.Any(f => f.IsBlocking)
+                    ? await RunBoundedContractRepairAsync(blueprint, spFindings, spConfirmed, config.TextModel, bearerToken, effectiveCt)
+                    : blueprint with { ContractFindings = spFindings };
             }
 
             var stageTimingSummary = request.Task == AiAnalysisTask.Design
-                ? $"總耗時 {analysisSw.Elapsed.TotalSeconds:F1}s（上限 {totalBudgetSeconds}s）｜Stage 1A 理解與視覺判讀：{stage1ASec:F1}s｜Stage 1B/1C 盤點：{stage1BCSec:F2}s｜Stage 2 架構與契約：{stage2Sec:F1}s"
-                  + (timedOutWithPartial ? "｜已觸發時間預算保護並保留部分有效結果（未完成狀態）" : "")
-                : null;
+                ? $"總耗時 {analysisSw.Elapsed.TotalSeconds:F1}s（完整分析模式，不設固定時間上限）｜Stage 1A ({usedModel})：{stage1ASec:F1}s｜Stage 1B/1C 盤點：{stage1BCSec:F2}s｜Stage 2+Repair ({config.TextModel})：{stage2Sec:F1}s"
+                : $"總耗時 {analysisSw.Elapsed.TotalSeconds:F1}s（模型：{usedModel}）";
 
             var validated = new AiAnalysisOutput(request, request.InputDigest, config.Provider, usedModel, observations);
             var report = new AiAnalysisReport(
@@ -415,8 +380,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 var oldestKey = analysisCache.OrderBy(kv => kv.Value.CachedAtUtc).Select(kv => kv.Key).FirstOrDefault();
                 if (oldestKey is not null) analysisCache.TryRemove(oldestKey, out _);
             }
-            if (!timedOutWithPartial)
-                analysisCache[cacheKey] = (DateTimeOffset.UtcNow, usedModel, report);
+            analysisCache[cacheKey] = (DateTimeOffset.UtcNow, usedModel, report);
             return new AdapterResult(
                 request.CorrelationId,
                 AdapterStatus.Completed,
@@ -442,7 +406,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         {
             return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
                 config.Provider, selectedModel, request.InputDigest, null,
-                $"DGX AI 分析逾時：已達全流程時間預算上限（{totalBudgetSeconds} 秒，實際 {analysisSw.Elapsed.TotalSeconds:F0} 秒），系統未寫入假完整結論，請確認 DGX 負載後重試。");
+                $"DGX AI 分析已中止（實際耗時 {analysisSw.Elapsed.TotalSeconds:F0} 秒）：連線中斷或服務回應異常，系統未覆寫前次有效分析亦未產出假完整結論。");
         }
         catch (JsonException)
         {
@@ -2547,8 +2511,6 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         List<(string Key, string Question, string Answer)> confirmedAnswers,
         string textModel,
         string? bearerToken,
-        Stopwatch analysisSw,
-        int totalBudgetSeconds,
         CancellationToken cancellationToken)
     {
         var reqInput = request.Inputs.FirstOrDefault(i => i.Kind == AiInputKind.Requirement && i.ReadStatus == "ReadSuccess")
@@ -2570,11 +2532,9 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             return stage1A with { SourceRequirements = sourceItems };
         }
 
-        // Only run Stage 1C LLM call for multi-role enterprise text-only specs with ample remaining budget (>= 110s);
-        // for visual-flowchart cases (e.g. hardware/workflow tools) or non-RBAC/non-DB cases, derive Stage 1C deterministically in C# (0 LLM calls, <5ms — saves ~90-120s!).
-        var remainingFor1C = totalBudgetSeconds - analysisSw.Elapsed.TotalSeconds;
-        var minBudgetFor1C = Math.Min(110.0, totalBudgetSeconds * 0.6);
-        var shouldRun1CLlm = !stage1A.Flowchart.HasVisualInput && scopeProfile.RequiresAuthOrRoles && scopeProfile.RequiresPersistenceOrDb && remainingFor1C >= minBudgetFor1C;
+        // Run Stage 1C LLM call for multi-role enterprise text-only specs (never skipped due to elapsed time);
+        // for visual-flowchart cases or non-RBAC/non-DB cases, derive Stage 1C deterministically in C# from Stage 1A + Stage 1B.
+        var shouldRun1CLlm = !stage1A.Flowchart.HasVisualInput && scopeProfile.RequiresAuthOrRoles && scopeProfile.RequiresPersistenceOrDb;
         if (shouldRun1CLlm)
         {
             const string s1cSys = """
@@ -2793,7 +2753,6 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         string originalUserPrompt,
         AiDesignBlueprint stage1,
         Stopwatch analysisSw,
-        int totalBudgetSeconds,
         CancellationToken cancellationToken)
     {
         var textModel = config.TextModel;
@@ -2852,6 +2811,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 sbS2.AppendLine("  \"enumContracts\": [{ \"id\": \"enum_01\", \"name\": \"StatusEnum\", \"values\": [\"A\", \"B\"], \"sourceEvidence\": \"來源\" }],");
             if (scopeProfile.RequiresPersistenceOrDb)
                 sbS2.AppendLine("  \"coreDataModels\": [{ \"entityName\": \"Entity\", \"keyFields\": \"Id: Guid, Status: Enum(StatusEnum)\", \"relationships\": \"關聯\", \"validationAndConstraints\": \"唯一/排他約束\" }],");
+            else if (!scopeProfile.IsMinimalLocalTool)
+                sbS2.AppendLine("  \"coreDataModels\": [{ \"entityName\": \"InMemoryModel\", \"keyFields\": \"Id: Guid, Status: Enum(StatusEnum)\", \"relationships\": \"記憶體物件關聯\", \"validationAndConstraints\": \"測試數據／匯出資料約束（無資料庫持久化）\" }],");
             if (scopeProfile.RequiresStateMachine)
                 sbS2.AppendLine("  \"stateLifecycles\": [{ \"entityName\": \"Entity\", \"states\": [\"A\", \"B\"], \"allowedTransitions\": [\"A -> B（觸發：OpName）\"], \"errorOrFallbackStates\": [\"FaultLocked（人工解鎖 -> Idle）\"] }],");
             if (!hasStage1Ops)
@@ -2886,8 +2847,6 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         string? lastErr = null;
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            if (attempt > 1 && (totalBudgetSeconds - analysisSw.Elapsed.TotalSeconds) < MinSecondsForRetry)
-                break;
             var sysPrompt = attempt == 1
                 ? stage2SystemPrompt
                 : stage2SystemPrompt + "\n\n【受控精簡重試模式】前次回應達長度上限或 JSON 未閉合。請完整保留所有必要模組、共用介面、enumContracts、requiredAtomicOperations、dtoContracts、operationContracts 與每項必要功能的承接對照，但將每個描述性字串欄位精煉至 15-30 字以內，避免冗長敘述，務必輸出完整閉合的單一 JSON 物件。";
@@ -2981,7 +2940,13 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 var filteredDtos = scopeProfile.RequiresAuthOrRoles
                     ? dtos
                     : dtos.Where(d => !DesignContractConsistencyValidator.IsOverEngineeredDtoForScope(d, scopeProfile)).ToArray();
-                var filteredModels = scopeProfile.RequiresPersistenceOrDb ? dataModels : [];
+                // Preserve necessary in-memory domain / test / report data models even when RequiresPersistenceOrDb == false;
+                // only strip CoreDataModels for minimal single-file CLI tools or explicit DB-only table hallucinations.
+                var filteredModels = scopeProfile.IsMinimalLocalTool
+                    ? []
+                    : (scopeProfile.RequiresPersistenceOrDb
+                        ? dataModels
+                        : dataModels.Where(m => !IsDbOnlyHallucinatedModel(m)).ToArray());
                 var filteredLifecycles = scopeProfile.RequiresStateMachine ? lifecycles : [];
                 var filteredSharedIfs = scopeProfile.RequiresExternalSystems ? sharedIfs : [];
                 var filteredMods = scopeProfile.RequiresExternalSystems
@@ -3051,7 +3016,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     SharedInterfaces = filteredSharedIfs,
                     CapabilityMappings = mappings,
                     NonGoals = nonGoals.Length > 0 ? nonGoals : stage1.NonGoals,
-                    CoreDataModels = filteredModels.Length > 0 ? filteredModels : (scopeProfile.RequiresPersistenceOrDb ? stage1.CoreDataModels : []),
+                    CoreDataModels = filteredModels.Length > 0 ? filteredModels : (scopeProfile.IsMinimalLocalTool ? [] : (scopeProfile.RequiresPersistenceOrDb ? stage1.CoreDataModels : stage1.CoreDataModels.Where(m => !IsDbOnlyHallucinatedModel(m)).ToArray())),
                     StateLifecycles = filteredLifecycles.Length > 0 ? filteredLifecycles : (scopeProfile.RequiresStateMachine ? stage1.StateLifecycles : []),
                     EnumContracts = filteredEnums.Length > 0 ? filteredEnums : stage1.EnumContracts,
                     Stage1AtomicOperations = stage1.Stage1AtomicOperations,
@@ -3073,45 +3038,17 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     reconciled = DesignContractConsistencyValidator.RemediateTechnicalDesign(reconciled, originalUserPrompt, confirmedAnswers);
                 var (currentFindings, currentCoverage) = DesignContractConsistencyValidator.ValidateWithCoverage(reconciled, confirmedDecisions: confirmedAnswers, requirementText: originalUserPrompt);
                 var needsRepair = currentFindings.Any(f => f.IsBlocking) || !currentCoverage.MeetsCompleteCoreSpecGate;
-                var remainingForRepair = totalBudgetSeconds - analysisSw.Elapsed.TotalSeconds;
-                if (needsRepair && remainingForRepair < MinSecondsForRepair)
+                // Full-quality mode: NEVER skip bounded contract repair due to elapsed analysis time (max 1 bounded pass)
+                for (var repairPass = 1; repairPass <= MaxAutoRepairPasses && (currentFindings.Any(f => f.IsBlocking) || !currentCoverage.MeetsCompleteCoreSpecGate); repairPass++)
                 {
-                    reconciled = DesignContractConsistencyValidator.RemediateTechnicalDesign(reconciled, originalUserPrompt, confirmedAnswers);
+                    var prevRemaining = currentFindings.Count(f => f.IsBlocking);
+                    reconciled = await RunBoundedContractRepairAsync(reconciled, currentFindings, confirmedAnswers, textModel, bearerToken, cancellationToken, repairPass, originalUserPrompt);
+                    if (!scopeProfile.IsMinimalLocalTool)
+                        reconciled = DesignContractConsistencyValidator.RemediateTechnicalDesign(reconciled, originalUserPrompt, confirmedAnswers);
                     (currentFindings, currentCoverage) = DesignContractConsistencyValidator.ValidateWithCoverage(reconciled, confirmedDecisions: confirmedAnswers, requirementText: originalUserPrompt);
-                    var blockingCnt = currentFindings.Count(f => f.IsBlocking);
-                    var budgetNote = $"AI 技術設計尚未完成（效能時間上限提示）：分析已達 {analysisSw.Elapsed.TotalSeconds:F0}s（總預算上限 {totalBudgetSeconds}s），剩餘時間不足以執行額外契約修補；尚餘 {blockingCnt} 項阻擋級技術契約缺漏（品質 Gate 維持 Fail-Closed，未隱藏任何缺漏）。";
-                    reconciled = reconciled with
-                    {
-                        OpenQuestionsAndRisks = reconciled.OpenQuestionsAndRisks.Append(budgetNote).Distinct().ToArray(),
-                        ContractFindings = currentFindings,
-                        ContractCoverage = currentCoverage
-                    };
-                }
-                else
-                {
-                    for (var repairPass = 1; repairPass <= MaxAutoRepairPasses && (currentFindings.Any(f => f.IsBlocking) || !currentCoverage.MeetsCompleteCoreSpecGate); repairPass++)
-                    {
-                        if ((totalBudgetSeconds - analysisSw.Elapsed.TotalSeconds) < MinSecondsForRepair)
-                            break;
-                        var prevRemaining = currentFindings.Count(f => f.IsBlocking);
-                        try
-                        {
-                            reconciled = await RunBoundedContractRepairAsync(reconciled, currentFindings, confirmedAnswers, textModel, bearerToken, cancellationToken, repairPass, originalUserPrompt);
-                            if (!scopeProfile.IsMinimalLocalTool)
-                                reconciled = DesignContractConsistencyValidator.RemediateTechnicalDesign(reconciled, originalUserPrompt, confirmedAnswers);
-                            (currentFindings, currentCoverage) = DesignContractConsistencyValidator.ValidateWithCoverage(reconciled, confirmedDecisions: confirmedAnswers, requirementText: originalUserPrompt);
-                            reconciled = reconciled with { ContractFindings = currentFindings, ContractCoverage = currentCoverage };
-                        }
-                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                        {
-                            reconciled = MarkPartialAnalysisTimeout(reconciled, analysisSw.Elapsed.TotalSeconds, totalBudgetSeconds, "契約增量修補");
-                            currentFindings = reconciled.ContractFindings;
-                            currentCoverage = reconciled.ContractCoverage!;
-                            break;
-                        }
-                        if (currentFindings.Count(f => f.IsBlocking) >= prevRemaining && repairPass >= 1 && reconciled.ContractRepairHistory.LastOrDefault()?.RepairedSections.Length == 0)
-                            break;
-                    }
+                    reconciled = reconciled with { ContractFindings = currentFindings, ContractCoverage = currentCoverage };
+                    if (currentFindings.Count(f => f.IsBlocking) >= prevRemaining && repairPass >= 1 && reconciled.ContractRepairHistory.LastOrDefault()?.RepairedSections.Length == 0)
+                        break;
                 }
                 if (reconciled.ContractRepairHistory.Length == 0)
                     reconciled = reconciled with { ContractFindings = currentFindings, ContractCoverage = currentCoverage };
@@ -3342,18 +3279,25 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             var patchedDms = ParseDataModelSpecs(root);
             if (patchedDms.Length > 0)
             {
-                if (!scopeProfile.RequiresPersistenceOrDb)
+                if (scopeProfile.IsMinimalLocalTool)
                 {
                     foreach (var m in patchedDms) rejectedOverEngineered.Add($"DataModel:{m.EntityName}");
                 }
                 else
                 {
+                    var appliedDmCount = 0;
                     foreach (var m in patchedDms)
                     {
+                        if (!scopeProfile.RequiresPersistenceOrDb && IsDbOnlyHallucinatedModel(m))
+                        {
+                            rejectedOverEngineered.Add($"DataModel:{m.EntityName}");
+                            continue;
+                        }
                         var prevId = dmMap.TryGetValue(m.EntityName, out var ex) ? ex.Id : null;
                         dmMap[m.EntityName] = m with { Id = ResolveStableId(prevId, m.Id, dmUsed, "dm") };
+                        appliedDmCount++;
                     }
-                    repairedSections.Add("coreDataModels");
+                    if (appliedDmCount > 0) repairedSections.Add("coreDataModels");
                 }
             }
 

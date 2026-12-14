@@ -4231,58 +4231,85 @@ checks.Add(("Human Acceptance Fix 3/4: Generic deterministic remediation fixes a
     Assert(fixedBp.ClarifyingQuestions.Length >= 3, $"Defect #10: unverified external/business items must be promoted into actionable business questions (got {fixedBp.ClarifyingQuestions.Length})");
 }));
 
-checks.Add(("Human Acceptance Fix 6: End-to-end time budget enforces normal/large caps and preserves valid partial results on timeout", async () => {
+checks.Add(("Full-Quality Mode: No fixed 180s/300s abort, preserves non-DB in-memory CoreDataModels, records stage timings, and honors user cancellation", async () => {
     var store = new InMemoryArtifactStore();
     var pid = new ProjectId(Guid.NewGuid());
     var iid = Guid.NewGuid();
-    var reqBytes = System.Text.Encoding.UTF8.GetBytes("自動化量測控制系統需求，含流程圖與多工具。");
+    var reqText = "自動化多點量測工具：支援 Chariot 與 Iperf3 並輸出 CSV 報告（無資料庫、無帳號權限）。";
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes(reqText);
     var reqId = Guid.NewGuid();
     var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
     var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
     var reqNormal = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
         new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
     ]);
-    Assert(DgxOllamaAiAnalysis.ComputeEndToEndBudgetSeconds(reqNormal, 180) == 180);
-    Assert(DgxOllamaAiAnalysis.ComputeEndToEndBudgetSeconds(reqNormal, 240) == 180);
-    var reqLarge = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
-        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
-        new(pid, Guid.NewGuid(), AiInputKind.DocumentText, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
-        new(pid, Guid.NewGuid(), AiInputKind.DocumentText, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
-        new(pid, Guid.NewGuid(), AiInputKind.DocumentText, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
-    ]);
-    Assert(DgxOllamaAiAnalysis.ComputeEndToEndBudgetSeconds(reqLarge, 180) == 300);
 
-    // Simulate Stage 1A completing quickly and Stage 2 exceeding the 5-second end-to-end budget -> MUST preserve Stage 1A partial result & mark Fail-Closed!
-    var shortBudgetCfg = dgxCfg with { TimeoutSeconds = 5 };
+    // 1. Verify non-DB workflow/measurement case preserves in-memory CoreDataModels (TestSession / TestPointResult) while rejecting DB-only *AuditTable!
     var s1a = System.Text.Json.JsonSerializer.Serialize(new {
-        observations = new[] { new { topic = "需求盤點", conclusion = "多工具量測流程", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "無" } },
+        observations = new[] { new { topic = "需求盤點", conclusion = "多工具量測工具", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "無" } },
         designBlueprint = new {
-            requirementSummary = "多工具量測自動化流程",
+            requirementSummary = reqText,
             userScenarios = "工程師執行量測",
-            requiredCapabilities = new[] { new { id = "cap_01", name = "多工具量測", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "參數 -> 結果", externalDependency = "Iperf3", errorAndRecoveryBehavior = "逾時中止", acceptanceCriteria = "回傳結果", hasUnresolvedBusinessRule = false } },
+            requiredCapabilities = new[] { new { id = "cap_01", name = "吞吐量測試", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "參數 -> 結果", externalDependency = "Iperf3", errorAndRecoveryBehavior = "逾時中止", acceptanceCriteria = "回傳吞吐數據", hasUnresolvedBusinessRule = false } },
             suggestedModules = Array.Empty<object>(),
-            clarifyingQuestions = new[] { new { id = "q_fmt", question = "報表格式？", whyNeeded = "決定匯出格式", sourceReference = "需求", options = new[] { "CSV", "PDF" }, aiSuggestedOption = "CSV", blocksConfirmation = true } }
+            clarifyingQuestions = Array.Empty<object>()
         }
     });
+    var s2 = System.Text.Json.JsonSerializer.Serialize(new {
+        systemArchitectureAndDataFlow = "編排層透過 Port 呼叫工具 Adapter。",
+        suggestedModules = new[] {
+            new { name = "MeasureOrchestrator", moduleRole = "Orchestrator", responsibility = "協調量測流程", interfaceContract = "RunMeasure(Plan) -> Result<MeasureResultDto>", sharedInterface = "", dependencies = "IToolPort", replaceability = "可替換工具", coveredCapabilities = new[] { "cap_01" } },
+            new { name = "Iperf3Adapter", moduleRole = "ExternalAdapter", responsibility = "封裝 Iperf3 CLI", interfaceContract = "Execute(Plan) -> Result<MeasureResultDto>", sharedInterface = "IToolPort", dependencies = "Iperf3", replaceability = "獨立邊界", coveredCapabilities = new[] { "cap_01" } }
+        },
+        sharedInterfaces = new[] { new { interfaceName = "IToolPort", businessPurpose = "量測工具抽象", contractOperations = new[] { "Execute(Plan)->Result<MeasureResultDto>" }, concreteAdapters = new[] { "Iperf3Adapter" }, replaceabilityBoundary = "獨立替換", unverifiedCapabilities = Array.Empty<string>() } },
+        coreDataModels = new[] {
+            new { entityName = "TestSession", keyFields = "Id: Guid, Status: String", relationships = "1:N TestPointResult", validationAndConstraints = "Id 唯一" },
+            new { entityName = "TestPointResult", keyFields = "Id: Guid, SessionId: Guid, PointId: String, Angle: Int32, ThroughputMbps: Decimal", relationships = "N:1 TestSession", validationAndConstraints = "SessionId+PointId+Angle 唯一" },
+            new { entityName = "SqlAuditTable", keyFields = "Id: Guid", relationships = "無", validationAndConstraints = "無" }
+        },
+        dtoContracts = new[] {
+            new { id = "dto_01", name = "Plan", fields = new[] { new { name = "Angle", type = "Int32", required = true, constraints = "" } }, sourceEvidence = "需求" },
+            new { id = "dto_02", name = "MeasureResultDto", fields = new[] { new { name = "ThroughputMbps", type = "Decimal", required = true, constraints = "" } }, sourceEvidence = "需求" }
+        },
+        operationContracts = new[] {
+            new { id = "op_01", atomicOperationId = "aop_01", ownerModule = "MeasureOrchestrator", name = "RunMeasure", actorOrRole = "操作者", parameters = new[] { new { name = "plan", type = "Plan", required = true } }, returnType = "Result<MeasureResultDto>", errorCodes = new[] { "TOOL_FAILED" }, idempotencyScope = "SessionId", isAsync = true, capabilityIds = new[] { "cap_01" } }
+        },
+        errorCodeCatalog = new[] { new { code = "TOOL_FAILED", meaning = "工具執行失敗", category = "ExternalTool", retryable = true, recoveryAction = "重試或中止" } },
+        acceptanceAssertions = new[] { new { id = "ac_01", capabilityOrDecisionRef = "cap_01", given = "合法參數", when = "執行 RunMeasure", then = "回傳 MeasureResultDto", expectedErrorCode = "" } },
+        securityPermissionsAndErrors = "無帳號權限，失敗依錯誤碼回報。"
+    });
+    var requestedModels = new List<string>();
     var callNo = 0;
-    var adapter = new DgxOllamaAiAnalysis(store, shortBudgetCfg, new AsyncFuncHttpHandler(async (_, ct) => {
+    // Even with TimeoutSeconds = 5 in config, full-quality mode MUST NOT artificially abort after 5s!
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg with { TimeoutSeconds = 5 }, new AsyncFuncHttpHandler(async (httpReq, ct) => {
+        var reqBody = await httpReq.Content!.ReadAsStringAsync(ct);
+        using var j = System.Text.Json.JsonDocument.Parse(reqBody);
+        requestedModels.Add(j.RootElement.GetProperty("model").GetString() ?? "");
         callNo++;
-        if (callNo == 1)
-        {
-            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) {
-                Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = s1a } }), System.Text.Encoding.UTF8, "application/json")
-            };
-        }
-        await Task.Delay(TimeSpan.FromSeconds(15), ct);
-        return new HttpResponseMessage(System.Net.HttpStatusCode.OK);
+        var content = callNo == 1 ? s1a : s2;
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK) {
+            Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content } }), System.Text.Encoding.UTF8, "application/json")
+        };
     }));
     var res = await adapter.AnalyzeAsync(reqNormal, CancellationToken.None);
-    Assert(res.Status == AdapterStatus.Completed, "Stage 1A partial result must be preserved when Stage 2 hits end-to-end budget");
+    Assert(res.Status == AdapterStatus.Completed, "Full-quality analysis must complete cleanly");
+    Assert(requestedModels.All(m => m == "qwen3.8:27b"), "Design stages must stay on qwen3.8:27b");
     var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
-    Assert(!string.IsNullOrWhiteSpace(rep.StageTimingSummary) && rep.StageTimingSummary.Contains("Stage 1A"), "StageTimingSummary must record per-stage timings");
-    Assert(rep.DesignBlueprint!.RequiredCapabilities.Length == 1 && rep.DesignBlueprint.ClarifyingQuestions.Length == 1, "Stage 1A capabilities and business questions must be preserved");
-    Assert(rep.DesignBlueprint.ContractFindings.Any(f => f.Category == "AnalysisTimeBudgetExceeded" && f.IsBlocking), "Timeout partial result must carry blocking AnalysisTimeBudgetExceeded finding");
-    Assert(rep.DesignBlueprint.ContractCoverage?.MeetsCompleteCoreSpecGate == false, "Timeout partial result must NEVER claim fake-complete");
+    Assert(!string.IsNullOrWhiteSpace(rep.StageTimingSummary) && rep.StageTimingSummary.Contains("完整分析模式"), "StageTimingSummary must record full-quality mode timings");
+    Assert(rep.DesignBlueprint!.CoreDataModels.Any(m => m.EntityName == "TestSession") && rep.DesignBlueprint.CoreDataModels.Any(m => m.EntityName == "TestPointResult"), "Non-DB case MUST preserve in-memory domain/measurement CoreDataModels");
+    Assert(!rep.DesignBlueprint.CoreDataModels.Any(m => m.EntityName == "SqlAuditTable"), "DB-only hallucinated *AuditTable must still be filtered when RequiresPersistenceOrDb=false");
+
+    // 2. Verify user-initiated CancellationToken cancellation propagates cleanly without writing fake/partial output
+    using var userCts = new CancellationTokenSource();
+    var cancelAdapter = new DgxOllamaAiAnalysis(store, dgxCfg, new AsyncFuncHttpHandler(async (_, ct) => {
+        userCts.Cancel();
+        await Task.Delay(TimeSpan.FromSeconds(5), ct);
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK);
+    }));
+    var canceled = false;
+    try { await cancelAdapter.AnalyzeAsync(reqNormal, userCts.Token); }
+    catch (OperationCanceledException) { canceled = true; }
+    Assert(canceled, "User-initiated CancellationToken must still cancel cleanly without fabricating output");
 }));
 
 var failed = 0;

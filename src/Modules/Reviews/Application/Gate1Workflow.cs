@@ -633,6 +633,8 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         var artifact=result.Artifacts[0];
         var report=JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(artifact.Location.ObjectKey,artifact.Digest))
             ?? throw new InvalidOperationException("DGX AI 輸出格式不完整：分析結果無法驗證。");
+        if(report.DesignBlueprint?.ContractFindings.Any(f=>string.Equals(f.Category,"AnalysisTimeBudgetExceeded",StringComparison.OrdinalIgnoreCase))==true)
+            throw new InvalidOperationException("DGX AI 分析未完整完成：系統已保留前次有效完整分析，未覆寫設計或將部分結果冒充完整設計。");
 
         authorization.Require(actor,WorkspaceAction.AuthorDraft);
         using(var s=sessions.Open(actor.Subject))

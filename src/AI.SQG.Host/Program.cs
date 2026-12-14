@@ -91,6 +91,7 @@ builder.WebHost.ConfigureKestrel(o=>{
             o.Listen(lanListenIp,httpsPort,lo=>lo.UseHttps(ho=>ho.ServerCertificateSelector=(_,_)=>devHttpsCerts.GetCertificate()));
     }
     o.Limits.MaxRequestBodySize=25*1024*1024;
+    o.Limits.KeepAliveTimeout=TimeSpan.FromMinutes(30);
 });
 builder.Services.AddRazorComponents();builder.Services.AddCascadingAuthenticationState();builder.Services.AddHttpContextAccessor();
 builder.Services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(repository,"artifacts/local-secrets/postgres-dev/phase1-cookie-keys"))).ProtectKeysWithDpapi();
