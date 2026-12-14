@@ -963,8 +963,85 @@ public static class AiReadySpecBuilder
         "不知道|不曉得|不晓得|不清楚|不確定|不确定|尚未決定|尚未决定|尚未確認|尚未确认|未定|待定|待確認|待确认|由\\s*AI\\s*建議|由\\s*AI\\s*建议|讓\\s*AI\\s*決定|让\\s*AI\\s*决定",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
 
+    private static readonly System.Text.RegularExpressions.Regex InterfaceTokenRx = new(
+        @"\b(I[A-Z][A-Za-z0-9_]{2,})\b",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex CompositeSplitRx = new(
+        @"[,/、／;；+\s]*[、／/,;；+][,/、／;；+\s]*|\s+(?:與|及|and)\s+",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex ParenContentRx = new(
+        @"[（(]([^）)]+)[）)]",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
     public static bool IsUncertainText(string? s) =>
         string.IsNullOrWhiteSpace(s) || UncertainAnswerRx.IsMatch(s);
+
+    public static string[] ExtractCompositeSubItems(AiRequiredCapability cap)
+    {
+        var items = new List<string>();
+        static void AddSplit(List<string> target, string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            var trimmed = raw.Trim();
+            if (trimmed.Equals("無", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("None", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("N/A", StringComparison.OrdinalIgnoreCase))
+                return;
+            foreach (var part in CompositeSplitRx.Split(trimmed))
+            {
+                var p = part.Trim().Trim('「', '」', '『', '』', '"', '\'', '(', ')', '（', '）');
+                if (p.Length < 2) continue;
+                if (p.Equals("無", StringComparison.OrdinalIgnoreCase) || p.Equals("None", StringComparison.OrdinalIgnoreCase) || p.Equals("N/A", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!target.Contains(p, StringComparer.OrdinalIgnoreCase))
+                    target.Add(p);
+            }
+        }
+        AddSplit(items, cap.ExternalDependency);
+        if (items.Count < 2)
+        {
+            foreach (System.Text.RegularExpressions.Match m in ParenContentRx.Matches(cap.Name ?? ""))
+            {
+                var parenItems = new List<string>();
+                AddSplit(parenItems, m.Groups[1].Value);
+                if (parenItems.Count >= 2)
+                {
+                    foreach (var pi in parenItems)
+                        if (!items.Contains(pi, StringComparer.OrdinalIgnoreCase))
+                            items.Add(pi);
+                }
+            }
+        }
+        return items.ToArray();
+    }
+
+    public sealed record CapabilityCoverageRow(
+        AiRequiredCapability Capability,
+        string[] ResponsibleAdoptedModules,
+        string[] MappedOperationIds,
+        string[] MissingSubItems,
+        string[] MissingAtomicOps,
+        bool IsComplete,
+        string StatusLabel);
+
+    public sealed record InterfaceClosureRow(
+        string InterfaceName,
+        string[] DependentModules,
+        string[] AdoptedImplementers,
+        bool HasContractDefinition,
+        string ContractSummary,
+        bool IsClosed,
+        string StatusLabel);
+
+    public sealed record AcceptanceCoverageRow(
+        string RefId,
+        string Name,
+        string Kind,
+        string[] MatchedAssertionIds,
+        bool HasStructuredAssertion,
+        string StatusLabel);
 
     public static string Build(AiReadySpecInput input)
     {
@@ -974,21 +1051,231 @@ public static class AiReadySpecBuilder
         var normScope = DesignMaturityGateEvaluator.NormalizeScope(input.ConfirmedDesignScope);
         var recScope = DesignMaturityGateEvaluator.BuildRecommendedDesignScope(input.RawRequirement, bp, normScope);
         var activeModNames = input.AdoptedModules.Select(m => m.Name.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var aiModByName = (bp?.SuggestedModules ?? [])
+            .GroupBy(m => m.Name.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var activeOps = (bp?.OperationContracts ?? [])
+            .Where(o => activeModNames.Count == 0 || activeModNames.Contains(o.OwnerModule.Trim()))
+            .ToArray();
+        var errByCode = (bp?.ErrorCodeCatalog ?? [])
+            .GroupBy(e => e.Code.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
-        // Compute confirmed vs uncertain Q&A and open blockers
+        // -----------------------------------------------------------------
+        // Pre-compute deterministic audits:
+        //   A. Q&A confirmed vs uncertain / open (deduplicated by question key)
+        //   B. Capability & composite sub-item coverage
+        //   C. Interface dependency closure & contract completeness
+        //   D. Adopted module contract gaps
+        //   E. Acceptance coverage across capabilities, ops, error codes, branches
+        // -----------------------------------------------------------------
         var confirmedQas = input.Answers.Where(a => !a.IsUncertain && !IsUncertainText(a.Answer)).ToArray();
         var uncertainQas = input.Answers.Where(a => a.IsUncertain || IsUncertainText(a.Answer)).ToArray();
         var confirmedKeys = confirmedQas.Select(a => a.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var uncertainByKey = uncertainQas
+            .GroupBy(a => a.Key, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
-        var openBlockingQs = (bp?.ClarifyingQuestions ?? [])
+        var openQs = (bp?.ClarifyingQuestions ?? [])
             .Where(q => !confirmedKeys.Contains("ai:" + q.Id))
             .ToArray();
 
-        var uncoveredCapabilities = (bp?.CapabilityMappings ?? [])
-            .Where(cm => !string.Equals(cm.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase)
-                || string.IsNullOrWhiteSpace(cm.PrimaryModule)
-                || !activeModNames.Contains(cm.PrimaryModule.Trim()))
+        // B. Capability & composite sub-item coverage
+        var capRows = new List<CapabilityCoverageRow>();
+        var capMapById = (bp?.CapabilityMappings ?? [])
+            .GroupBy(m => m.CapabilityId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        foreach (var cap in bp?.RequiredCapabilities ?? [])
+        {
+            var respSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (capMapById.TryGetValue(cap.Id, out var cm))
+            {
+                if (!string.IsNullOrWhiteSpace(cm.PrimaryModule) && activeModNames.Contains(cm.PrimaryModule.Trim()))
+                    respSet.Add(cm.PrimaryModule.Trim());
+                foreach (var col in cm.CollaboratingModules)
+                    if (!string.IsNullOrWhiteSpace(col) && activeModNames.Contains(col.Trim()))
+                        respSet.Add(col.Trim());
+            }
+            foreach (var sm in bp?.SuggestedModules ?? [])
+                if (activeModNames.Contains(sm.Name.Trim()) && sm.CoveredCapabilities.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)))
+                    respSet.Add(sm.Name.Trim());
+            foreach (var op in activeOps)
+                if (op.CapabilityIds.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)))
+                    respSet.Add(op.OwnerModule.Trim());
+
+            // Also include adopted concrete adapters of any shared interface implemented by those modules when capability covers them
+            var respList = respSet.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray();
+            var capOpIds = activeOps
+                .Where(o => o.CapabilityIds.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)) || respSet.Contains(o.OwnerModule.Trim()))
+                .Where(o => o.CapabilityIds.Length == 0 || o.CapabilityIds.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)))
+                .Select(o => o.Id)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
+            var subItems = ExtractCompositeSubItems(cap);
+            var missingSubs = new List<string>();
+            if (subItems.Length >= 2)
+            {
+                foreach (var sub in subItems)
+                {
+                    var matched = respList.Any(rName =>
+                    {
+                        aiModByName.TryGetValue(rName, out var sm);
+                        var modRec = input.AdoptedModules.FirstOrDefault(am => am.Name.Equals(rName, StringComparison.OrdinalIgnoreCase));
+                        var modOpsText = string.Join(" ", activeOps.Where(o => o.OwnerModule.Equals(rName, StringComparison.OrdinalIgnoreCase)).Select(o => o.Name));
+                        var hay = $"{rName} {sm?.Responsibility} {sm?.InterfaceContract} {sm?.ExternalTechnology} {modRec?.InterfaceContract} {modRec?.ChangeReason} {modOpsText}";
+                        return hay.Contains(sub, StringComparison.OrdinalIgnoreCase);
+                    });
+                    if (!matched) missingSubs.Add(sub);
+                }
+            }
+
+            var childAtomics = (bp?.RequiredAtomicOperations ?? [])
+                .Where(a => a.CapabilityId.Equals(cap.Id, StringComparison.OrdinalIgnoreCase) && a.IsCore)
+                .ToArray();
+            var missingAtomics = childAtomics
+                .Where(a => DesignContractConsistencyValidator.FindMatchingOperationContract(a, activeOps) is null)
+                .Select(a => $"{a.Id} {a.Name}")
+                .ToArray();
+
+            var mappingMarkedMissing = capMapById.TryGetValue(cap.Id, out var cm2)
+                && !string.Equals(cm2.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase);
+            var isComplete = respList.Length > 0
+                && missingSubs.Count == 0
+                && missingAtomics.Length == 0
+                && !mappingMarkedMissing;
+
+            string statusLabel;
+            if (respList.Length == 0)
+                statusLabel = "未承接（無採納模組，阻擋）";
+            else if (missingSubs.Count > 0)
+                statusLabel = $"未完整承接（缺少子項目：{string.Join("、", missingSubs)}，阻擋）";
+            else if (missingAtomics.Length > 0)
+                statusLabel = $"未完整承接（缺少子操作契約：{string.Join("、", missingAtomics)}，阻擋）";
+            else if (mappingMarkedMissing)
+                statusLabel = $"未完整承接（{cm2!.CoverageStatus}，阻擋）";
+            else
+                statusLabel = "已完整承接（Covered）";
+
+            capRows.Add(new(cap, respList, capOpIds, missingSubs.ToArray(), missingAtomics, isComplete, statusLabel));
+        }
+
+        // C. Interface dependency closure & contract audit
+        var depsByIf = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var implsByIf = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var sifByName = (bp?.SharedInterfaces ?? [])
+            .Where(s => !string.IsNullOrWhiteSpace(s.InterfaceName))
+            .GroupBy(s => s.InterfaceName.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        void RegisterIf(string ifName)
+        {
+            if (DesignContractConsistencyValidator.InfraDependencies.Contains(ifName)) return;
+            if (!depsByIf.ContainsKey(ifName)) depsByIf[ifName] = new(StringComparer.OrdinalIgnoreCase);
+            if (!implsByIf.ContainsKey(ifName)) implsByIf[ifName] = new(StringComparer.OrdinalIgnoreCase);
+        }
+
+        foreach (var sif in sifByName.Values)
+        {
+            var ifName = sif.InterfaceName.Trim();
+            RegisterIf(ifName);
+            foreach (var adapter in sif.ConcreteAdapters)
+                if (!string.IsNullOrWhiteSpace(adapter) && activeModNames.Contains(adapter.Trim()))
+                    implsByIf[ifName].Add(adapter.Trim());
+        }
+
+        foreach (var am in input.AdoptedModules)
+        {
+            aiModByName.TryGetValue(am.Name.Trim(), out var sm);
+            // Extract declared dependencies
+            var depSource = $"{sm?.Dependencies} {am.ChangeReason}";
+            foreach (System.Text.RegularExpressions.Match m in InterfaceTokenRx.Matches(depSource))
+            {
+                var tok = m.Groups[1].Value;
+                if (DesignContractConsistencyValidator.InfraDependencies.Contains(tok)) continue;
+                // Ignore if token appears ONLY after "共用介面：" (that's an implemented interface, not a dependency)
+                var isImplementedHere = (sm is not null && !string.IsNullOrWhiteSpace(sm.SharedInterface) && sm.SharedInterface.Contains(tok, StringComparison.OrdinalIgnoreCase))
+                    || am.Name.Equals(tok, StringComparison.OrdinalIgnoreCase);
+                if (!isImplementedHere)
+                {
+                    RegisterIf(tok);
+                    depsByIf[tok].Add(am.Name.Trim());
+                }
+            }
+            // Extract implemented interfaces
+            if (sm is not null && !string.IsNullOrWhiteSpace(sm.SharedInterface))
+            {
+                foreach (System.Text.RegularExpressions.Match m in InterfaceTokenRx.Matches(sm.SharedInterface))
+                {
+                    var tok = m.Groups[1].Value;
+                    if (DesignContractConsistencyValidator.InfraDependencies.Contains(tok)) continue;
+                    RegisterIf(tok);
+                    implsByIf[tok].Add(am.Name.Trim());
+                }
+            }
+            if (am.Name.StartsWith('I') && am.Name.Length >= 3 && char.IsUpper(am.Name[1]) && !DesignContractConsistencyValidator.InfraDependencies.Contains(am.Name.Trim()))
+            {
+                RegisterIf(am.Name.Trim());
+                implsByIf[am.Name.Trim()].Add(am.Name.Trim());
+            }
+        }
+
+        var ifClosureRows = new List<InterfaceClosureRow>();
+        foreach (var ifName in depsByIf.Keys.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+        {
+            var depMods = depsByIf[ifName].OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray();
+            var implMods = implsByIf[ifName].OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray();
+            sifByName.TryGetValue(ifName, out var sif);
+            var implOps = activeOps.Where(o => implMods.Contains(o.OwnerModule.Trim(), StringComparer.OrdinalIgnoreCase)).ToArray();
+            var hasSifContract = sif is not null && !string.IsNullOrWhiteSpace(sif.ContractOperations);
+            var hasOpContract = implOps.Length > 0;
+            var hasContract = hasSifContract || hasOpContract;
+            var contractSummary = hasSifContract
+                ? sif!.ContractOperations.Trim()
+                : (hasOpContract ? string.Join("；", implOps.Select(o => $"{o.Id} {o.Name}")) : "缺口：未定義介面契約（禁止捏造）");
+
+            var isClosed = implMods.Length > 0 && hasContract;
+            var statusLabel = implMods.Length == 0
+                ? "缺實作者（阻擋）"
+                : (!hasContract ? "缺操作契約（阻擋）" : "已閉環");
+            ifClosureRows.Add(new(ifName, depMods, implMods, hasContract, contractSummary, isClosed, statusLabel));
+        }
+
+        // D. Adopted modules lacking structured OperationContracts
+        var modulesMissingOpContracts = input.AdoptedModules
+            .Where(am => !activeOps.Any(o => o.OwnerModule.Equals(am.Name.Trim(), StringComparison.OrdinalIgnoreCase)))
+            .Select(am => am.Name.Trim())
             .ToArray();
+
+        // E. Acceptance coverage audit across capabilities & operation contracts
+        var assertions = bp?.AcceptanceAssertions ?? [];
+        var acceptanceRows = new List<AcceptanceCoverageRow>();
+        foreach (var cap in bp?.RequiredCapabilities ?? [])
+        {
+            var matched = assertions
+                .Where(a => a.CapabilityOrDecisionRef.Contains(cap.Id, StringComparison.OrdinalIgnoreCase)
+                    || a.CapabilityOrDecisionRef.Contains(cap.Name, StringComparison.OrdinalIgnoreCase))
+                .Select(a => a.Id)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            acceptanceRows.Add(new(
+                cap.Id, cap.Name, cap.IsCore ? "核心功能" : "選用功能", matched, matched.Length > 0,
+                matched.Length > 0 ? $"已具備（{string.Join("、", matched)}）" : "待補齊驗收案例（缺口）"));
+        }
+        foreach (var op in activeOps)
+        {
+            var matched = assertions
+                .Where(a => a.CapabilityOrDecisionRef.Contains(op.Id, StringComparison.OrdinalIgnoreCase)
+                    || a.When.Contains(op.Name, StringComparison.OrdinalIgnoreCase)
+                    || op.CapabilityIds.Any(cid => a.CapabilityOrDecisionRef.Contains(cid, StringComparison.OrdinalIgnoreCase)))
+                .Select(a => a.Id)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            acceptanceRows.Add(new(
+                op.Id, $"{op.OwnerModule}.{op.Name}", "操作契約", matched, matched.Length > 0,
+                matched.Length > 0 ? $"已具備（{string.Join("、", matched)}）" : "待補齊驗收案例（缺口）"));
+        }
+        var missingAcceptanceItems = acceptanceRows.Where(r => !r.HasStructuredAssertion).ToArray();
 
         var unverifiedExternals = (bp?.SharedInterfaces ?? [])
             .SelectMany(si => (si.UnverifiedCapabilities ?? []).Select(u => $"{si.InterfaceName}：{u}"))
@@ -999,35 +1286,42 @@ public static class AiReadySpecBuilder
         var qgBlockingGaps = (qg?.SpecGaps ?? []).Where(g => g.IsBlocking).ToArray();
         var hasExternalNeed = !recScope.LiveIntegrationStatus.StartsWith("不涉及", StringComparison.Ordinal);
         var integrationRestricted = hasExternalNeed && (normScope != DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired || unverifiedExternals.Length > 0);
+        var hasIncompleteCaps = capRows.Any(c => !c.IsComplete);
+        var hasBrokenInterfaces = ifClosureRows.Any(r => !r.IsClosed);
+
         var hasBlockers = input.AiWasStale
             || qg?.Verdict is "NEEDS_REVISION" or "REVIEW_REQUIRED"
-            || openBlockingQs.Any(q => q.BlocksConfirmation)
+            || openQs.Any(q => q.BlocksConfirmation)
             || uncertainQas.Length > 0
-            || uncoveredCapabilities.Length > 0
+            || hasIncompleteCaps
+            || hasBrokenInterfaces
             || qgBlockingGaps.Length > 0
             || integrationRestricted
             || input.PendingItems.Count > 0;
 
-        // Title & Maturity Banner
-        sb.AppendLine($"# AI-Ready 開發規格書 v{input.VersionNumber}｜{input.ProjectName}");
+        // =================================================================
+        // Title & Consistent Maturity Banner (Zero contradiction with Section 1)
+        // =================================================================
+        var titleTag = hasBlockers ? "受限開發規格／草稿" : "AI-Ready 開發規格書";
+        sb.AppendLine($"# {titleTag} v{input.VersionNumber}｜{input.ProjectName}");
         sb.AppendLine();
         if (hasBlockers)
         {
-            sb.AppendLine("> **⚠️ 受限開發規格／草稿（Restricted / Draft Specification）**：本規格目前仍含尚待確認之業務決策、未完成之外部系統／設備規格或待處理檢查項目。**嚴禁宣稱可完成全部真實外部整合**；AI 開發時僅能就已確認核心模組與介面契約進行實作，外部未就緒介面須以契約隔離之測試替身實作並明確標記待補齊整合點。");
+            sb.AppendLine("> **⚠️ 受限開發規格／草稿（Restricted / Draft Specification）**：本規格目前仍含未確認之業務決策、介面／契約缺口、未完整承接功能或待補齊之外部整合規格，**並非全部需求皆已確認**，且**嚴禁宣稱可完成全部真實外部整合**。AI 僅可就已明確定義且無阻擋之核心部分實作，遇第 13 節缺口須以介面隔離與模擬測試替身留白，不得自行捏造。");
         }
         else if (input.BaselineKind == "EngineerConfirmedDEV")
         {
-            sb.AppendLine("> **ENGINEER-CONFIRMED DEV DESIGN: NOT COMPANY QUALITY APPROVAL.**（工程師開發前確認版 AI-Ready 開發規格書，可供 AI 開發與後續程式審查對照，非正式人工品質核准或發布授權。）");
+            sb.AppendLine("> **ENGINEER-CONFIRMED DEV DESIGN: NOT COMPANY QUALITY APPROVAL.**（工程師開發前確認版 AI-Ready 開發規格書，可供 AI 開發與後續 Gate 2 程式審核對照，非正式人工品質核准或發布授權。）");
         }
         else
         {
-            sb.AppendLine("> **DEV 設計基準版 AI-Ready 開發規格書**（供程式開發 AI 與後續程式審查對照，非正式發布授權。）");
+            sb.AppendLine("> **DEV 設計基準版 AI-Ready 開發規格書**（供程式開發 AI 與後續 Gate 2 程式審核對照，非正式發布授權。）");
         }
         sb.AppendLine();
 
-        // -----------------------------------------------------------------
+        // =================================================================
         // 1. AI 開發任務與專案目標
-        // -----------------------------------------------------------------
+        // =================================================================
         sb.AppendLine("## 1. AI 開發任務與專案目標");
         sb.AppendLine();
         sb.AppendLine("### 專案目標");
@@ -1037,22 +1331,30 @@ public static class AiReadySpecBuilder
         sb.AppendLine();
         sb.AppendLine("### 給程式開發 AI（Codex／Claude Code／Gemini CLI）之直接執行指令");
         sb.AppendLine("```text");
-        sb.AppendLine($"你正在依據「{input.ProjectName}」已確認之開發規格書 v{input.VersionNumber}（基線：{input.BaselineId ?? "草稿預覽"}）進行程式開發。請嚴格遵守以下規則：");
-        sb.AppendLine("1. 嚴格遵循第 4～6 節已確認之系統架構、模組職責、依賴方向、共用介面與操作契約，不得私自變更架構或合併不同外部工具之變更邊界。");
+        if (hasBlockers)
+            sb.AppendLine($"你正在依據「{input.ProjectName}」受限開發規格／草稿 v{input.VersionNumber}（基線：{input.BaselineId ?? "草稿預覽"}；含未決需求或規格阻擋，並非全部需求皆已確認）進行受限範圍開發。請嚴格遵守以下規則：");
+        else
+            sb.AppendLine($"你正在依據「{input.ProjectName}」工程師確認版開發規格書 v{input.VersionNumber}（基線：{input.BaselineId ?? "草稿預覽"}）進行程式開發。請嚴格遵守以下規則：");
+        sb.AppendLine("1. 嚴格遵循第 4～6 節之系統架構、模組職責、依賴方向、共用介面與操作契約，不得私自變更架構或合併不同外部工具之獨立變更邊界。");
         sb.AppendLine("2. 核心流程編排模組不得直接相依特定外部工具、CLI 或硬體實作，必須透過抽象介面（Port / Adapter）隔離。");
         sb.AppendLine("3. 不得自行變更已確認需求，不得無依據新增本規格未要求之資料庫、歷史查詢、帳號權限或複雜框架。");
-        sb.AppendLine("4. 嚴禁捏造未提供之外部 API、SDK、硬體通訊協定、設備指令或未確認之業務規則；遇第 13 節標示之缺口或整合阻擋，僅能以抽象介面與模擬測試替身實作，並明確留存 TODO 與契約驗證。");
-        sb.AppendLine("5. 依第 11 節開發順序實作，並完成第 12 節所有單元測試、整合測試與驗收案例，且交付第 14 節規定之完整程式碼、測試與執行說明。");
+        sb.AppendLine("4. 嚴禁捏造未提供之外部 API、SDK、硬體通訊協定、設備指令、缺失之實作模組或未確認之業務規則；遇第 13 節標示之缺口或阻擋，僅能以抽象介面與模擬測試替身留白並於報告中明示。");
+        sb.AppendLine("5. 依第 11 節開發順序實作，完成第 12 節所有已定義之單元測試、整合測試與驗收案例（缺口項目須標註待補齊），並交付第 14 節規定之完整產出。");
         if (hasBlockers)
-            sb.AppendLine("6. 【重要限制】本規格為受限開發規格，開發完成後不得宣稱已完成全部真實外部設備／系統整合，須在交付報告中明確列出未完成整合項與模擬測試覆蓋範圍。");
+            sb.AppendLine("6. 【受限開發聲明】第 13 節尚有未解阻擋或待補齊規格，交付時嚴禁宣稱全部需求已定案或已完成真實外部整合。");
         sb.AppendLine("```");
         sb.AppendLine();
 
-        // -----------------------------------------------------------------
-        // 2. 已確認功能需求
-        // -----------------------------------------------------------------
+        // =================================================================
+        // 2. 已確認功能需求（受限狀態明確揭露，不宣稱全部已確認）
+        // =================================================================
         sb.AppendLine("## 2. 已確認功能需求");
         sb.AppendLine();
+        if (hasBlockers)
+        {
+            sb.AppendLine("> **確認狀態提醒**：本節僅列出已確認之需求範圍與定案決策；所有未定案之業務問題、介面閉環阻擋與外部規格缺口均列於第 13 節，本版尚未達成全部需求確認狀態。");
+            sb.AppendLine();
+        }
         sb.AppendLine("### 開發範圍與外部整合邊界（三維區分）");
         sb.AppendLine($"- **1. 最終功能交付範圍**：{recScope.FinalDeliveryScope}");
         sb.AppendLine($"- **2. 開發期間模擬測試方式**：{recScope.DevTestingApproach}");
@@ -1060,30 +1362,28 @@ public static class AiReadySpecBuilder
         if (DesignMaturityGateEvaluator.IsExplicitScope(normScope))
         {
             var scopeTime = input.ScopeConfirmedAt is not null ? $"（確認時間：{input.ScopeConfirmedAt.Value:yyyy-MM-dd HH:mm} UTC）" : "";
-            sb.AppendLine($"- **本版已確認模式**：{DesignMaturityGateEvaluator.FormatPlainScopeLabel(normScope)}（`{normScope}`）{scopeTime}");
+            sb.AppendLine($"- **本版開發模式**：{DesignMaturityGateEvaluator.FormatPlainScopeLabel(normScope)}（`{normScope}`）{scopeTime}");
         }
         else
         {
-            sb.AppendLine("- **本版已確認模式**：尚未由工程師確認開發範圍（缺口：確認前不得正式封存）。");
+            sb.AppendLine("- **本版開發模式**：尚未由工程師確認開發範圍（缺口：確認前不得正式封存）。");
         }
         sb.AppendLine();
 
-        if (bp?.RequiredCapabilities is { Length: > 0 })
+        if (capRows.Count > 0)
         {
-            sb.AppendLine("### 原始必要功能 → 目前負責模組 → 承接狀態");
-            sb.AppendLine("| 功能識別 | 必要功能名稱 | 性質 | 目前負責模組 | 承接狀態 | 外部依賴 | 來源證據 |");
-            sb.AppendLine("| --- | --- | --- | --- | --- | --- | --- |");
-            var mapByCap = (bp.CapabilityMappings ?? []).ToDictionary(m => m.CapabilityId, StringComparer.OrdinalIgnoreCase);
-            foreach (var cap in bp.RequiredCapabilities)
+            sb.AppendLine("### 原始必要功能 → 完整負責模組與操作契約 → 承接狀態");
+            sb.AppendLine("| 功能識別 | 必要功能名稱 | 性質 | 負責採納模組（完整） | 對應操作契約 | 承接狀態 | 外部依賴 | 來源證據 |");
+            sb.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- |");
+            foreach (var cr in capRows)
             {
-                mapByCap.TryGetValue(cap.Id, out var cm);
-                var owner = cm is not null && !string.IsNullOrWhiteSpace(cm.PrimaryModule) ? cm.PrimaryModule.Trim() : "";
-                var ownerActive = !string.IsNullOrWhiteSpace(owner) && activeModNames.Contains(owner);
-                var status = ownerActive && string.Equals(cm?.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase)
-                    ? "已承接（Covered）"
-                    : (!string.IsNullOrWhiteSpace(owner) && !ownerActive ? $"未承接（模組 `{owner}` 未採納，阻擋）" : $"未承接（{cm?.CoverageStatus ?? "Missing"}，阻擋）");
-                var ownerDisp = string.IsNullOrWhiteSpace(owner) ? "未指派" : $"`{owner}`";
-                sb.AppendLine($"| `{cap.Id}` | {cap.Name} | {(cap.IsCore ? "核心" : "選用")} | {ownerDisp} | {status} | {cap.ExternalDependency} | {cap.SourceEvidence} |");
+                var modsDisp = cr.ResponsibleAdoptedModules.Length > 0
+                    ? string.Join("、", cr.ResponsibleAdoptedModules.Select(m => $"`{m}`"))
+                    : "未指派";
+                var opsDisp = cr.MappedOperationIds.Length > 0
+                    ? string.Join("、", cr.MappedOperationIds.Select(id => $"`{id}`"))
+                    : "缺口：無操作契約";
+                sb.AppendLine($"| `{cr.Capability.Id}` | {cr.Capability.Name} | {(cr.Capability.IsCore ? "核心" : "選用")} | {modsDisp} | {opsDisp} | {cr.StatusLabel} | {cr.Capability.ExternalDependency} | {cr.Capability.SourceEvidence} |");
             }
             sb.AppendLine();
         }
@@ -1103,7 +1403,7 @@ public static class AiReadySpecBuilder
 
         if (confirmedQas.Length > 0)
         {
-            sb.AppendLine("### 工程師已確認之業務決策（僅列明確確認答案；未確認項目另列第 13 節）");
+            sb.AppendLine("### 工程師已確認之業務決策（僅列明確確認答案；未確認項目僅列第 13 節，不重複）");
             foreach (var qa in confirmedQas)
             {
                 sb.AppendLine($"- **問題（`{qa.Key}`）**：{qa.QuestionText}");
@@ -1121,9 +1421,9 @@ public static class AiReadySpecBuilder
         sb.AppendLine("</details>");
         sb.AppendLine();
 
-        // -----------------------------------------------------------------
+        // =================================================================
         // 3. 完整操作流程及條件分支
-        // -----------------------------------------------------------------
+        // =================================================================
         sb.AppendLine("## 3. 完整操作流程及條件分支");
         sb.AppendLine();
         if (input.AiWasStale)
@@ -1157,9 +1457,9 @@ public static class AiReadySpecBuilder
             sb.AppendLine();
         }
 
-        // -----------------------------------------------------------------
+        // =================================================================
         // 4. 系統架構與模組設計
-        // -----------------------------------------------------------------
+        // =================================================================
         sb.AppendLine("## 4. 系統架構與模組設計");
         sb.AppendLine();
         var aiArch = bp?.SystemArchitectureAndDataFlow?.Trim() ?? "";
@@ -1194,53 +1494,151 @@ public static class AiReadySpecBuilder
             sb.AppendLine();
         }
 
-        // -----------------------------------------------------------------
-        // 5. 模組職責、依賴及變更邊界（僅列本次正式採納有效模組）
-        // -----------------------------------------------------------------
+        // =================================================================
+        // 5. 模組職責、依賴及變更邊界（完整 7 項結構化欄位；缺則明標缺口不捏造）
+        // =================================================================
         sb.AppendLine("## 5. 模組職責、依賴及變更邊界");
         sb.AppendLine();
-        sb.AppendLine("> 本節僅列出**目前正式採納之有效模組**；歷史已取代或未採納提案均保留於資料庫稽核紀錄，不混入本正式開發規格。");
+        sb.AppendLine("> 本節僅列出**目前正式採納之有效模組**，逐一完整組裝既有目的職責、必要功能、操作契約、輸入輸出、依賴介面、錯誤處理與變更邊界；歷史已取代模組保留於資料庫稽核，絕不混入本規格。");
         sb.AppendLine();
-        var aiModByName = (bp?.SuggestedModules ?? []).ToDictionary(m => m.Name, StringComparer.OrdinalIgnoreCase);
         for (var idx = 0; idx < input.AdoptedModules.Count; idx++)
         {
             var m = input.AdoptedModules[idx];
-            sb.AppendLine($"### 5.{idx + 1} `{m.Name}`");
-            sb.AppendLine($"- **歸屬分類**：{m.ClassificationLabel}");
-            if (aiModByName.TryGetValue(m.Name, out var matchedMod))
+            var mName = m.Name.Trim();
+            aiModByName.TryGetValue(mName, out var matchedMod);
+
+            var modCaps = capRows.Where(cr => cr.ResponsibleAdoptedModules.Contains(mName, StringComparer.OrdinalIgnoreCase)).ToArray();
+            var modOps = activeOps.Where(o => o.OwnerModule.Equals(mName, StringComparison.OrdinalIgnoreCase)).ToArray();
+            var modDeps = ifClosureRows.Where(r => r.DependentModules.Contains(mName, StringComparer.OrdinalIgnoreCase)).ToArray();
+
+            sb.AppendLine($"### 5.{idx + 1} `{mName}`（{m.ClassificationLabel}{(string.IsNullOrWhiteSpace(matchedMod?.ModuleRole) ? "" : $"｜角色：`{matchedMod!.ModuleRole}`")}）");
+
+            // 1) 模組目的及職責
+            var purpose = !string.IsNullOrWhiteSpace(matchedMod?.Responsibility)
+                ? matchedMod!.Responsibility.Trim()
+                : (!string.IsNullOrWhiteSpace(m.ChangeReason) ? m.ChangeReason.Trim() : "⚠️ 規格缺口：尚未明確說明模組目的與職責（禁止捏造）");
+            sb.AppendLine($"- **模組目的及職責**：{purpose}");
+
+            // 2) 負責的必要功能
+            if (modCaps.Length > 0)
+                sb.AppendLine($"- **負責的必要功能**：{string.Join("；", modCaps.Select(c => $"`{c.Capability.Id}` {c.Capability.Name}"))}");
+            else if (matchedMod?.CoveredCapabilities is { Length: > 0 })
+                sb.AppendLine($"- **負責的必要功能**：{string.Join("、", matchedMod.CoveredCapabilities.Select(c => $"`{c}`"))}");
+            else
+                sb.AppendLine("- **負責的必要功能**：⚠️ 規格缺口：尚未明確對應必要功能（請核對是否為輔助模組或遺漏映射）。");
+
+            // 3) 方法及操作契約
+            if (modOps.Length > 0)
             {
-                if (!string.IsNullOrWhiteSpace(matchedMod.ModuleRole)) sb.AppendLine($"- **架構角色**：`{matchedMod.ModuleRole}`");
-                if (!string.IsNullOrWhiteSpace(matchedMod.Responsibility)) sb.AppendLine($"- **單一核心職責**：{matchedMod.Responsibility}");
-                if (!string.IsNullOrWhiteSpace(matchedMod.SharedInterface)) sb.AppendLine($"- **實作／提供之抽象介面**：`{matchedMod.SharedInterface}`");
-                if (!string.IsNullOrWhiteSpace(matchedMod.Dependencies)) sb.AppendLine($"- **模組相依方向**：{matchedMod.Dependencies}");
-                if (!string.IsNullOrWhiteSpace(matchedMod.Replaceability)) sb.AppendLine($"- **獨立變更與可替換邊界**：{matchedMod.Replaceability}");
-                if (matchedMod.CoveredCapabilities.Length > 0) sb.AppendLine($"- **承接必要功能**：{string.Join("、", matchedMod.CoveredCapabilities)}");
+                sb.AppendLine("- **方法及操作契約（權威契約）**：");
+                foreach (var op in modOps)
+                {
+                    var ps = string.Join(", ", op.Parameters.Select(p => $"{p.Name}: {p.Type}{(p.Required ? "" : "?")}"));
+                    var errs = op.ErrorCodes.Length > 0 ? $"｜錯誤碼：`{string.Join(", ", op.ErrorCodes)}`" : "";
+                    sb.AppendLine($"  - `{op.Id}` `{(op.IsAsync ? "async " : "")}{op.Name}({ps}) -> {op.ReturnType}`{errs}");
+                }
             }
-            sb.AppendLine($"- **設計考量與依賴說明**：{m.ChangeReason}");
-            sb.AppendLine($"- **拆分／不拆分邊界**：{m.NoSplitRationale}");
-            sb.AppendLine($"- **重用評估**：{m.ReusePotential}");
+            else if (!string.IsNullOrWhiteSpace(m.InterfaceContract))
+            {
+                sb.AppendLine($"- **方法及操作契約**：`{m.InterfaceContract.Trim()}`（⚠️ 規格缺口：僅有摘要簽章，尚未提供結構化 OperationContract 參數／錯誤碼定義，禁止自行捏造額外方法）");
+            }
+            else
+            {
+                sb.AppendLine("- **方法及操作契約**：⚠️ 規格缺口：尚未提供介面方法與操作契約（禁止捏造）。");
+            }
+
+            // 4) 輸入、輸出及資料格式
+            var ioParts = new List<string>();
+            foreach (var op in modOps)
+            {
+                var pDesc = op.Parameters.Length > 0 ? string.Join(", ", op.Parameters.Select(p => $"{p.Name}:{p.Type}")) : "無參數";
+                ioParts.Add($"{op.Name} 輸入({pDesc}) → 輸出(`{op.ReturnType}`)");
+            }
+            foreach (var c in modCaps)
+                if (!string.IsNullOrWhiteSpace(c.Capability.InputsAndOutputs))
+                    ioParts.Add($"{c.Capability.Id}：{c.Capability.InputsAndOutputs}");
+            if (ioParts.Count > 0)
+                sb.AppendLine($"- **輸入、輸出及資料格式**：{string.Join("；", ioParts.Distinct(StringComparer.Ordinal))}");
+            else
+                sb.AppendLine("- **輸入、輸出及資料格式**：⚠️ 規格缺口：尚未明示具體輸入／輸出資料格式（請參照第 7 節既有資料模型，禁止捏造欄位）。");
+
+            // 5) 依賴介面（含閉環狀態）
+            if (modDeps.Length > 0)
+            {
+                var depLabels = modDeps.Select(d => d.IsClosed
+                    ? $"`{d.InterfaceName}`（實作：{string.Join("、", d.AdoptedImplementers)}）"
+                    : $"`{d.InterfaceName}`（⚠️ **{d.StatusLabel}**）");
+                sb.AppendLine($"- **依賴介面**：{string.Join("；", depLabels)}");
+            }
+            else if (!string.IsNullOrWhiteSpace(matchedMod?.Dependencies) && !matchedMod!.Dependencies.Trim().Equals("無", StringComparison.OrdinalIgnoreCase))
+            {
+                sb.AppendLine($"- **依賴介面**：{matchedMod.Dependencies.Trim()}");
+            }
+            else
+            {
+                sb.AppendLine("- **依賴介面**：無外部模組相依（獨立實作）。");
+            }
+
+            // 6) 錯誤處理
+            var modErrNotes = new List<string>();
+            foreach (var code in modOps.SelectMany(o => o.ErrorCodes).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (errByCode.TryGetValue(code, out var ec))
+                    modErrNotes.Add($"`{ec.Code}`（{ec.Category}，{(ec.Retryable ? "可重試" : "不可重試")}）：{ec.Meaning} → {ec.RecoveryAction}");
+                else
+                    modErrNotes.Add($"`{code}`（⚠️ 規格缺口：未於錯誤碼表定義恢復動作）");
+            }
+            foreach (var c in modCaps)
+                if (!string.IsNullOrWhiteSpace(c.Capability.ErrorAndRecoveryBehavior))
+                    modErrNotes.Add($"{c.Capability.Id}：{c.Capability.ErrorAndRecoveryBehavior}");
+            if (modErrNotes.Count > 0)
+                sb.AppendLine($"- **錯誤處理**：{string.Join("；", modErrNotes.Distinct(StringComparer.Ordinal))}");
+            else
+                sb.AppendLine("- **錯誤處理**：⚠️ 規格缺口：尚未針對此模組定義專屬錯誤碼或失敗恢復規則（請遵循第 10 節安全錯誤處理原則，禁止捏造外部錯誤碼）。");
+
+            // 7) 可替換及獨立變更邊界
+            var boundaryParts = new List<string>();
+            if (!string.IsNullOrWhiteSpace(matchedMod?.SharedInterface)) boundaryParts.Add($"實作抽象介面 `{matchedMod!.SharedInterface.Trim()}`");
+            if (!string.IsNullOrWhiteSpace(matchedMod?.Replaceability)) boundaryParts.Add($"可替換性：{matchedMod!.Replaceability.Trim()}");
+            if (!string.IsNullOrWhiteSpace(m.NoSplitRationale)) boundaryParts.Add($"拆分邊界：{m.NoSplitRationale.Trim()}");
+            if (!string.IsNullOrWhiteSpace(m.ReusePotential) && !m.ReusePotential.Trim().Equals("無", StringComparison.OrdinalIgnoreCase)) boundaryParts.Add($"重用評估：{m.ReusePotential.Trim()}");
+            sb.AppendLine($"- **可替換及獨立變更邊界**：{(boundaryParts.Count > 0 ? string.Join("｜", boundaryParts) : "⚠️ 規格缺口：尚未明示獨立變更邊界")}");
             sb.AppendLine();
         }
         sb.AppendLine("- **既有能力查證邊界**：僅比對授權登錄目錄；目錄未查得項目不等於公司不存在，實作前須確認不得重複造輪或誤用未查證外部 API。");
         sb.AppendLine();
 
-        // -----------------------------------------------------------------
-        // 6. 介面、方法、輸入輸出及錯誤契約
-        // -----------------------------------------------------------------
+        // =================================================================
+        // 6. 介面、方法、輸入輸出及錯誤契約（含介面依賴閉環核對表）
+        // =================================================================
         sb.AppendLine("## 6. 介面、方法、輸入輸出及錯誤契約");
         sb.AppendLine();
-        var hasContracts = false;
+        if (ifClosureRows.Count > 0)
+        {
+            sb.AppendLine("### 介面依賴閉環核對表");
+            sb.AppendLine("| 抽象介面 | 依賴模組 | 正式採納實作者 | 契約定義 | 閉環狀態 |");
+            sb.AppendLine("| --- | --- | --- | --- | --- |");
+            foreach (var r in ifClosureRows)
+            {
+                var deps = r.DependentModules.Length > 0 ? string.Join("、", r.DependentModules.Select(x => $"`{x}`")) : "（頂層／外部宣告）";
+                var impls = r.AdoptedImplementers.Length > 0 ? string.Join("、", r.AdoptedImplementers.Select(x => $"`{x}`")) : "**無採納實作者**";
+                sb.AppendLine($"| `{r.InterfaceName}` | {deps} | {impls} | {r.ContractSummary} | **{r.StatusLabel}** |");
+            }
+            sb.AppendLine();
+        }
+        var hasContracts = ifClosureRows.Count > 0;
         if (bp?.SharedInterfaces is { Length: > 0 })
         {
             hasContracts = true;
             sb.AppendLine("### 共用抽象介面與可替換 Adapter 契約");
             foreach (var sif in bp.SharedInterfaces)
             {
-                var adapters = sif.ConcreteAdapters.Length > 0 ? string.Join("、", sif.ConcreteAdapters) : "待實作";
+                var adoptedAdapters = sif.ConcreteAdapters.Where(a => activeModNames.Contains(a.Trim())).ToArray();
+                var adaptersDisp = adoptedAdapters.Length > 0 ? string.Join("、", adoptedAdapters.Select(a => $"`{a}`")) : "⚠️ 無正式採納實作模組（阻擋）";
                 sb.AppendLine($"- **`{sif.InterfaceName}`**（目的：{sif.BusinessPurpose}）");
-                sb.AppendLine($"  - **介面操作**：{sif.ContractOperations}");
-                sb.AppendLine($"  - **具體實作模組**：{adapters}");
-                sb.AppendLine($"  - **替換邊界**：{sif.ReplaceabilityBoundary}");
+                sb.AppendLine($"  - **介面操作契約**：`{sif.ContractOperations}`");
+                sb.AppendLine($"  - **已採納實作模組**：{adaptersDisp}");
+                sb.AppendLine($"  - **獨立變更與替換邊界**：{sif.ReplaceabilityBoundary}");
                 if (sif.UnverifiedCapabilities.Length > 0)
                     sb.AppendLine($"  - **⚠️ 尚待查證外部能力（禁止捏造）**：{string.Join("；", sif.UnverifiedCapabilities)}");
             }
@@ -1256,13 +1654,13 @@ public static class AiReadySpecBuilder
                 sb.AppendLine($"| `{ec.Id}` | `{ec.Name}` | `{string.Join(" | ", ec.Values)}` | {ec.SourceEvidence} |");
             sb.AppendLine();
         }
-        if (bp?.OperationContracts is { Length: > 0 })
+        if (activeOps.Length > 0)
         {
             hasContracts = true;
             sb.AppendLine("### 方法／API 操作契約總表（權威契約基準）");
             sb.AppendLine("| 識別 | 所屬模組 | 操作與參數 | 回傳型別 | 允許角色 | 錯誤碼 | 冪等範圍 | 對應能力 |");
             sb.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- |");
-            foreach (var op in bp.OperationContracts.Where(o => activeModNames.Count == 0 || activeModNames.Contains(o.OwnerModule)))
+            foreach (var op in activeOps)
             {
                 var ps = string.Join(", ", op.Parameters.Select(p => $"{p.Name}: {p.Type}{(p.Required ? "" : "?")}"));
                 var asyncPrefix = op.IsAsync ? "async " : "";
@@ -1274,12 +1672,10 @@ public static class AiReadySpecBuilder
             }
             sb.AppendLine();
         }
-        else if (input.AdoptedModules.Count > 0)
+        if (modulesMissingOpContracts.Length > 0)
         {
-            hasContracts = true;
-            sb.AppendLine("### 模組介面契約摘要");
-            foreach (var m in input.AdoptedModules)
-                sb.AppendLine($"- **`{m.Name}`**：{m.InterfaceContract}");
+            sb.AppendLine("### ⚠️ 操作契約規格缺口（未捏造簽章）");
+            sb.AppendLine($"- 以下採納模組尚未具備結構化 `OperationContract` 完整參數與錯誤碼契約：{string.Join("、", modulesMissingOpContracts.Select(x => $"`{x}`"))}；實作時僅能依據第 5 節摘要契約與共用抽象介面定義，不得自行捏造未記載之外部 API 或額外參數。");
             sb.AppendLine();
         }
         if (bp?.ErrorCodeCatalog is { Length: > 0 })
@@ -1298,9 +1694,9 @@ public static class AiReadySpecBuilder
             sb.AppendLine();
         }
 
-        // -----------------------------------------------------------------
+        // =================================================================
         // 7. 資料與輸出格式
-        // -----------------------------------------------------------------
+        // =================================================================
         sb.AppendLine("## 7. 資料與輸出格式");
         sb.AppendLine();
         var hasDataSection = false;
@@ -1354,9 +1750,9 @@ public static class AiReadySpecBuilder
             sb.AppendLine();
         }
 
-        // -----------------------------------------------------------------
+        // =================================================================
         // 8. 使用者操作介面需求
-        // -----------------------------------------------------------------
+        // =================================================================
         sb.AppendLine("## 8. 使用者操作介面需求");
         sb.AppendLine();
         if (!string.IsNullOrWhiteSpace(bp?.UserScenarios))
@@ -1378,9 +1774,9 @@ public static class AiReadySpecBuilder
             sb.AppendLine();
         }
 
-        // -----------------------------------------------------------------
+        // =================================================================
         // 9. 外部設備及系統整合
-        // -----------------------------------------------------------------
+        // =================================================================
         sb.AppendLine("## 9. 外部設備及系統整合");
         sb.AppendLine();
         sb.AppendLine($"- **最終交付目標**：{recScope.FinalDeliveryScope}");
@@ -1393,8 +1789,9 @@ public static class AiReadySpecBuilder
             sb.AppendLine("### 外部設備／工具抽象邊界與待查證規格");
             foreach (var sif in bp.SharedInterfaces)
             {
-                var adapters = sif.ConcreteAdapters.Length > 0 ? string.Join("、", sif.ConcreteAdapters) : "待建立獨立實作";
-                sb.AppendLine($"- **`{sif.InterfaceName}`**（實作：{adapters}）— {sif.BusinessPurpose}");
+                var adoptedAdapters = sif.ConcreteAdapters.Where(a => activeModNames.Contains(a.Trim())).ToArray();
+                var adapters = adoptedAdapters.Length > 0 ? string.Join("、", adoptedAdapters.Select(a => $"`{a}`")) : "⚠️ 尚無採納實作（阻擋）";
+                sb.AppendLine($"- **`{sif.InterfaceName}`**（已採納實作：{adapters}）— {sif.BusinessPurpose}");
                 if (sif.UnverifiedCapabilities.Length > 0)
                     sb.AppendLine($"  - **整合規格缺口（禁止捏造指令／API）**：{string.Join("；", sif.UnverifiedCapabilities)}");
             }
@@ -1411,9 +1808,9 @@ public static class AiReadySpecBuilder
             sb.AppendLine();
         }
 
-        // -----------------------------------------------------------------
+        // =================================================================
         // 10. 例外處理與安全限制
-        // -----------------------------------------------------------------
+        // =================================================================
         sb.AppendLine("## 10. 例外處理與安全限制");
         sb.AppendLine();
         if (!string.IsNullOrWhiteSpace(bp?.SecurityPermissionsAndErrors))
@@ -1431,9 +1828,9 @@ public static class AiReadySpecBuilder
             sb.AppendLine();
         }
 
-        // -----------------------------------------------------------------
+        // =================================================================
         // 11. 開發順序
-        // -----------------------------------------------------------------
+        // =================================================================
         sb.AppendLine("## 11. 開發順序");
         sb.AppendLine();
         if (bp?.DevelopmentTasks is { Length: > 0 })
@@ -1452,82 +1849,191 @@ public static class AiReadySpecBuilder
             sb.AppendLine();
         }
 
-        // -----------------------------------------------------------------
-        // 12. 測試案例及驗收標準
-        // -----------------------------------------------------------------
+        // =================================================================
+        // 12. 測試案例及驗收標準（完整覆蓋矩陣 + 六大構面 + 明確揭露缺口）
+        // =================================================================
         sb.AppendLine("## 12. 測試案例及驗收標準");
         sb.AppendLine();
-        if (bp?.AcceptanceAssertions is { Length: > 0 })
+        if (acceptanceRows.Count > 0)
+        {
+            var coveredCnt = acceptanceRows.Count(r => r.HasStructuredAssertion);
+            sb.AppendLine($"### 必要功能與操作契約驗收覆蓋矩陣（已具結構化斷言 `{coveredCnt}/{acceptanceRows.Count}`）");
+            sb.AppendLine("| 項目識別 | 名稱 | 類型 | 對應驗收斷言 | 覆蓋狀態 |");
+            sb.AppendLine("| --- | --- | --- | --- | --- |");
+            foreach (var ar in acceptanceRows)
+            {
+                var refs = ar.MatchedAssertionIds.Length > 0 ? string.Join("、", ar.MatchedAssertionIds.Select(x => $"`{x}`")) : "—";
+                sb.AppendLine($"| `{ar.RefId}` | {ar.Name} | {ar.Kind} | {refs} | {ar.StatusLabel} |");
+            }
+            sb.AppendLine();
+        }
+
+        if (assertions.Length > 0)
         {
             sb.AppendLine("### 結構化驗收測試案例（Given / When / Then）");
             sb.AppendLine("| 識別 | 對應功能／決策 | Given（前置條件） | When（操作觸發） | Then（預期結果） | 預期錯誤碼 |");
             sb.AppendLine("| --- | --- | --- | --- | --- | --- |");
-            foreach (var a in bp.AcceptanceAssertions)
+            foreach (var a in assertions)
                 sb.AppendLine($"| `{a.Id}` | {a.CapabilityOrDecisionRef} | {a.Given} | {a.When} | {a.Then} | {(string.IsNullOrWhiteSpace(a.ExpectedErrorCode) ? "—" : $"`{a.ExpectedErrorCode}`")} |");
             sb.AppendLine();
         }
+
+        sb.AppendLine("### 六大驗收驗證構面（僅依既有需求與契約證據組裝，不捏造業務規則）");
+        // ① 正常流程
+        var normalItems = new List<string>();
+        foreach (var a in assertions.Where(x => string.IsNullOrWhiteSpace(x.ExpectedErrorCode)))
+            normalItems.Add($"[`{a.Id}`] Given {a.Given} / When {a.When} / Then {a.Then}");
+        foreach (var cap in bp?.RequiredCapabilities ?? [])
+            if (!string.IsNullOrWhiteSpace(cap.AcceptanceCriteria))
+                normalItems.Add($"[`{cap.Id}` {cap.Name}] {cap.AcceptanceCriteria}（來源：{cap.SourceEvidence}）");
+        sb.AppendLine($"- **① 正常流程**：{(normalItems.Count > 0 ? string.Join("；", normalItems.Distinct(StringComparer.Ordinal)) : "⚠️ 待補齊：既有來源尚未定義可執行正常流程驗收條件。")}");
+
+        // ② 條件分支
+        var branchItems = (bp?.Flowchart.DecisionBranches ?? []).Where(x => !string.IsNullOrWhiteSpace(x)).ToArray();
+        sb.AppendLine($"- **② 條件分支**：{(branchItems.Length > 0 ? $"須逐一驗證以下來源分支並補齊對應斷言：{string.Join("；", branchItems)}" : "⚠️ 待補齊：既有來源未提供明確條件分支規則（不自行捏造額外分支）。")}");
+
+        // ③ 例外及失敗流程
+        var failItems = new List<string>();
+        foreach (var a in assertions.Where(x => !string.IsNullOrWhiteSpace(x.ExpectedErrorCode)))
+            failItems.Add($"[`{a.Id}`/{a.ExpectedErrorCode}] Given {a.Given} / When {a.When} / Then {a.Then}");
+        foreach (var ec in bp?.ErrorCodeCatalog ?? [])
+            failItems.Add($"[`{ec.Code}`] 觸發「{ec.Meaning}」時須依契約執行「{ec.RecoveryAction}」");
+        foreach (var mp in bp?.Flowchart.MissingOrExceptionPaths ?? [])
+            if (!string.IsNullOrWhiteSpace(mp)) failItems.Add(mp);
+        sb.AppendLine($"- **③ 例外及失敗流程**：{(failItems.Count > 0 ? string.Join("；", failItems.Distinct(StringComparer.Ordinal)) : "⚠️ 待補齊：既有來源尚未定義具體錯誤碼與失敗情境測試。")}");
+
+        // ④ 重試及逾時
+        var retryItems = new List<string>();
+        foreach (var r in bp?.Flowchart.RecoveryAndLoopPaths ?? [])
+            if (!string.IsNullOrWhiteSpace(r)) retryItems.Add(r);
+        foreach (var ec in (bp?.ErrorCodeCatalog ?? []).Where(e => e.Retryable || e.Category.Contains("Timeout", StringComparison.OrdinalIgnoreCase) || e.Code.Contains("TIMEOUT", StringComparison.OrdinalIgnoreCase)))
+            retryItems.Add($"`{ec.Code}`（{(ec.Retryable ? "可重試" : "逾時")}）：{ec.RecoveryAction}");
+        foreach (var cap in (bp?.RequiredCapabilities ?? []).Where(c => c.ErrorAndRecoveryBehavior.Contains("重試") || c.ErrorAndRecoveryBehavior.Contains("逾時") || c.ErrorAndRecoveryBehavior.Contains("retry", StringComparison.OrdinalIgnoreCase) || c.ErrorAndRecoveryBehavior.Contains("timeout", StringComparison.OrdinalIgnoreCase)))
+            retryItems.Add($"`{cap.Id}`：{cap.ErrorAndRecoveryBehavior}");
+        sb.AppendLine($"- **④ 重試及逾時**：{(retryItems.Count > 0 ? string.Join("；", retryItems.Distinct(StringComparer.Ordinal)) : "⚠️ 無來源證據提及重試／逾時策略（不自行捏造重試次數或逾時秒數）。")}");
+
+        // ⑤ 輸出資料驗證
+        var outItems = new List<string>();
+        foreach (var io in bp?.Flowchart.InputsAndOutputs ?? [])
+            if (!string.IsNullOrWhiteSpace(io)) outItems.Add(io);
+        foreach (var dm in bp?.CoreDataModels ?? [])
+            if (!string.IsNullOrWhiteSpace(dm.ValidationAndConstraints)) outItems.Add($"`{dm.EntityName}` 約束：{dm.ValidationAndConstraints}");
+        foreach (var dto in bp?.DtoContracts ?? [])
+            outItems.Add($"DTO `{dto.Name}` 欄位與必填約束驗證");
+        sb.AppendLine($"- **⑤ 輸出資料驗證**：{(outItems.Count > 0 ? string.Join("；", outItems.Distinct(StringComparer.Ordinal)) : "⚠️ 待補齊：既有來源尚未定義具體輸出資料欄位驗證規則。")}");
+
+        // ⑥ 模組隔離及可替換性
+        var isoItems = new List<string>();
+        foreach (var sif in bp?.SharedInterfaces ?? [])
+            isoItems.Add($"透過 `{sif.InterfaceName}` 以模擬替身隔離測試核心編排，並驗證 {string.Join("／", sif.ConcreteAdapters)} 可獨立替換（{sif.ReplaceabilityBoundary}）");
+        sb.AppendLine($"- **⑥ 模組隔離及可替換性**：{(isoItems.Count > 0 ? string.Join("；", isoItems) : "核心模組須可於本機獨立執行單元測試，不直接綁定外部環境。")}");
+        sb.AppendLine();
+
         if (bp?.AcceptanceTests is { Length: > 0 })
+            AppendBullets(sb, "既有摘要驗收測試項目", bp.AcceptanceTests);
+
+        if (missingAcceptanceItems.Length > 0)
         {
-            AppendBullets(sb, "可執行驗收標準", bp.AcceptanceTests);
-        }
-        else
-        {
-            sb.AppendLine("- 正常路徑測試：依第 2、3 節驗證核心功能端對端執行與輸出格式。");
-            sb.AppendLine("- 異常與邊界測試：驗證無效參數、外部工具逾時／斷線失敗、錯誤碼回傳與安全復原行為。");
-            sb.AppendLine("- 隔離性測試：核心編排模組須可完全透過模擬測試替身完成自動化驗證，不依賴實體硬體連線。");
+            sb.AppendLine("### ⚠️ 驗收案例待補齊缺口（未假報完整）");
+            foreach (var ma in missingAcceptanceItems)
+                sb.AppendLine($"- `{ma.RefId}`（{ma.Kind}：{ma.Name}）尚缺少可追溯之結構化 `Given/When/Then` 驗收斷言，須於補齊或實作階段依據已確認需求建立對應測試案例。");
             sb.AppendLine();
         }
 
-        // -----------------------------------------------------------------
-        // 13. 尚待確認的需求與整合阻擋
-        // -----------------------------------------------------------------
+        // =================================================================
+        // 13. 尚待確認的需求與整合阻擋（嚴格依來源與問題 ID 去重，零重複）
+        // =================================================================
         sb.AppendLine("## 13. 尚待確認的需求與整合阻擋");
         sb.AppendLine();
         var blockers = new List<string>();
-        foreach (var uq in openBlockingQs)
+        var emittedQKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var emittedQTexts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // 13a. Merge open ClarifyingQuestions + uncertain Answers by exact question key ("ai:" + q.Id) -> ZERO DUPLICATES!
+        foreach (var uq in openQs)
         {
-            var tag = uq.BlocksConfirmation ? "[關鍵業務決策未定]" : "[待確認業務項目]";
-            var sug = string.IsNullOrWhiteSpace(uq.AiSuggestedOption) ? "" : $"（AI 參考建議：{uq.AiSuggestedOption} — 未經工程師確認，不得視為已定案）";
-            blockers.Add($"{tag} {uq.Question}{sug}");
+            var qKey = "ai:" + uq.Id;
+            emittedQKeys.Add(qKey);
+            emittedQTexts.Add(uq.Question.Trim());
+            var tag = uq.BlocksConfirmation ? "關鍵業務決策未定／阻擋" : "待確認業務項目";
+            var curStatus = uncertainByKey.TryGetValue(qKey, out var ua) ? $"目前狀態：{ua.Answer}" : "目前狀態：尚未回答";
+            var sug = string.IsNullOrWhiteSpace(uq.AiSuggestedOption) ? "" : $"｜AI 參考建議：{uq.AiSuggestedOption}（非已定案）";
+            var src = string.IsNullOrWhiteSpace(uq.SourceReference) ? "" : $"｜來源：{uq.SourceReference}";
+            blockers.Add($"- **[{tag}｜`{qKey}`]** {uq.Question}（{curStatus}{sug}{src}）");
         }
-        foreach (var uqa in uncertainQas)
-            blockers.Add($"[尚未確認回答] {uqa.QuestionText}（目前狀態：{uqa.Answer} — 不得視為已定案）");
-        foreach (var uc in uncoveredCapabilities)
-            blockers.Add($"[功能承接缺口／阻擋] `{uc.CapabilityId}` {uc.CapabilityName} 目前無已採納有效模組承接（原對應：{uc.PrimaryModule}，狀態：{uc.CoverageStatus}）。");
+        // Any remaining uncertain answers whose key wasn't in openQs
+        foreach (var ua in uncertainQas)
+        {
+            if (emittedQKeys.Contains(ua.Key) || emittedQTexts.Contains(ua.QuestionText.Trim())) continue;
+            emittedQKeys.Add(ua.Key);
+            emittedQTexts.Add(ua.QuestionText.Trim());
+            var src = string.IsNullOrWhiteSpace(ua.SourceReference) ? "" : $"｜來源：{ua.SourceReference}";
+            blockers.Add($"- **[尚未確認回答｜`{ua.Key}`]** {ua.QuestionText}（目前狀態：{ua.Answer}，不得視為已定案{src}）");
+        }
+
+        // 13b. Incomplete / uncovered capabilities (including composite sub-item gaps)
+        foreach (var cr in capRows.Where(x => !x.IsComplete))
+            blockers.Add($"- **[功能承接缺口／阻擋｜`{cr.Capability.Id}`]** {cr.Capability.Name}：{cr.StatusLabel}（來源：{cr.Capability.SourceEvidence}）。");
+
+        // 13c. Broken interface dependency closure (missing implementer or missing contract)
+        foreach (var ir in ifClosureRows.Where(x => !x.IsClosed))
+        {
+            var depBy = ir.DependentModules.Length > 0 ? $"（依賴模組：{string.Join("、", ir.DependentModules)}）" : "";
+            blockers.Add($"- **[介面依賴閉環阻擋｜`{ir.InterfaceName}`]** {ir.StatusLabel}{depBy}；禁止為填補缺口而捏造模組或介面簽章。");
+        }
+
+        // 13d. Adopted modules lacking structured operation contracts
+        if (modulesMissingOpContracts.Length > 0)
+            blockers.Add($"- **[操作契約缺口]** 採納模組 {string.Join("、", modulesMissingOpContracts.Select(x => $"`{x}`"))} 尚缺少結構化 `OperationContract` 定義，禁止自行捏造額外 API 參數或錯誤碼。");
+
+        // 13e. Unverified external integration capabilities
         foreach (var ue in unverifiedExternals)
-            blockers.Add($"[外部整合規格缺口] {ue}（未取得實際 API／通訊規格前，禁止捏造真實設備指令）。");
+            blockers.Add($"- **[外部整合規格缺口]** {ue}（未取得實際 API／通訊規格前，禁止捏造真實設備指令）。");
+
+        // 13f. Missing structured acceptance assertions
+        if (missingAcceptanceItems.Length > 0)
+            blockers.Add($"- **[驗收案例缺口]** 以下項目尚缺可追溯之結構化 `Given/When/Then` 驗收斷言：{string.Join("、", missingAcceptanceItems.Select(x => $"`{x.RefId}`"))}。");
+
+        // 13g. Quality Gate spec gaps
         if (qg is not null)
         {
             foreach (var gap in qg.SpecGaps)
             {
                 var tier = gap.IsBlocking ? "必須修正" : (gap.EvidenceBasis == "UnresolvedRequirement" ? "待確認" : "建議改善");
-                var item = $"[{tier}/{gap.Category}] {gap.Title}：{gap.BlockingReason}（建議：{gap.ConcreteFix}）";
-                if (!blockers.Contains(item, StringComparer.Ordinal)) blockers.Add(item);
+                var line = $"- **[{tier}/{gap.Category}]** {gap.Title}：{gap.BlockingReason}（建議：{gap.ConcreteFix}）";
+                if (!blockers.Contains(line, StringComparer.Ordinal)) blockers.Add(line);
             }
         }
+
+        // 13h. Remaining deduplicated PendingItems (skip any already covered by emittedQTexts)
         foreach (var pItem in input.PendingItems)
         {
-            if (!blockers.Any(b => b.Contains(pItem, StringComparison.Ordinal) || pItem.Contains(b, StringComparison.Ordinal)))
-                blockers.Add($"[待確認事項] {pItem}");
+            var trimmed = pItem.Trim();
+            if (string.IsNullOrWhiteSpace(trimmed)) continue;
+            if (emittedQTexts.Any(qt => trimmed.StartsWith(qt, StringComparison.OrdinalIgnoreCase) || trimmed.Contains(qt, StringComparison.OrdinalIgnoreCase)))
+                continue;
+            var line = $"- **[待確認事項]** {trimmed}";
+            if (!blockers.Contains(line, StringComparer.Ordinal)) blockers.Add(line);
         }
+
         if (input.AiWasStale)
-            blockers.Add("[分析過期] 需求或附件已變更但尚未重新執行 AI 分析。");
+            blockers.Add("- **[分析過期]** 需求或附件已變更但尚未重新執行 AI 分析。");
 
         if (blockers.Count == 0)
             sb.AppendLine("- 目前無未決阻擋項；若後續進入實體設備現場整合，仍須另行核對現場連線環境與實機參數。");
         else
-            foreach (var b in blockers.Distinct(StringComparer.Ordinal)) sb.AppendLine($"- {b}");
+            foreach (var b in blockers.Distinct(StringComparer.Ordinal)) sb.AppendLine(b);
         sb.AppendLine();
 
-        // -----------------------------------------------------------------
+        // =================================================================
         // 14. AI 必須交付的程式碼、測試及文件
-        // -----------------------------------------------------------------
+        // =================================================================
         sb.AppendLine("## 14. AI 必須交付的程式碼、測試及文件");
         sb.AppendLine();
-        sb.AppendLine("1. **完整原始碼**：依第 5 節採納模組結構實作所有核心模組、抽象介面與外部 Adapter（每個獨立外部工具維持各自獨立變更邊界）。");
-        sb.AppendLine("2. **自動化測試與執行報告**：涵蓋第 12 節所有正常路徑、異常恢復、邊界條件與模擬隔離測試，並附上實際執行通過紀錄。");
+        sb.AppendLine("1. **完整原始碼**：依第 5 節正式採納模組結構實作所有核心模組、抽象介面與獨立 Adapter（嚴禁合併不同外部工具之變更邊界；第 13 節缺實作者之介面不可私自捏造未核准模組）。");
+        sb.AppendLine("2. **自動化測試與執行報告**：涵蓋第 12 節六大構面與所有已定義之驗收斷言、單元／整合／模擬隔離測試，並附上實際執行通過紀錄與待補齊測試清單。");
         sb.AppendLine("3. **設定與操作說明文件（README）**：含環境需求、建置／執行方式、設定參數說明與模擬模式切換指引。");
-        sb.AppendLine("4. **規格對照與缺口揭露清單**：逐項對照第 2 節必要功能與第 13 節尚待確認／整合阻擋項目，誠實揭露已完成與待實機整合範圍。");
+        sb.AppendLine("4. **規格對照與缺口揭露清單**：逐項對照第 2 節必要功能、第 6 節介面閉環與第 13 節尚待確認／整合阻擋項目，誠實揭露已完成與待實機整合範圍。");
         sb.AppendLine();
 
         // Appendix: Immutable Baseline, AI Model, and SHA-256 Provenance

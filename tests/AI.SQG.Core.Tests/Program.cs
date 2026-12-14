@@ -3866,7 +3866,7 @@ checks.Add(("Non-Coder UX 4/5: AiReadySpecBuilder produces 14-section AI-Ready M
     Assert(md.Contains("受限開發規格／草稿"), "Spec with unresolved blocking question & external spec gap must be marked Restricted/Draft");
     Assert(md.Contains("Codex／Claude Code／Gemini CLI"), "Executable AI developer prompt header missing");
     Assert(md.Contains("【工程師人工備註】請確保 CSV 使用 UTF-8 BOM"), "Manual engineer edit must be preserved in final MD");
-    Assert(md.Contains("已承接（Covered）"), "Covered capability status missing in Section 2 table");
+    Assert(md.Contains("已完整承接（Covered）"), "Covered capability status missing in Section 2 table");
     var sec2Idx = md.IndexOf("## 2. 已確認功能需求", StringComparison.Ordinal);
     var sec3Idx = md.IndexOf("## 3. 完整操作流程及條件分支", StringComparison.Ordinal);
     var sec2 = md[sec2Idx..sec3Idx];
@@ -3892,6 +3892,149 @@ checks.Add(("Non-Coder UX 6: Host UI removes historical module checkboxes, surfa
     var prep = File.ReadAllText(Path.Combine(root, "src", "Modules", "Design", "Application", "DesignPreparation.cs"));
     Assert(!prep.Contains(".Take(4)"), "Blind .Take(4) historical consolidation bug must not exist");
     Assert(prep.Contains("MatchEvidenceBackedSuccessors"), "Evidence-backed successor matcher must be used");
+}));
+
+
+// -------------------------------------------------------------------------
+// AI-Ready MD Quality & Contract Consistency Fixes (5 Defects)
+// -------------------------------------------------------------------------
+checks.Add(("MD Quality 1/2: Composite capability sub-items & ANY dangling I* interface (e.g. IReportExporter) are strictly blocked", async () => {
+    await Task.Yield();
+    var bpMissingSubAndIf = new AiDesignBlueprint(
+        "自動化多角度量測系統",
+        "工程師設定角度與工具並輸出報表",
+        new AiFlowchartAnalysis(false, "NotApplicable", [], [], [], [], [], [], [], []),
+        "參數 -> 轉台 -> 量測 -> 報表",
+        "核心編排透過介面隔離設備與報表匯出",
+        [
+            new AiSuggestedModule("MeasurementOrchestrator", "主流程編排", "RunBatchAsync(Plan)", "ITurntablePort, INetworkToolPort, IReportExporter", "編排", "無", "Internal") { ModuleRole = "Orchestrator", CoveredCapabilities = ["cap_01"] },
+            new AiSuggestedModule("TurntableAdapter", "轉台控制", "MoveToAngleAsync(int)", "無", "獨立硬體邊界", "無", "Internal") { ModuleRole = "Adapter", SharedInterface = "ITurntablePort", CoveredCapabilities = ["cap_02"] },
+            new AiSuggestedModule("Iperf3ToolAdapter", "Iperf3 量測", "RunIperf3Async()", "無", "獨立工具邊界", "無", "Internal") { ModuleRole = "Adapter", SharedInterface = "INetworkToolPort", CoveredCapabilities = ["cap_03"] }
+        ],
+        "獨立變更邊界",
+        "參數檢查與錯誤處理",
+        ["建立模組"],
+        ["執行測試"],
+        []) {
+        RequiredCapabilities = [
+            new AiRequiredCapability("cap_01", "批次流程編排", "需求第 1 段", true, "Plan -> Report", "無", "記錄異常", "完整跑完", false),
+            new AiRequiredCapability("cap_02", "轉台角度控制", "需求第 2 段", true, "Angle -> Ack", "Turntable", "重試", "定位到位", false),
+            new AiRequiredCapability("cap_03", "獨立網路工具量測（Chariot／Iperf3／Ping）", "需求第 3 段", true, "Args -> Metric", "Chariot, Iperf3, Ping", "逾時中止", "取得數據", false)
+        ],
+        CapabilityMappings = [
+            new AiCapabilityModuleMapping("cap_01", "批次流程編排", "MeasurementOrchestrator", [], "RunBatchAsync", "批次測試", "Covered"),
+            new AiCapabilityModuleMapping("cap_02", "轉台角度控制", "TurntableAdapter", [], "MoveToAngleAsync", "定位測試", "Covered"),
+            new AiCapabilityModuleMapping("cap_03", "獨立網路工具量測（Chariot／Iperf3／Ping）", "Iperf3ToolAdapter", [], "RunIperf3Async", "量測測試", "Covered")
+        ],
+        SharedInterfaces = [
+            new AiSharedInterfaceContract("ITurntablePort", "轉台抽象", "MoveToAngleAsync(int)", ["TurntableAdapter"], "可替換廠牌", []),
+            new AiSharedInterfaceContract("INetworkToolPort", "網路工具抽象", "RunAsync(Req)", ["Iperf3ToolAdapter"], "獨立實作", [])
+        ]
+    };
+
+    // Validator MUST catch BOTH dangling IReportExporter (non-*Port/*Adapter) AND incomplete composite cap_03 (missing Chariot, Ping)
+    var valFindings = DesignContractConsistencyValidator.Validate(bpMissingSubAndIf, requirementText: "控制轉台並依序執行 Chariot、Iperf3 與 Ping 並輸出報表。");
+    Assert(valFindings.Any(f => f.Category == "MissingInterfaceImplementer" && f.IsBlocking && f.Location.Contains("IReportExporter")), "Dangling IReportExporter MUST be flagged as blocking MissingInterfaceImplementer");
+    Assert(valFindings.Any(f => f.Category == "IncompleteCompositeCapabilityCoverage" && f.IsBlocking && f.Description.Contains("Chariot") && f.Description.Contains("Ping")), "Composite cap_03 missing Chariot & Ping MUST be flagged as blocking");
+
+    // AiReadySpecBuilder MUST surface BOTH blockers in MD Sections 2, 6, 13 (never claiming cap_03 is Covered!)
+    var aiRep = new AiAnalysisReport("ai-analysis-report/1.0", "d1", "DGX-Ollama", "qwen3.8:27b", AiAnalysisTask.Design, DateTimeOffset.UtcNow, []) { DesignBlueprint = bpMissingSubAndIf };
+    var adopted = bpMissingSubAndIf.SuggestedModules.Select(m => new AdoptedModuleSpec(m.Name, "本案專用（Internal）", m.InterfaceContract, m.Dependencies, m.ReuseAssessment, m.SplitRationale)).ToArray();
+    var mdBroken = AiReadySpecBuilder.Build(new AiReadySpecInput(
+        "ClosureTest", 1, "DraftPreview", null, null, null, null, null,
+        "控制轉台並依序執行 Chariot、Iperf3 與 Ping 並輸出報表。", null,
+        DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, null,
+        aiRep, null, false, null, null, null, adopted, [], [], []));
+    Assert(mdBroken.Contains("未完整承接（缺少子項目：Chariot、Ping，阻擋）"), "Section 2 must show missing composite sub-items Chariot & Ping");
+    Assert(mdBroken.Contains("| `IReportExporter` |") && mdBroken.Contains("缺實作者（阻擋）"), "Section 6 closure table must block missing IReportExporter implementer");
+    Assert(mdBroken.Contains("[介面依賴閉環阻擋｜`IReportExporter`]"), "Section 13 must list IReportExporter closure blocker");
+    Assert(mdBroken.Contains("[功能承接缺口／阻擋｜`cap_03`]"), "Section 13 must list cap_03 composite gap blocker");
+}));
+
+checks.Add(("MD Quality 3/4/5: Sections 5/6/12 completeness, 6 acceptance dimensions, zero duplicate Q&A, and zero draft contradictions", async () => {
+    await Task.Yield();
+    var bp = new AiDesignBlueprint(
+        "完整契約範例系統",
+        "非程式工程師透過畫面執行多工具量測並匯出報表",
+        new AiFlowchartAnalysis(true, "Analyzed", ["開始", "驗證", "量測", "匯出"], ["1. 驗證", "2. 量測", "3. 匯出"], ["單一工具失敗時依策略續跑或中止"], ["輸入：JSON；輸出：CSV"], ["Chariot、Iperf3、Ping"], ["外部工具逾時中止"], ["單一畫面一鍵執行"], []) { RecoveryAndLoopPaths = ["失敗重試 2 次"] },
+        "單一畫面集中設定參數並一鍵執行",
+        "核心編排透過抽象介面呼叫獨立工具 Adapter 與報表匯出器",
+        [
+            new AiSuggestedModule("MeasurementOrchestrator", "批次流程編排", "RunBatchAsync(TestPlan)", "INetworkToolPort, IReportExporter", "單一編排職責", "無", "Internal") { ModuleRole = "Orchestrator", CoveredCapabilities = ["cap_01"] },
+            new AiSuggestedModule("ChariotToolAdapter", "Chariot 獨立量測實作", "RunAsync(ToolRequest)", "無", "獨立變更邊界", "無", "Internal") { ModuleRole = "Adapter", SharedInterface = "INetworkToolPort", Replaceability = "與 Iperf3/Ping 獨立", CoveredCapabilities = ["cap_02"] },
+            new AiSuggestedModule("Iperf3ToolAdapter", "Iperf3 獨立量測實作", "RunAsync(ToolRequest)", "無", "獨立變更邊界", "無", "Internal") { ModuleRole = "Adapter", SharedInterface = "INetworkToolPort", Replaceability = "與 Chariot/Ping 獨立", CoveredCapabilities = ["cap_02"] },
+            new AiSuggestedModule("PingToolAdapter", "Ping 獨立連線檢測實作", "RunAsync(ToolRequest)", "無", "獨立變更邊界", "無", "Internal") { ModuleRole = "Adapter", SharedInterface = "INetworkToolPort", Replaceability = "與 Chariot/Iperf3 獨立", CoveredCapabilities = ["cap_02"] },
+            new AiSuggestedModule("CsvReportExporter", "CSV 報表匯出實作", "ExportCsvAsync(BatchReport)", "無", "獨立輸出邊界", "無", "Internal") { ModuleRole = "Exporter", SharedInterface = "IReportExporter", Replaceability = "可替換 Excel 匯出器", CoveredCapabilities = ["cap_03"] }
+        ],
+        "各外部工具各自獨立實作",
+        "參數驗證與程序逾時安全終止",
+        ["建立共用介面", "實作核心編排", "實作獨立工具 Adapter 與報表匯出器", "完成驗收測試"],
+        ["模擬全流程測試通過"],
+        []) {
+        ClarifyingQuestions = [
+            new AiClarifyingQuestion("q1", "失敗重試後是否繼續下個項目？", "影響異常流程", "重試分支") { AiSuggestedOption = "記錄失敗並繼續", BlocksConfirmation = true },
+            new AiClarifyingQuestion("q2", "報表檔名格式？", "統一輸出命名", "需求第 4 段") { AiSuggestedOption = "專案_時間.csv", BlocksConfirmation = false }
+        ],
+        RequiredCapabilities = [
+            new AiRequiredCapability("cap_01", "批次流程編排", "需求第 1 段", true, "TestPlan -> BatchReport", "無", "記錄異常", "完整跑完", false),
+            new AiRequiredCapability("cap_02", "獨立網路工具量測（Chariot／Iperf3／Ping）", "需求第 2 段", true, "ToolRequest -> ToolMetric", "Chariot, Iperf3, Ping", "逾時重試 2 次", "三工具皆產出指標", false),
+            new AiRequiredCapability("cap_03", "CSV 報表匯出", "需求第 3 段", true, "BatchReport -> CsvFile", "無", "寫檔失敗回報錯誤", "產出 UTF-8 BOM CSV", false)
+        ],
+        CapabilityMappings = [
+            new AiCapabilityModuleMapping("cap_01", "批次流程編排", "MeasurementOrchestrator", [], "RunBatchAsync", "批次測試", "Covered"),
+            new AiCapabilityModuleMapping("cap_02", "獨立網路工具量測（Chariot／Iperf3／Ping）", "Iperf3ToolAdapter", ["ChariotToolAdapter", "PingToolAdapter"], "RunAsync", "三工具測試", "Covered"),
+            new AiCapabilityModuleMapping("cap_03", "CSV 報表匯出", "CsvReportExporter", [], "ExportCsvAsync", "CSV 測試", "Covered")
+        ],
+        SharedInterfaces = [
+            new AiSharedInterfaceContract("INetworkToolPort", "網路量測抽象", "RunAsync(ToolRequest) -> ToolMetric", ["ChariotToolAdapter", "Iperf3ToolAdapter", "PingToolAdapter"], "三工具各自獨立實作", []),
+            new AiSharedInterfaceContract("IReportExporter", "報表匯出抽象", "ExportCsvAsync(BatchReport) -> string", ["CsvReportExporter"], "可替換其他報表格式", [])
+        ],
+        CoreDataModels = [new AiDataModelSpec("ToolMetric", "ToolName: string, ThroughputMbps: double", "無", "ThroughputMbps >= 0")],
+        OperationContracts = [
+            new AiOperationContract("op_01", "MeasurementOrchestrator", "RunBatchAsync", "Operator", [new AiParameterSpec("plan", "TestPlan", true)], "BatchReport", ["TOOL_TIMEOUT"], "None", true, "需求第 1 段", ["cap_01"]),
+            new AiOperationContract("op_02", "CsvReportExporter", "ExportCsvAsync", "Operator", [new AiParameterSpec("report", "BatchReport", true)], "string", [], "None", true, "需求第 3 段", ["cap_03"])
+        ],
+        ErrorCodeCatalog = [new AiErrorCodeSpec("TOOL_TIMEOUT", "外部工具逾時", "ExternalTimeout", true, "終止外部程序並記錄失敗", "需求第 2 段")],
+        AcceptanceAssertions = [
+            new AiAcceptanceAssertionSpec("ac_01", "cap_01", "設定合法且模擬替身就緒", "執行 RunBatchAsync", "產出完整 BatchReport", "", "需求第 1 段")
+        ]
+    };
+
+    var aiRep = new AiAnalysisReport("ai-analysis-report/1.0", "d2", "DGX-Ollama", "qwen3.8:27b", AiAnalysisTask.Design, DateTimeOffset.UtcNow, []) { DesignBlueprint = bp };
+    var adopted = bp.SuggestedModules.Select(m => new AdoptedModuleSpec(m.Name, "本案專用（Internal）", m.InterfaceContract, m.Dependencies, m.ReuseAssessment, m.SplitRationale)).ToArray();
+    var qas = new[] {
+        new ConfirmedQaEntry("ai:q1", "失敗重試後是否繼續下個項目？", "尚未確認", "重試分支", true),
+        new ConfirmedQaEntry("ai:q2", "報表檔名格式？", "專案_時間.csv", "需求第 4 段", false)
+    };
+    var md = AiReadySpecBuilder.Build(new AiReadySpecInput(
+        "CompleteSample", 3, "EngineerConfirmedDEV",
+        Guid.NewGuid().ToString(), Guid.NewGuid().ToString(), new string('e', 64),
+        "eng@test", "2026-12-14T03:40:00Z",
+        "執行 Chariot、Iperf3 與 Ping 並匯出 CSV 報表。",
+        "【人工備註】CSV 採用 UTF-8 BOM。",
+        DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, DateTimeOffset.UtcNow,
+        aiRep, new string('f', 64), false, null, null, null, adopted, qas,
+        ["失敗重試後是否繼續下個項目？（待決定）"],
+        [new SourceDocumentSpec("flow.png", 1, "ReadSuccess", "DGX-Vision", "1.0", new string('9', 64), "", false)]));
+
+    // 1. Composite cap_02 lists ALL THREE adapters and is Covered
+    Assert(md.Contains("`ChariotToolAdapter`、`Iperf3ToolAdapter`、`PingToolAdapter`"), "Section 2 must list all 3 adopted adapters for composite cap_02");
+    // 2. Both INetworkToolPort & IReportExporter closed in Section 6 table
+    Assert(md.Contains("| `INetworkToolPort` |") && md.Contains("| `IReportExporter` |") && !md.Contains("缺實作者（阻擋）"), "Closed interfaces must show 已閉環");
+    // 3. Section 5 has all 7 structured fields per adopted module
+    foreach (var label in new[] { "模組目的及職責", "負責的必要功能", "方法及操作契約", "輸入、輸出及資料格式", "依賴介面", "錯誤處理", "可替換及獨立變更邊界" })
+        Assert(md.Contains(label), $"Section 5 missing structured field: {label}");
+    // 4. Section 12 has coverage matrix, all 6 dimensions, and explicitly flags cap_02/cap_03 missing assertions
+    foreach (var dim in new[] { "① 正常流程", "② 條件分支", "③ 例外及失敗流程", "④ 重試及逾時", "⑤ 輸出資料驗證", "⑥ 模組隔離及可替換性" })
+        Assert(md.Contains(dim), $"Section 12 missing verification dimension: {dim}");
+    Assert(md.Contains("驗收案例待補齊缺口") && md.Contains("`cap_02`") && md.Contains("`cap_03`"), "Uncovered capabilities cap_02/cap_03 must be disclosed in Section 12 gap list");
+    // 5. Section 13 strictly deduplicates q1 (must appear EXACTLY ONCE!) and has zero contradiction with banner
+    var sec13 = md[md.IndexOf("## 13. 尚待確認的需求與整合阻擋", StringComparison.Ordinal)..md.IndexOf("## 14. AI 必須交付的程式碼、測試及文件", StringComparison.Ordinal)];
+    var q1Occurrences = System.Text.RegularExpressions.Regex.Matches(sec13, "失敗重試後是否繼續下個項目？").Count;
+    Assert(q1Occurrences == 1, $"Expected q1 to appear exactly ONCE in Section 13, got {q1Occurrences}");
+    Assert(!sec13.Contains("報表檔名格式？"), "Confirmed q2 must NOT appear in Section 13");
+    Assert(!md.Contains("已確認之開發規格書 v3"), "Restricted draft directive must NOT contradict banner by claiming confirmed spec");
+    Assert(md.Contains("受限開發規格／草稿 v3"), "Restricted draft directive must align with restricted banner");
 }));
 
 var failed = 0;

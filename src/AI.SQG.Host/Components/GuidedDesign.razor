@@ -1303,11 +1303,32 @@
                         }
                         @if (s3bp.CapabilityMappings.Length > 0)
                         {
+                            var reqCapById = s3bp.RequiredCapabilities.GroupBy(c => c.Id, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
                             var capRows = s3bp.CapabilityMappings.Select(cm => {
-                                var owner = cm.PrimaryModule?.Trim() ?? "";
-                                var ownerAdopted = !string.IsNullOrWhiteSpace(owner) && activeNames.Contains(owner);
-                                var isCovered = ownerAdopted && string.Equals(cm.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase);
-                                var statusText = isCovered ? "已承接" : (!string.IsNullOrWhiteSpace(owner) && !ownerAdopted ? "未承接（負責模組未採納，阻擋）" : $"未承接（{cm.CoverageStatus}，阻擋）");
+                                var respSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                if (!string.IsNullOrWhiteSpace(cm.PrimaryModule) && activeNames.Contains(cm.PrimaryModule.Trim())) respSet.Add(cm.PrimaryModule.Trim());
+                                foreach (var col in cm.CollaboratingModules) if (!string.IsNullOrWhiteSpace(col) && activeNames.Contains(col.Trim())) respSet.Add(col.Trim());
+                                foreach (var sm in s3bp.SuggestedModules) if (activeNames.Contains(sm.Name.Trim()) && sm.CoveredCapabilities.Any(cid => cid.Equals(cm.CapabilityId, StringComparison.OrdinalIgnoreCase))) respSet.Add(sm.Name.Trim());
+                                var respMods = respSet.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray();
+                                var missingSubs = new List<string>();
+                                if (reqCapById.TryGetValue(cm.CapabilityId, out var rCap))
+                                {
+                                    var subs = AiReadySpecBuilder.ExtractCompositeSubItems(rCap);
+                                    if (subs.Length >= 2)
+                                    {
+                                        foreach (var sub in subs)
+                                        {
+                                            var subHit = respMods.Any(rn => {
+                                                var sm = s3bp.SuggestedModules.FirstOrDefault(x => x.Name.Equals(rn, StringComparison.OrdinalIgnoreCase));
+                                                return $"{rn} {sm?.Responsibility} {sm?.InterfaceContract} {sm?.ExternalTechnology}".Contains(sub, StringComparison.OrdinalIgnoreCase);
+                                            });
+                                            if (!subHit) missingSubs.Add(sub);
+                                        }
+                                    }
+                                }
+                                var owner = respMods.Length > 0 ? string.Join("、", respMods) : (cm.PrimaryModule?.Trim() ?? "");
+                                var isCovered = respMods.Length > 0 && missingSubs.Count == 0 && string.Equals(cm.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase);
+                                var statusText = isCovered ? "已完整承接" : (missingSubs.Count > 0 ? $"未完整承接（缺：{string.Join("、", missingSubs)}，阻擋）" : (respMods.Length == 0 ? "未承接（負責模組未採納，阻擋）" : $"未承接（{cm.CoverageStatus}，阻擋）"));
                                 return (cm, owner, isCovered, statusText);
                             }).ToArray();
                             var uncoveredCount = capRows.Count(r => !r.isCovered);

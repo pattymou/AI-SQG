@@ -228,11 +228,16 @@ public static class DesignContractConsistencyValidator
         "stream", "file", "object", "any", "void", "unit", "json", "enum", "dictionary", "map", "record", "result", "task", "ok"
     };
 
-    private static readonly HashSet<string> InfraDependencies = new(StringComparer.OrdinalIgnoreCase)
+    internal static readonly HashSet<string> InfraDependencies = new(StringComparer.OrdinalIgnoreCase)
     {
         "HttpClient", "SmtpClient", "Configuration", "IConfiguration", "Logger", "ILogger",
-        "IClock", "Clock", "Database", "DbContext", "ObjectStorage", "FileStorage", "FileSystem",
-        "Cache", "MessageQueue", "EventBus", "無", "None", "N/A"
+        "IClock", "Clock", "ITimeProvider", "Database", "DbContext", "IDbConnection",
+        "IHttpClientFactory", "IOptions", "IMemoryCache", "IServiceProvider", "IServiceScopeFactory",
+        "IDisposable", "IAsyncDisposable", "IEnumerable", "IReadOnlyList", "IReadOnlyCollection",
+        "IReadOnlyDictionary", "IList", "IDictionary", "ICollection", "IComparable", "IEquatable",
+        "IProgress", "IAsyncEnumerable", "IFormatProvider", "IHostApplicationLifetime",
+        "ObjectStorage", "FileStorage", "FileSystem", "Cache", "MessageQueue", "EventBus",
+        "無", "None", "N/A"
     };
 
     private static readonly HashSet<string> TerminalStateNames = new(StringComparer.OrdinalIgnoreCase)
@@ -1089,24 +1094,87 @@ public static class DesignContractConsistencyValidator
                 activeImplementedInterfaces.Add(si.InterfaceName.Trim());
         }
         var reportedDangling = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var reportedMissingIfNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var mod in modules)
         {
             foreach (var dep in ParseDependencyTokens(mod.Dependencies))
             {
                 if (!(dep.StartsWith('I') && dep.Length >= 3 && char.IsUpper(dep[1]))) continue;
                 if (InfraDependencies.Contains(dep) || moduleNames.Contains(dep)) continue;
-                var isDeclaredPortOrIf = sharedIfNames.Contains(dep)
-                    || dep.EndsWith("Port", StringComparison.OrdinalIgnoreCase)
-                    || dep.EndsWith("Adapter", StringComparison.OrdinalIgnoreCase);
-                if (!isDeclaredPortOrIf) continue;
                 if (activeImplementedInterfaces.Contains(dep)) continue;
                 var key = $"{mod.Name}->{dep}";
                 if (!reportedDangling.Add(key)) continue;
+                reportedMissingIfNames.Add(dep);
                 Add("MissingInterfaceImplementer", "DesignContradiction", "High",
                     $"Module:{mod.Name} -> {dep}",
                     $"模組清單 {mod.Name}.Dependencies",
                     $"模組「{mod.Name}」相依於介面「{dep}」，但目前採納的有效模組清單中沒有任何實作該介面的模組（對應實作可能被移出或留在歷史／候選區，導致依賴斷裂）。",
                     $"採納實作「{dep}」的對應模組，或將「{mod.Name}」的相依介面更新為目前採納模組所實作的介面。",
+                    isBlocking: true);
+            }
+        }
+
+        foreach (var si in bp.SharedInterfaces)
+        {
+            if (string.IsNullOrWhiteSpace(si.InterfaceName)) continue;
+            var ifName = si.InterfaceName.Trim();
+            if (InfraDependencies.Contains(ifName) || activeImplementedInterfaces.Contains(ifName) || reportedMissingIfNames.Contains(ifName)) continue;
+            var key = $"SharedIf->{ifName}";
+            if (!reportedDangling.Add(key)) continue;
+            Add("MissingInterfaceImplementer", "DesignContradiction", "High",
+                $"SharedInterface:{ifName}",
+                $"共用介面清單 {ifName}",
+                $"已宣告抽象介面「{ifName}」，但目前正式採納之有效模組中查無任何實作模組（禁止為填補缺口而捏造模組）。",
+                $"採納實作「{ifName}」的模組或移除未使用的抽象介面宣告。",
+                isBlocking: true);
+        }
+
+        // CHECK 1D: Composite Capability Sub-Item Coverage — multi-tool / multi-sub-item core capabilities MUST cover every sub-item!
+        var capMapLookup = bp.CapabilityMappings
+            .GroupBy(m => m.CapabilityId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var bpModLookup1d = bp.SuggestedModules
+            .GroupBy(m => m.Name.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        foreach (var cap in bp.RequiredCapabilities.Where(c => c.IsCore))
+        {
+            var subItems = AiReadySpecBuilder.ExtractCompositeSubItems(cap);
+            if (subItems.Length < 2) continue;
+            var responsibleNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (capMapLookup.TryGetValue(cap.Id, out var cm))
+            {
+                if (!string.IsNullOrWhiteSpace(cm.PrimaryModule) && moduleNames.Contains(cm.PrimaryModule.Trim()))
+                    responsibleNames.Add(cm.PrimaryModule.Trim());
+                foreach (var col in cm.CollaboratingModules)
+                    if (!string.IsNullOrWhiteSpace(col) && moduleNames.Contains(col.Trim()))
+                        responsibleNames.Add(col.Trim());
+            }
+            foreach (var sm in bp.SuggestedModules)
+                if (moduleNames.Contains(sm.Name.Trim()) && sm.CoveredCapabilities.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)))
+                    responsibleNames.Add(sm.Name.Trim());
+            foreach (var op in bp.OperationContracts)
+                if (moduleNames.Contains(op.OwnerModule.Trim()) && op.CapabilityIds.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)))
+                    responsibleNames.Add(op.OwnerModule.Trim());
+
+            var missingSubs = new List<string>();
+            foreach (var sub in subItems)
+            {
+                var covered = responsibleNames.Any(rName =>
+                {
+                    bpModLookup1d.TryGetValue(rName, out var sm);
+                    var modOps = string.Join(" ", bp.OperationContracts.Where(o => o.OwnerModule.Equals(rName, StringComparison.OrdinalIgnoreCase)).Select(o => $"{o.Name} {string.Join(" ", o.Parameters.Select(p => p.Name + " " + p.Type))}"));
+                    var hay = $"{rName} {sm?.Responsibility} {sm?.InterfaceContract} {sm?.ExternalTechnology} {modOps}";
+                    return hay.Contains(sub, StringComparison.OrdinalIgnoreCase);
+                });
+                if (!covered) missingSubs.Add(sub);
+            }
+            if (missingSubs.Count > 0)
+            {
+                Add("IncompleteCompositeCapabilityCoverage", "DesignContradiction", "High",
+                    $"Capability:{cap.Id}",
+                    cap.SourceEvidence,
+                    $"複合必要功能「{cap.Id} {cap.Name}」包含多項子項目（{string.Join("、", subItems)}），但目前採納之負責模組未完整承接：{string.Join("、", missingSubs)}；不得僅憑部分承接即標示 Covered。",
+                    $"為缺少之子項目（{string.Join("、", missingSubs)}）補齊對應之獨立採納模組與操作契約。",
                     isBlocking: true);
             }
         }
