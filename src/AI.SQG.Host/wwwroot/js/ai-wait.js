@@ -139,6 +139,42 @@
         }, 0);
     }, true);
 
+
+    document.addEventListener('click', function (event) {
+        var btn = event.target && event.target.closest ? event.target.closest('[data-copy-target]') : null;
+        if (!btn) return;
+        var sel = btn.getAttribute('data-copy-target');
+        if (!sel) return;
+        var target = document.querySelector(sel);
+        if (!target) return;
+        var text = ('value' in target) ? target.value : (target.textContent || '');
+        if (!text) return;
+        var origLabel = btn.getAttribute('data-copy-orig') || btn.textContent;
+        btn.setAttribute('data-copy-orig', origLabel);
+        function showCopied() {
+            btn.textContent = '✓ 已複製完整開發規格與 AI 指令';
+            window.setTimeout(function () { btn.textContent = origLabel; }, 2500);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(showCopied).catch(function () {
+                fallbackCopy(text, showCopied);
+            });
+        } else {
+            fallbackCopy(text, showCopied);
+        }
+    });
+
+    function fallbackCopy(text, onDone) {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); if (onDone) onDone(); } finally { document.body.removeChild(ta); }
+    }
+
     window.addEventListener('pageshow', function () {
         resetState();
     });

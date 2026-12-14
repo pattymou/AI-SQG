@@ -364,13 +364,25 @@ public static class DesignMaturityGateEvaluator
         _ => "尚未確認開發範圍"
     };
 
+    public static string FormatPlainScopeLabel(string? scope) => NormalizeScope(scope) switch
+    {
+        ScopeCoreWithMockableExternals => "核心功能先行開發（開發期採模擬測試，真實外部整合待補齊）",
+        ScopeFullLiveIntegrationRequired => "完整功能交付（含真實外部設備／系統整合）",
+        _ => "尚未確認開發範圍"
+    };
+
     public sealed record RecommendedDesignScope(
         string RecommendedScope,
         string ScopeTitle,
         string FunctionalScopeSummary,
         string ExternalBoundaryNote,
         bool NeedsBusinessClarification,
-        string ClarificationPrompt);
+        string ClarificationPrompt)
+    {
+        public string FinalDeliveryScope { get; init; } = "";
+        public string DevTestingApproach { get; init; } = "";
+        public string LiveIntegrationStatus { get; init; } = "";
+    }
 
     public static RecommendedDesignScope BuildRecommendedDesignScope(
         string? requirementText,
@@ -427,27 +439,52 @@ public static class DesignMaturityGateEvaluator
                 funcSummary,
                 "目前需求與流程圖未涉及外部系統、第三方 API 或實體設備串接，建議以核心內部功能範圍進行完整性檢查與開發。",
                 false,
-                "");
+                "")
+            {
+                FinalDeliveryScope = $"完成完整核心功能交付：{funcSummary}（不涉及外部設備或第三方系統串接）。",
+                DevTestingApproach = "開發與驗證均直接以本機單元測試及整合測試完成，無須額外模擬外部設備。",
+                LiveIntegrationStatus = "不涉及外部設備／系統整合（無外部整合待辦）。"
+            };
         }
+
+        var unverifiedList = blueprint?.SharedInterfaces?
+            .SelectMany(s => s.UnverifiedCapabilities ?? [])
+            .Where(u => !string.IsNullOrWhiteSpace(u))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(4)
+            .ToArray() ?? [];
+        var missingSpecNote = unverifiedList.Length > 0
+            ? $"尚未取得外部規格／通訊細節（{string.Join("；", unverifiedList)}），"
+            : "若外部設備 API 或通訊規格尚未齊備，";
 
         if (hint.ExplicitlyDemandsLiveIntegration)
         {
             return new RecommendedDesignScope(
                 ScopeFullLiveIntegrationRequired,
-                "建議範圍：包含真實外部系統／設備整合",
+                "建議範圍：完整功能交付（含真實外部設備／系統整合）",
                 funcSummary,
-                $"原始需求明確要求與真實外部系統／設備串接（涉及：{extDesc}）。系統不會自行降級為模擬（Mock）；外部通訊或 API 規格尚未確認前，將依 Fail-Closed 原則保留真實整合驗收門檻。",
+                $"原始需求明確要求控制或串接真實外部系統／設備（涉及：{extDesc}）。系統不會自行降級為模擬（Mock）；外部通訊或 API 規格尚未確認前，將依 Fail-Closed 原則保留真實整合驗收門檻，標記為「整合待完成」而不擅自縮減需求。",
                 true,
-                "若本版實際僅需先完成核心程式並以模擬介面（Mock）先行驗證，請展開下方「調整開發範圍」改選核心開發範圍。");
+                "開發期間仍可先以模擬測試驗證核心邏輯，但不等同最終交付免除真實整合；僅當您確認「本版交付目標本身不需要真實連線」時，才展開下方調整範圍。")
+            {
+                FinalDeliveryScope = $"最終交付目標必須包含完整核心功能與真實外部設備／系統控制整合（涉及：{extDesc}），不縮減原始需求。",
+                DevTestingApproach = "開發期間可先透過隔離的模擬測試環境驗證核心操作流程與異常處理，但「開發期模擬測試」不等於「最終交付免除真實設備整合」。",
+                LiveIntegrationStatus = $"整合待完成（須真實整合驗收）：{missingSpecNote}未取得並核對完整外部規格前，系統保留真實整合阻擋門檻，不得宣稱已完成真實整合。"
+            };
         }
 
         return new RecommendedDesignScope(
             ScopeCoreWithMockableExternals,
-            "建議範圍：先完成核心功能開發，外部介面以模擬器（Mock）隔離驗證",
+            "建議範圍：先完成核心功能開發與模擬驗證（外部真實整合標記為待完成）",
             funcSummary,
-            $"本案涉及外部介面或設備互動（{extDesc}）。建議本版先以標準抽象介面隔離外部依賴並完成核心功能與模擬驗證，待外部實際規格與連線環境齊備後再進行真實整合驗收（不會假設真實外部整合已完成）。",
+            $"本案涉及外部介面或設備互動（{extDesc}）。最終交付目標仍涵蓋完整業務流程；開發期間建議先完成核心功能並以模擬環境隔離驗證，待外部實際規格與連線環境齊備後再補齊真實整合（不會假設真實外部整合已完成，亦不縮減最終需求）。",
             true,
-            "若本版交付即必須完成真實外部系統／設備連線實測，請展開下方「調整開發範圍」切換為「包含真實外部系統整合」。");
+            "若本版即須完成真實外部系統／設備實測才允許進入開發封存，請展開下方「調整開發範圍」改選完整真實整合門檻。")
+        {
+            FinalDeliveryScope = $"最終功能交付涵蓋：{funcSummary}；其中外部設備／系統互動（{extDesc}）仍屬系統目標，不因開發期模擬驗證而被移除。",
+            DevTestingApproach = "開發期間使用模擬測試替身驗證核心流程與錯誤處理；待外部設備／工具規格齊備後再切換真實實作（模擬測試僅為開發手段，不等於最終不需真實整合）。",
+            LiveIntegrationStatus = $"整合待完成：{missingSpecNote}目前僅能先進行核心功能開發與模擬測試，真實外部整合標記為待完成項目。"
+        };
     }
 
     public static string BuildEditableDesignDraft(
@@ -864,5 +901,679 @@ public sealed class AiAnalysisOutput
                 if(item.Certainty=="Verified" && input.ReadStatus!="ReadSuccess")throw new InvalidOperationException("Unread evidence cannot support a verified claim.");
             }
         }
+    }
+}
+
+// =========================================================================
+// AI-Ready Development Specification Builder (14-Section Deterministic C# Assembler)
+// Used identically by Download, Copy, Preview, and Gate 2 Code Review (0 extra DGX calls).
+// =========================================================================
+public sealed record AdoptedModuleSpec(
+    string Name,
+    string ClassificationLabel,
+    string InterfaceContract,
+    string ChangeReason,
+    string ReusePotential,
+    string NoSplitRationale);
+
+public sealed record ConfirmedQaEntry(
+    string Key,
+    string QuestionText,
+    string Answer,
+    string SourceReference,
+    bool IsUncertain);
+
+public sealed record SourceDocumentSpec(
+    string FileName,
+    int Version,
+    string Status,
+    string Tool,
+    string ToolVersion,
+    string Digest,
+    string Note,
+    bool IsSystemGenerated);
+
+public sealed record AiReadySpecInput(
+    string ProjectName,
+    int VersionNumber,
+    string BaselineKind,
+    string? VersionId,
+    string? BaselineId,
+    string? DesignDigest,
+    string? ConfirmedBy,
+    string? ConfirmedAt,
+    string RawRequirement,
+    string? EngineerDesignText,
+    string? ConfirmedDesignScope,
+    DateTimeOffset? ScopeConfirmedAt,
+    AiAnalysisReport? BoundAiReport,
+    string? AiArtifactDigest,
+    bool AiWasStale,
+    AiAnalysisReport? BoundQgReport,
+    string? QgArtifactDigest,
+    string? QgDecisionNote,
+    IReadOnlyList<AdoptedModuleSpec> AdoptedModules,
+    IReadOnlyList<ConfirmedQaEntry> Answers,
+    IReadOnlyList<string> PendingItems,
+    IReadOnlyList<SourceDocumentSpec> SourceDocuments);
+
+public static class AiReadySpecBuilder
+{
+    private static readonly System.Text.RegularExpressions.Regex UncertainAnswerRx = new(
+        "不知道|不曉得|不晓得|不清楚|不確定|不确定|尚未決定|尚未决定|尚未確認|尚未确认|未定|待定|待確認|待确认|由\\s*AI\\s*建議|由\\s*AI\\s*建议|讓\\s*AI\\s*決定|让\\s*AI\\s*决定",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    public static bool IsUncertainText(string? s) =>
+        string.IsNullOrWhiteSpace(s) || UncertainAnswerRx.IsMatch(s);
+
+    public static string Build(AiReadySpecInput input)
+    {
+        var sb = new System.Text.StringBuilder();
+        var bp = input.BoundAiReport?.DesignBlueprint;
+        var qg = input.BoundQgReport?.QualityGate;
+        var normScope = DesignMaturityGateEvaluator.NormalizeScope(input.ConfirmedDesignScope);
+        var recScope = DesignMaturityGateEvaluator.BuildRecommendedDesignScope(input.RawRequirement, bp, normScope);
+        var activeModNames = input.AdoptedModules.Select(m => m.Name.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        // Compute confirmed vs uncertain Q&A and open blockers
+        var confirmedQas = input.Answers.Where(a => !a.IsUncertain && !IsUncertainText(a.Answer)).ToArray();
+        var uncertainQas = input.Answers.Where(a => a.IsUncertain || IsUncertainText(a.Answer)).ToArray();
+        var confirmedKeys = confirmedQas.Select(a => a.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var openBlockingQs = (bp?.ClarifyingQuestions ?? [])
+            .Where(q => !confirmedKeys.Contains("ai:" + q.Id))
+            .ToArray();
+
+        var uncoveredCapabilities = (bp?.CapabilityMappings ?? [])
+            .Where(cm => !string.Equals(cm.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase)
+                || string.IsNullOrWhiteSpace(cm.PrimaryModule)
+                || !activeModNames.Contains(cm.PrimaryModule.Trim()))
+            .ToArray();
+
+        var unverifiedExternals = (bp?.SharedInterfaces ?? [])
+            .SelectMany(si => (si.UnverifiedCapabilities ?? []).Select(u => $"{si.InterfaceName}：{u}"))
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        var qgBlockingGaps = (qg?.SpecGaps ?? []).Where(g => g.IsBlocking).ToArray();
+        var hasExternalNeed = !recScope.LiveIntegrationStatus.StartsWith("不涉及", StringComparison.Ordinal);
+        var integrationRestricted = hasExternalNeed && (normScope != DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired || unverifiedExternals.Length > 0);
+        var hasBlockers = input.AiWasStale
+            || qg?.Verdict is "NEEDS_REVISION" or "REVIEW_REQUIRED"
+            || openBlockingQs.Any(q => q.BlocksConfirmation)
+            || uncertainQas.Length > 0
+            || uncoveredCapabilities.Length > 0
+            || qgBlockingGaps.Length > 0
+            || integrationRestricted
+            || input.PendingItems.Count > 0;
+
+        // Title & Maturity Banner
+        sb.AppendLine($"# AI-Ready 開發規格書 v{input.VersionNumber}｜{input.ProjectName}");
+        sb.AppendLine();
+        if (hasBlockers)
+        {
+            sb.AppendLine("> **⚠️ 受限開發規格／草稿（Restricted / Draft Specification）**：本規格目前仍含尚待確認之業務決策、未完成之外部系統／設備規格或待處理檢查項目。**嚴禁宣稱可完成全部真實外部整合**；AI 開發時僅能就已確認核心模組與介面契約進行實作，外部未就緒介面須以契約隔離之測試替身實作並明確標記待補齊整合點。");
+        }
+        else if (input.BaselineKind == "EngineerConfirmedDEV")
+        {
+            sb.AppendLine("> **ENGINEER-CONFIRMED DEV DESIGN: NOT COMPANY QUALITY APPROVAL.**（工程師開發前確認版 AI-Ready 開發規格書，可供 AI 開發與後續程式審查對照，非正式人工品質核准或發布授權。）");
+        }
+        else
+        {
+            sb.AppendLine("> **DEV 設計基準版 AI-Ready 開發規格書**（供程式開發 AI 與後續程式審查對照，非正式發布授權。）");
+        }
+        sb.AppendLine();
+
+        // -----------------------------------------------------------------
+        // 1. AI 開發任務與專案目標
+        // -----------------------------------------------------------------
+        sb.AppendLine("## 1. AI 開發任務與專案目標");
+        sb.AppendLine();
+        sb.AppendLine("### 專案目標");
+        sb.AppendLine(!string.IsNullOrWhiteSpace(bp?.RequirementSummary)
+            ? bp!.RequirementSummary.Trim()
+            : input.RawRequirement.Trim());
+        sb.AppendLine();
+        sb.AppendLine("### 給程式開發 AI（Codex／Claude Code／Gemini CLI）之直接執行指令");
+        sb.AppendLine("```text");
+        sb.AppendLine($"你正在依據「{input.ProjectName}」已確認之開發規格書 v{input.VersionNumber}（基線：{input.BaselineId ?? "草稿預覽"}）進行程式開發。請嚴格遵守以下規則：");
+        sb.AppendLine("1. 嚴格遵循第 4～6 節已確認之系統架構、模組職責、依賴方向、共用介面與操作契約，不得私自變更架構或合併不同外部工具之變更邊界。");
+        sb.AppendLine("2. 核心流程編排模組不得直接相依特定外部工具、CLI 或硬體實作，必須透過抽象介面（Port / Adapter）隔離。");
+        sb.AppendLine("3. 不得自行變更已確認需求，不得無依據新增本規格未要求之資料庫、歷史查詢、帳號權限或複雜框架。");
+        sb.AppendLine("4. 嚴禁捏造未提供之外部 API、SDK、硬體通訊協定、設備指令或未確認之業務規則；遇第 13 節標示之缺口或整合阻擋，僅能以抽象介面與模擬測試替身實作，並明確留存 TODO 與契約驗證。");
+        sb.AppendLine("5. 依第 11 節開發順序實作，並完成第 12 節所有單元測試、整合測試與驗收案例，且交付第 14 節規定之完整程式碼、測試與執行說明。");
+        if (hasBlockers)
+            sb.AppendLine("6. 【重要限制】本規格為受限開發規格，開發完成後不得宣稱已完成全部真實外部設備／系統整合，須在交付報告中明確列出未完成整合項與模擬測試覆蓋範圍。");
+        sb.AppendLine("```");
+        sb.AppendLine();
+
+        // -----------------------------------------------------------------
+        // 2. 已確認功能需求
+        // -----------------------------------------------------------------
+        sb.AppendLine("## 2. 已確認功能需求");
+        sb.AppendLine();
+        sb.AppendLine("### 開發範圍與外部整合邊界（三維區分）");
+        sb.AppendLine($"- **1. 最終功能交付範圍**：{recScope.FinalDeliveryScope}");
+        sb.AppendLine($"- **2. 開發期間模擬測試方式**：{recScope.DevTestingApproach}");
+        sb.AppendLine($"- **3. 真實外部設備／系統整合狀態**：{recScope.LiveIntegrationStatus}");
+        if (DesignMaturityGateEvaluator.IsExplicitScope(normScope))
+        {
+            var scopeTime = input.ScopeConfirmedAt is not null ? $"（確認時間：{input.ScopeConfirmedAt.Value:yyyy-MM-dd HH:mm} UTC）" : "";
+            sb.AppendLine($"- **本版已確認模式**：{DesignMaturityGateEvaluator.FormatPlainScopeLabel(normScope)}（`{normScope}`）{scopeTime}");
+        }
+        else
+        {
+            sb.AppendLine("- **本版已確認模式**：尚未由工程師確認開發範圍（缺口：確認前不得正式封存）。");
+        }
+        sb.AppendLine();
+
+        if (bp?.RequiredCapabilities is { Length: > 0 })
+        {
+            sb.AppendLine("### 原始必要功能 → 目前負責模組 → 承接狀態");
+            sb.AppendLine("| 功能識別 | 必要功能名稱 | 性質 | 目前負責模組 | 承接狀態 | 外部依賴 | 來源證據 |");
+            sb.AppendLine("| --- | --- | --- | --- | --- | --- | --- |");
+            var mapByCap = (bp.CapabilityMappings ?? []).ToDictionary(m => m.CapabilityId, StringComparer.OrdinalIgnoreCase);
+            foreach (var cap in bp.RequiredCapabilities)
+            {
+                mapByCap.TryGetValue(cap.Id, out var cm);
+                var owner = cm is not null && !string.IsNullOrWhiteSpace(cm.PrimaryModule) ? cm.PrimaryModule.Trim() : "";
+                var ownerActive = !string.IsNullOrWhiteSpace(owner) && activeModNames.Contains(owner);
+                var status = ownerActive && string.Equals(cm?.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase)
+                    ? "已承接（Covered）"
+                    : (!string.IsNullOrWhiteSpace(owner) && !ownerActive ? $"未承接（模組 `{owner}` 未採納，阻擋）" : $"未承接（{cm?.CoverageStatus ?? "Missing"}，阻擋）");
+                var ownerDisp = string.IsNullOrWhiteSpace(owner) ? "未指派" : $"`{owner}`";
+                sb.AppendLine($"| `{cap.Id}` | {cap.Name} | {(cap.IsCore ? "核心" : "選用")} | {ownerDisp} | {status} | {cap.ExternalDependency} | {cap.SourceEvidence} |");
+            }
+            sb.AppendLine();
+        }
+        else
+        {
+            sb.AppendLine("### 原始需求摘要（尚未經結構化能力盤點）");
+            sb.AppendLine(input.RawRequirement.Trim());
+            sb.AppendLine();
+        }
+
+        if (bp?.NonGoals is { Length: > 0 })
+        {
+            sb.AppendLine("### 非本版範圍（Non-Goals）");
+            foreach (var ng in bp.NonGoals) sb.AppendLine($"- {ng}");
+            sb.AppendLine();
+        }
+
+        if (confirmedQas.Length > 0)
+        {
+            sb.AppendLine("### 工程師已確認之業務決策（僅列明確確認答案；未確認項目另列第 13 節）");
+            foreach (var qa in confirmedQas)
+            {
+                sb.AppendLine($"- **問題（`{qa.Key}`）**：{qa.QuestionText}");
+                sb.AppendLine($"  - **已確認答案**：{qa.Answer}");
+                if (!string.IsNullOrWhiteSpace(qa.SourceReference))
+                    sb.AppendLine($"  - **業務來源**：{qa.SourceReference}");
+            }
+            sb.AppendLine();
+        }
+
+        sb.AppendLine("<details>");
+        sb.AppendLine("<summary>原始需求文字存證（工程師輸入）</summary>");
+        sb.AppendLine();
+        sb.AppendLine(input.RawRequirement.Trim());
+        sb.AppendLine("</details>");
+        sb.AppendLine();
+
+        // -----------------------------------------------------------------
+        // 3. 完整操作流程及條件分支
+        // -----------------------------------------------------------------
+        sb.AppendLine("## 3. 完整操作流程及條件分支");
+        sb.AppendLine();
+        if (input.AiWasStale)
+        {
+            sb.AppendLine("> **注意**：需求或附件於前次 AI 分析後已異動，舊版流程判讀已過期未納入本版。");
+            sb.AppendLine();
+        }
+        else if (bp?.Flowchart is { } fc && (fc.HasVisualInput || fc.ExecutionSequence.Length > 0 || fc.DecisionBranches.Length > 0))
+        {
+            if (fc.HasVisualInput && input.BoundAiReport is not null)
+            {
+                sb.AppendLine($"> 流程圖來源：DGX Vision `{input.BoundAiReport.ModelVersion}` 視覺推論（`Inferred`，已由工程師核對）。");
+                sb.AppendLine();
+            }
+            AppendBullets(sb, "流程節點", fc.Nodes);
+            AppendBullets(sb, "主要執行順序", fc.ExecutionSequence);
+            AppendBullets(sb, "判斷條件與分支", fc.DecisionBranches);
+            AppendBullets(sb, "失敗恢復與重試回圈", fc.RecoveryAndLoopPaths);
+            AppendBullets(sb, "異常與缺漏路徑", fc.MissingOrExceptionPaths);
+            AppendBullets(sb, "辨識不清待核對節點", fc.UnclearItems);
+        }
+        else
+        {
+            sb.AppendLine("- 本案未提供獨立視覺流程圖，請依第 2 節原始需求與第 4 節架構設計實作主流程。");
+            sb.AppendLine();
+        }
+        if (!string.IsNullOrWhiteSpace(bp?.ProposedWorkflowAndSimplification))
+        {
+            sb.AppendLine("### 建議操作流程與簡化原則");
+            sb.AppendLine(bp!.ProposedWorkflowAndSimplification.Trim());
+            sb.AppendLine();
+        }
+
+        // -----------------------------------------------------------------
+        // 4. 系統架構與模組設計
+        // -----------------------------------------------------------------
+        sb.AppendLine("## 4. 系統架構與模組設計");
+        sb.AppendLine();
+        var aiArch = bp?.SystemArchitectureAndDataFlow?.Trim() ?? "";
+        var engDesign = input.EngineerDesignText?.Trim() ?? "";
+        if (!string.IsNullOrWhiteSpace(aiArch) && !engDesign.Contains(aiArch, StringComparison.Ordinal))
+        {
+            sb.AppendLine("### 系統架構與資料流");
+            sb.AppendLine(aiArch);
+            sb.AppendLine();
+        }
+        if (bp?.ResolvedTechnicalItems is { Length: > 0 })
+        {
+            sb.AppendLine("### 技術實作決策（已確認採用作法）");
+            foreach (var rt in bp.ResolvedTechnicalItems)
+                sb.AppendLine($"- **{rt.Topic}**：{rt.AppliedApproach}（說明：{rt.Explanation}；來源：{rt.SourceReference}）");
+            sb.AppendLine();
+        }
+        if (bp?.RecommendedDesigns is { Length: > 0 })
+        {
+            sb.AppendLine("### 架構方案比較與採用方向");
+            foreach (var rd in bp.RecommendedDesigns)
+            {
+                var assump = rd.BusinessAssumptions.Length > 0 ? $"｜業務前提：{string.Join("；", rd.BusinessAssumptions)}" : "";
+                sb.AppendLine($"- **{rd.Topic}**：採用「{rd.RecommendedOption}」（理由：{rd.Rationale}{assump}）");
+            }
+            sb.AppendLine();
+        }
+        if (!string.IsNullOrWhiteSpace(engDesign))
+        {
+            sb.AppendLine("### 工程師確認與人工編修之設計說明（完整保留）");
+            sb.AppendLine(engDesign);
+            sb.AppendLine();
+        }
+
+        // -----------------------------------------------------------------
+        // 5. 模組職責、依賴及變更邊界（僅列本次正式採納有效模組）
+        // -----------------------------------------------------------------
+        sb.AppendLine("## 5. 模組職責、依賴及變更邊界");
+        sb.AppendLine();
+        sb.AppendLine("> 本節僅列出**目前正式採納之有效模組**；歷史已取代或未採納提案均保留於資料庫稽核紀錄，不混入本正式開發規格。");
+        sb.AppendLine();
+        var aiModByName = (bp?.SuggestedModules ?? []).ToDictionary(m => m.Name, StringComparer.OrdinalIgnoreCase);
+        for (var idx = 0; idx < input.AdoptedModules.Count; idx++)
+        {
+            var m = input.AdoptedModules[idx];
+            sb.AppendLine($"### 5.{idx + 1} `{m.Name}`");
+            sb.AppendLine($"- **歸屬分類**：{m.ClassificationLabel}");
+            if (aiModByName.TryGetValue(m.Name, out var matchedMod))
+            {
+                if (!string.IsNullOrWhiteSpace(matchedMod.ModuleRole)) sb.AppendLine($"- **架構角色**：`{matchedMod.ModuleRole}`");
+                if (!string.IsNullOrWhiteSpace(matchedMod.Responsibility)) sb.AppendLine($"- **單一核心職責**：{matchedMod.Responsibility}");
+                if (!string.IsNullOrWhiteSpace(matchedMod.SharedInterface)) sb.AppendLine($"- **實作／提供之抽象介面**：`{matchedMod.SharedInterface}`");
+                if (!string.IsNullOrWhiteSpace(matchedMod.Dependencies)) sb.AppendLine($"- **模組相依方向**：{matchedMod.Dependencies}");
+                if (!string.IsNullOrWhiteSpace(matchedMod.Replaceability)) sb.AppendLine($"- **獨立變更與可替換邊界**：{matchedMod.Replaceability}");
+                if (matchedMod.CoveredCapabilities.Length > 0) sb.AppendLine($"- **承接必要功能**：{string.Join("、", matchedMod.CoveredCapabilities)}");
+            }
+            sb.AppendLine($"- **設計考量與依賴說明**：{m.ChangeReason}");
+            sb.AppendLine($"- **拆分／不拆分邊界**：{m.NoSplitRationale}");
+            sb.AppendLine($"- **重用評估**：{m.ReusePotential}");
+            sb.AppendLine();
+        }
+        sb.AppendLine("- **既有能力查證邊界**：僅比對授權登錄目錄；目錄未查得項目不等於公司不存在，實作前須確認不得重複造輪或誤用未查證外部 API。");
+        sb.AppendLine();
+
+        // -----------------------------------------------------------------
+        // 6. 介面、方法、輸入輸出及錯誤契約
+        // -----------------------------------------------------------------
+        sb.AppendLine("## 6. 介面、方法、輸入輸出及錯誤契約");
+        sb.AppendLine();
+        var hasContracts = false;
+        if (bp?.SharedInterfaces is { Length: > 0 })
+        {
+            hasContracts = true;
+            sb.AppendLine("### 共用抽象介面與可替換 Adapter 契約");
+            foreach (var sif in bp.SharedInterfaces)
+            {
+                var adapters = sif.ConcreteAdapters.Length > 0 ? string.Join("、", sif.ConcreteAdapters) : "待實作";
+                sb.AppendLine($"- **`{sif.InterfaceName}`**（目的：{sif.BusinessPurpose}）");
+                sb.AppendLine($"  - **介面操作**：{sif.ContractOperations}");
+                sb.AppendLine($"  - **具體實作模組**：{adapters}");
+                sb.AppendLine($"  - **替換邊界**：{sif.ReplaceabilityBoundary}");
+                if (sif.UnverifiedCapabilities.Length > 0)
+                    sb.AppendLine($"  - **⚠️ 尚待查證外部能力（禁止捏造）**：{string.Join("；", sif.UnverifiedCapabilities)}");
+            }
+            sb.AppendLine();
+        }
+        if (bp?.EnumContracts is { Length: > 0 })
+        {
+            hasContracts = true;
+            sb.AppendLine("### 權威列舉定義（Canonical Enums）");
+            sb.AppendLine("| 識別 | 列舉名稱 | 權威成員 | 來源 |");
+            sb.AppendLine("| --- | --- | --- | --- |");
+            foreach (var ec in bp.EnumContracts)
+                sb.AppendLine($"| `{ec.Id}` | `{ec.Name}` | `{string.Join(" | ", ec.Values)}` | {ec.SourceEvidence} |");
+            sb.AppendLine();
+        }
+        if (bp?.OperationContracts is { Length: > 0 })
+        {
+            hasContracts = true;
+            sb.AppendLine("### 方法／API 操作契約總表（權威契約基準）");
+            sb.AppendLine("| 識別 | 所屬模組 | 操作與參數 | 回傳型別 | 允許角色 | 錯誤碼 | 冪等範圍 | 對應能力 |");
+            sb.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- |");
+            foreach (var op in bp.OperationContracts.Where(o => activeModNames.Count == 0 || activeModNames.Contains(o.OwnerModule)))
+            {
+                var ps = string.Join(", ", op.Parameters.Select(p => $"{p.Name}: {p.Type}{(p.Required ? "" : "?")}"));
+                var asyncPrefix = op.IsAsync ? "async " : "";
+                var errs = op.ErrorCodes.Length > 0 ? string.Join(", ", op.ErrorCodes) : "—";
+                var idem = string.IsNullOrWhiteSpace(op.IdempotencyScope) ? "—" : $"`{op.IdempotencyScope}`";
+                var caps = op.CapabilityIds.Length > 0 ? string.Join(", ", op.CapabilityIds) : "—";
+                var role = string.IsNullOrWhiteSpace(op.ActorOrRole) ? "—" : op.ActorOrRole;
+                sb.AppendLine($"| `{op.Id}` | `{op.OwnerModule}` | `{asyncPrefix}{op.Name}({ps})` | `{op.ReturnType}` | {role} | `{errs}` | {idem} | {caps} |");
+            }
+            sb.AppendLine();
+        }
+        else if (input.AdoptedModules.Count > 0)
+        {
+            hasContracts = true;
+            sb.AppendLine("### 模組介面契約摘要");
+            foreach (var m in input.AdoptedModules)
+                sb.AppendLine($"- **`{m.Name}`**：{m.InterfaceContract}");
+            sb.AppendLine();
+        }
+        if (bp?.ErrorCodeCatalog is { Length: > 0 })
+        {
+            hasContracts = true;
+            sb.AppendLine("### 統一錯誤碼契約（Error Code Catalog）");
+            sb.AppendLine("| 錯誤碼 | 分類 | 可重試 | 語意說明 | 恢復動作 | 來源 |");
+            sb.AppendLine("| --- | --- | --- | --- | --- | --- |");
+            foreach (var ec in bp.ErrorCodeCatalog)
+                sb.AppendLine($"| `{ec.Code}` | `{ec.Category}` | {(ec.Retryable ? "是" : "否")} | {ec.Meaning} | {ec.RecoveryAction} | {ec.SourceEvidence} |");
+            sb.AppendLine();
+        }
+        if (!hasContracts)
+        {
+            sb.AppendLine("- **規格缺口**：目前尚未提供結構化操作契約或錯誤碼定義；AI 開發前須依第 2 節需求補齊明確介面，禁止自行捏造外部 API 簽章。");
+            sb.AppendLine();
+        }
+
+        // -----------------------------------------------------------------
+        // 7. 資料與輸出格式
+        // -----------------------------------------------------------------
+        sb.AppendLine("## 7. 資料與輸出格式");
+        sb.AppendLine();
+        var hasDataSection = false;
+        if (bp?.Flowchart.InputsAndOutputs is { Length: > 0 })
+        {
+            hasDataSection = true;
+            AppendBullets(sb, "輸入與輸出格式", bp.Flowchart.InputsAndOutputs);
+        }
+        if (bp?.CoreDataModels is { Length: > 0 })
+        {
+            hasDataSection = true;
+            sb.AppendLine("### 核心資料模型與欄位約束");
+            sb.AppendLine("| 實體名稱 | 關鍵欄位與型別 | 關聯 | 檢核與並發約束 |");
+            sb.AppendLine("| --- | --- | --- | --- |");
+            foreach (var dm in bp.CoreDataModels)
+                sb.AppendLine($"| `{dm.EntityName}` | {dm.KeyFields} | {dm.Relationships} | {dm.ValidationAndConstraints} |");
+            sb.AppendLine();
+        }
+        if (bp?.DtoContracts is { Length: > 0 })
+        {
+            hasDataSection = true;
+            sb.AppendLine("### 核心 DTO 欄位契約");
+            foreach (var dto in bp.DtoContracts)
+            {
+                sb.AppendLine($"- **`{dto.Name}`**（來源：{dto.SourceEvidence}）");
+                if (dto.Fields.Length > 0)
+                {
+                    sb.AppendLine("  | 欄位 | 型別 | 必填 | 約束 |");
+                    sb.AppendLine("  | --- | --- | --- | --- |");
+                    foreach (var f in dto.Fields)
+                        sb.AppendLine($"  | `{f.Name}` | `{f.Type}` | {(f.Required ? "是" : "否")} | {(string.IsNullOrWhiteSpace(f.Constraints) ? "—" : f.Constraints)} |");
+                }
+            }
+            sb.AppendLine();
+        }
+        if (bp?.StateLifecycles is { Length: > 0 })
+        {
+            hasDataSection = true;
+            sb.AppendLine("### 狀態生命週期與轉換");
+            foreach (var sl in bp.StateLifecycles)
+            {
+                sb.AppendLine($"- **`{sl.EntityName}`**：`{string.Join(" → ", sl.States)}`（異常回退：{sl.ErrorOrFallbackStates}）");
+                foreach (var tr in sl.Transitions)
+                    sb.AppendLine($"  - `{tr.FromState}` → `{tr.ToState}`（觸發：{tr.Trigger}{(tr.IsRollback ? "｜失敗回退" : "")}）");
+            }
+            sb.AppendLine();
+        }
+        if (!hasDataSection)
+        {
+            sb.AppendLine("- **規格缺口**：需求未指定額外資料表或固定檔案欄位結構；請依第 2 節需求與第 6 節操作契約定義精簡資料結構，禁止無依據自行引入資料庫或複雜持久化框架。");
+            sb.AppendLine();
+        }
+
+        // -----------------------------------------------------------------
+        // 8. 使用者操作介面需求
+        // -----------------------------------------------------------------
+        sb.AppendLine("## 8. 使用者操作介面需求");
+        sb.AppendLine();
+        if (!string.IsNullOrWhiteSpace(bp?.UserScenarios))
+        {
+            sb.AppendLine("### 使用角色與操作情境");
+            sb.AppendLine(bp!.UserScenarios.Trim());
+            sb.AppendLine();
+        }
+        if (!string.IsNullOrWhiteSpace(bp?.ProposedWorkflowAndSimplification))
+        {
+            sb.AppendLine("### 操作介面互動與防呆要求");
+            sb.AppendLine($"- {bp!.ProposedWorkflowAndSimplification.Trim()}");
+            sb.AppendLine("- 操作介面應以使用者易懂之白話標籤呈現參數設定、執行進度、結果摘要與錯誤提示，不應將底層技術術語直接暴露為操作門檻。");
+            sb.AppendLine();
+        }
+        else
+        {
+            sb.AppendLine("- **規格缺口**：原始需求未細定畫面版面與欄位細節；請依第 2 節與第 3 節流程提供單純易操作之介面，不得自行捏造未需求之管理後台或複雜權限畫面。");
+            sb.AppendLine();
+        }
+
+        // -----------------------------------------------------------------
+        // 9. 外部設備及系統整合
+        // -----------------------------------------------------------------
+        sb.AppendLine("## 9. 外部設備及系統整合");
+        sb.AppendLine();
+        sb.AppendLine($"- **最終交付目標**：{recScope.FinalDeliveryScope}");
+        sb.AppendLine($"- **開發期模擬策略**：{recScope.DevTestingApproach}");
+        sb.AppendLine($"- **目前整合狀態**：{recScope.LiveIntegrationStatus}");
+        if (bp?.Flowchart.ExternalInteractions is { Length: > 0 })
+            AppendBullets(sb, "流程圖標示之外部互動", bp.Flowchart.ExternalInteractions);
+        if (bp?.SharedInterfaces is { Length: > 0 })
+        {
+            sb.AppendLine("### 外部設備／工具抽象邊界與待查證規格");
+            foreach (var sif in bp.SharedInterfaces)
+            {
+                var adapters = sif.ConcreteAdapters.Length > 0 ? string.Join("、", sif.ConcreteAdapters) : "待建立獨立實作";
+                sb.AppendLine($"- **`{sif.InterfaceName}`**（實作：{adapters}）— {sif.BusinessPurpose}");
+                if (sif.UnverifiedCapabilities.Length > 0)
+                    sb.AppendLine($"  - **整合規格缺口（禁止捏造指令／API）**：{string.Join("；", sif.UnverifiedCapabilities)}");
+            }
+            sb.AppendLine();
+        }
+        else if (!hasExternalNeed)
+        {
+            sb.AppendLine("- 本案無外部設備、第三方 API 或硬體通訊整合需求。");
+            sb.AppendLine();
+        }
+        else
+        {
+            sb.AppendLine("- **規格缺口**：需求涉及外部設備／工具，但尚未取得完整 API／通訊協定／指令手冊；AI 僅能建立抽象介面與模擬測試替身，禁止捏造實際硬體指令或連線參數。");
+            sb.AppendLine();
+        }
+
+        // -----------------------------------------------------------------
+        // 10. 例外處理與安全限制
+        // -----------------------------------------------------------------
+        sb.AppendLine("## 10. 例外處理與安全限制");
+        sb.AppendLine();
+        if (!string.IsNullOrWhiteSpace(bp?.SecurityPermissionsAndErrors))
+            sb.AppendLine(bp!.SecurityPermissionsAndErrors.Trim());
+        else
+            sb.AppendLine("- 開發時須落實輸入參數驗證、安全錯誤回報、逾時與斷線復原處理，嚴禁硬編碼帳密、金鑰或跳過授權邊界。");
+        sb.AppendLine();
+        if (bp?.BusinessInvariants is { Length: > 0 })
+        {
+            sb.AppendLine("### 業務不變條件與並發保護");
+            sb.AppendLine("| 識別 | 作用域 | 規則 | 並發保護 | 需留歷程 | 來源 |");
+            sb.AppendLine("| --- | --- | --- | --- | --- | --- |");
+            foreach (var inv in bp.BusinessInvariants)
+                sb.AppendLine($"| `{inv.Id}` | `{inv.Scope}` | {inv.RuleStatement} | {inv.ConcurrencyProtection} | {(inv.RequiresHistoricalLog ? "是" : "否")} | {inv.SourceEvidence} |");
+            sb.AppendLine();
+        }
+
+        // -----------------------------------------------------------------
+        // 11. 開發順序
+        // -----------------------------------------------------------------
+        sb.AppendLine("## 11. 開發順序");
+        sb.AppendLine();
+        if (bp?.DevelopmentTasks is { Length: > 0 })
+        {
+            for (var i = 0; i < bp.DevelopmentTasks.Length; i++)
+                sb.AppendLine($"{i + 1}. {bp.DevelopmentTasks[i]}");
+            sb.AppendLine();
+        }
+        else
+        {
+            sb.AppendLine("1. 建立第 6、7 節共用抽象介面、資料模型、列舉與錯誤碼契約。");
+            sb.AppendLine("2. 依第 5 節建立核心流程編排與領域邏輯模組（僅相依抽象介面）。");
+            sb.AppendLine("3. 為各外部設備／工具建立獨立 Adapter 實作與開發期模擬測試替身（Mock／Fake）。");
+            sb.AppendLine("4. 建置第 8 節使用者操作介面並串接核心流程。");
+            sb.AppendLine("5. 依第 12 節執行完整單元測試、模擬整合測試與異常路徑驗證。");
+            sb.AppendLine();
+        }
+
+        // -----------------------------------------------------------------
+        // 12. 測試案例及驗收標準
+        // -----------------------------------------------------------------
+        sb.AppendLine("## 12. 測試案例及驗收標準");
+        sb.AppendLine();
+        if (bp?.AcceptanceAssertions is { Length: > 0 })
+        {
+            sb.AppendLine("### 結構化驗收測試案例（Given / When / Then）");
+            sb.AppendLine("| 識別 | 對應功能／決策 | Given（前置條件） | When（操作觸發） | Then（預期結果） | 預期錯誤碼 |");
+            sb.AppendLine("| --- | --- | --- | --- | --- | --- |");
+            foreach (var a in bp.AcceptanceAssertions)
+                sb.AppendLine($"| `{a.Id}` | {a.CapabilityOrDecisionRef} | {a.Given} | {a.When} | {a.Then} | {(string.IsNullOrWhiteSpace(a.ExpectedErrorCode) ? "—" : $"`{a.ExpectedErrorCode}`")} |");
+            sb.AppendLine();
+        }
+        if (bp?.AcceptanceTests is { Length: > 0 })
+        {
+            AppendBullets(sb, "可執行驗收標準", bp.AcceptanceTests);
+        }
+        else
+        {
+            sb.AppendLine("- 正常路徑測試：依第 2、3 節驗證核心功能端對端執行與輸出格式。");
+            sb.AppendLine("- 異常與邊界測試：驗證無效參數、外部工具逾時／斷線失敗、錯誤碼回傳與安全復原行為。");
+            sb.AppendLine("- 隔離性測試：核心編排模組須可完全透過模擬測試替身完成自動化驗證，不依賴實體硬體連線。");
+            sb.AppendLine();
+        }
+
+        // -----------------------------------------------------------------
+        // 13. 尚待確認的需求與整合阻擋
+        // -----------------------------------------------------------------
+        sb.AppendLine("## 13. 尚待確認的需求與整合阻擋");
+        sb.AppendLine();
+        var blockers = new List<string>();
+        foreach (var uq in openBlockingQs)
+        {
+            var tag = uq.BlocksConfirmation ? "[關鍵業務決策未定]" : "[待確認業務項目]";
+            var sug = string.IsNullOrWhiteSpace(uq.AiSuggestedOption) ? "" : $"（AI 參考建議：{uq.AiSuggestedOption} — 未經工程師確認，不得視為已定案）";
+            blockers.Add($"{tag} {uq.Question}{sug}");
+        }
+        foreach (var uqa in uncertainQas)
+            blockers.Add($"[尚未確認回答] {uqa.QuestionText}（目前狀態：{uqa.Answer} — 不得視為已定案）");
+        foreach (var uc in uncoveredCapabilities)
+            blockers.Add($"[功能承接缺口／阻擋] `{uc.CapabilityId}` {uc.CapabilityName} 目前無已採納有效模組承接（原對應：{uc.PrimaryModule}，狀態：{uc.CoverageStatus}）。");
+        foreach (var ue in unverifiedExternals)
+            blockers.Add($"[外部整合規格缺口] {ue}（未取得實際 API／通訊規格前，禁止捏造真實設備指令）。");
+        if (qg is not null)
+        {
+            foreach (var gap in qg.SpecGaps)
+            {
+                var tier = gap.IsBlocking ? "必須修正" : (gap.EvidenceBasis == "UnresolvedRequirement" ? "待確認" : "建議改善");
+                var item = $"[{tier}/{gap.Category}] {gap.Title}：{gap.BlockingReason}（建議：{gap.ConcreteFix}）";
+                if (!blockers.Contains(item, StringComparer.Ordinal)) blockers.Add(item);
+            }
+        }
+        foreach (var pItem in input.PendingItems)
+        {
+            if (!blockers.Any(b => b.Contains(pItem, StringComparison.Ordinal) || pItem.Contains(b, StringComparison.Ordinal)))
+                blockers.Add($"[待確認事項] {pItem}");
+        }
+        if (input.AiWasStale)
+            blockers.Add("[分析過期] 需求或附件已變更但尚未重新執行 AI 分析。");
+
+        if (blockers.Count == 0)
+            sb.AppendLine("- 目前無未決阻擋項；若後續進入實體設備現場整合，仍須另行核對現場連線環境與實機參數。");
+        else
+            foreach (var b in blockers.Distinct(StringComparer.Ordinal)) sb.AppendLine($"- {b}");
+        sb.AppendLine();
+
+        // -----------------------------------------------------------------
+        // 14. AI 必須交付的程式碼、測試及文件
+        // -----------------------------------------------------------------
+        sb.AppendLine("## 14. AI 必須交付的程式碼、測試及文件");
+        sb.AppendLine();
+        sb.AppendLine("1. **完整原始碼**：依第 5 節採納模組結構實作所有核心模組、抽象介面與外部 Adapter（每個獨立外部工具維持各自獨立變更邊界）。");
+        sb.AppendLine("2. **自動化測試與執行報告**：涵蓋第 12 節所有正常路徑、異常恢復、邊界條件與模擬隔離測試，並附上實際執行通過紀錄。");
+        sb.AppendLine("3. **設定與操作說明文件（README）**：含環境需求、建置／執行方式、設定參數說明與模擬模式切換指引。");
+        sb.AppendLine("4. **規格對照與缺口揭露清單**：逐項對照第 2 節必要功能與第 13 節尚待確認／整合阻擋項目，誠實揭露已完成與待實機整合範圍。");
+        sb.AppendLine();
+
+        // Appendix: Immutable Baseline, AI Model, and SHA-256 Provenance
+        sb.AppendLine("### 附錄：版本基線、AI 模型與來源 SHA-256 追溯紀錄");
+        sb.AppendLine();
+        sb.AppendLine($"- **設計版本**：v{input.VersionNumber}" + (string.IsNullOrWhiteSpace(input.VersionId) ? "" : $"（Version ID: `{input.VersionId}`）"));
+        if (!string.IsNullOrWhiteSpace(input.BaselineId))
+            sb.AppendLine($"- **設計基準 ID**：`{input.BaselineId}`（類型：`{input.BaselineKind}`）");
+        if (!string.IsNullOrWhiteSpace(input.DesignDigest))
+            sb.AppendLine($"- **設計快照摘要（SHA-256）**：`{input.DesignDigest}`");
+        if (!string.IsNullOrWhiteSpace(input.ConfirmedBy))
+            sb.AppendLine($"- **確認者與時間**：`{input.ConfirmedBy}` · `{input.ConfirmedAt}`");
+        if (input.BoundAiReport is not null)
+        {
+            sb.AppendLine($"- **DGX AI 服務與模型**：`{input.BoundAiReport.Provider}` / `{input.BoundAiReport.ModelVersion}`（時間：`{input.BoundAiReport.CapturedAt:O}`）");
+            sb.AppendLine($"- **DGX AI 輸入快照摘要**：`{input.BoundAiReport.InputDigest}`");
+            if (!string.IsNullOrWhiteSpace(input.AiArtifactDigest))
+                sb.AppendLine($"- **DGX AI 報告存證 SHA-256**：`{input.AiArtifactDigest}`");
+        }
+        if (input.BoundQgReport is not null && qg is not null)
+        {
+            sb.AppendLine($"- **完整性檢查判定**：`{qg.Verdict}`（模型：`{input.BoundQgReport.ModelVersion}` · 時間：`{input.BoundQgReport.CapturedAt:O}`）");
+            if (!string.IsNullOrWhiteSpace(input.QgArtifactDigest))
+                sb.AppendLine($"- **檢查報告存證 SHA-256**：`{input.QgArtifactDigest}`");
+            if (!string.IsNullOrWhiteSpace(input.QgDecisionNote))
+                sb.AppendLine($"- **工程師決策紀錄**：{input.QgDecisionNote}");
+        }
+        if (input.SourceDocuments.Count > 0)
+        {
+            sb.AppendLine("- **來源文件與附件清冊**：");
+            foreach (var doc in input.SourceDocuments.Where(d => !d.IsSystemGenerated))
+                sb.AppendLine($"  - `{doc.FileName}`（v{doc.Version}）｜狀態：`{doc.Status}`｜SHA-256：`{doc.Digest}`");
+            foreach (var doc in input.SourceDocuments.Where(d => d.IsSystemGenerated))
+                sb.AppendLine($"  - [需求快照] `{doc.FileName}`（v{doc.Version}）｜SHA-256：`{doc.Digest}`");
+        }
+        sb.AppendLine();
+        sb.AppendLine("---");
+        sb.AppendLine("完成開發後，請提交受控原始碼 ZIP 或 Git 來源與完整 Commit，並附執行說明與自測紀錄進行 AI 程式碼品質審查與獨立人工核准。本平台不會自動部署正式環境。");
+        return sb.ToString();
+    }
+
+    private static void AppendBullets(System.Text.StringBuilder sb, string heading, string[] items)
+    {
+        if (items.Length == 0) return;
+        sb.AppendLine($"### {heading}");
+        foreach (var item in items) sb.AppendLine($"- {item}");
+        sb.AppendLine();
     }
 }

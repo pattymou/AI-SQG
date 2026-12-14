@@ -126,6 +126,17 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                 state=changed
                     ? state with{Answers=answers,Documents=reviewed,QuestionCatalog=mergedCatalog,Confirmed=false,ConfirmedBy=null,AiAnalysisCurrent=false,QualityGateCurrent=false}
                     : state with{Answers=answers,Documents=reviewed,QuestionCatalog=mergedCatalog};break;
+            case "answer-pending":
+                var pendingAnswers=new Dictionary<string,string>(state.Answers);
+                foreach(var item in edit.Answers??[]) {
+                    if(!IsValidAnswerKey(item.Key) || item.Value.Length>6000)throw new ArgumentException("補充回答格式不符。");
+                    if(!string.IsNullOrWhiteSpace(item.Value))pendingAnswers[item.Key]=item.Value.Trim();else pendingAnswers.Remove(item.Key);
+                }
+                var pendingCatalog=MergeQuestionCatalog(state.QuestionCatalog,edit.QuestionCatalogUpdates);
+                var pendingChanged=!pendingAnswers.OrderBy(x=>x.Key).SequenceEqual(state.Answers.OrderBy(x=>x.Key));
+                state=pendingChanged
+                    ? state with{Answers=pendingAnswers,QuestionCatalog=pendingCatalog,Confirmed=false,ConfirmedBy=null,QualityGateCurrent=false}
+                    : state with{Answers=pendingAnswers,QuestionCatalog=pendingCatalog};break;
             case "apply-ai-draft":
                 Contract.Text(d.Text);
                 if(string.IsNullOrWhiteSpace(edit.DesignText) || edit.DesignText.Length is <30 or >50000)
@@ -304,7 +315,16 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                         saveDispUpdates.Add(new(prop.ProposalId,prop.Responsibility,"Rejected","EngineerRejected",[],"工程師於步驟 3 明確取消勾選，不納入本版設計",saveNow));
                 }
                 var saveMergedDisp=saveDispUpdates.Count>0 ? MergeDispositions(state.ModuleDispositions,saveDispUpdates) : state.ModuleDispositions;
-                state=state with{DesignText=edit.DesignText,ProposalIds=selected,ProposalDigest=ProposalDigest(d,selected),Confirmed=false,ConfirmedBy=null,QualityGateCurrent=designChanged?false:state.QualityGateCurrent,ModuleDispositions=saveMergedDisp,DesignScope=nextDesignScope,DesignScopeConfirmedBy=nextScopeBy,DesignScopeConfirmedAt=nextScopeAt};break;
+                var saveAnswers=new Dictionary<string,string>(state.Answers);
+                var saveAnswersChanged=false;
+                if(edit.Answers is {Count:>0}) {
+                    foreach(var item in edit.Answers) {
+                        if(!IsValidAnswerKey(item.Key) || item.Value.Length>6000)throw new ArgumentException("補充回答格式不符。");
+                        if(!string.IsNullOrWhiteSpace(item.Value)) saveAnswers[item.Key]=item.Value.Trim();
+                    }
+                    saveAnswersChanged=!saveAnswers.OrderBy(x=>x.Key).SequenceEqual(state.Answers.OrderBy(x=>x.Key));
+                }
+                state=state with{Answers=saveAnswers,DesignText=edit.DesignText,ProposalIds=selected,ProposalDigest=ProposalDigest(d,selected),Confirmed=false,ConfirmedBy=null,QualityGateCurrent=(designChanged || saveAnswersChanged)?false:state.QualityGateCurrent,ModuleDispositions=saveMergedDisp,DesignScope=nextDesignScope,DesignScopeConfirmedBy=nextScopeBy,DesignScopeConfirmedAt=nextScopeAt};break;
             case "set-design-scope":
                 if(!DesignMaturityGateEvaluator.IsExplicitScope(edit.DesignScope))
                     throw new ArgumentException("請明確選擇本版開發範圍：「僅限核心開發，外部系統使用 Mock」或「包含真實外部系統整合」。");
@@ -430,7 +450,7 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
         var finalIds=adoptedList.Distinct().ToArray();
         var finalAdoptedProps=d.Proposals.Where(x=>adoptedSet.Contains(x.ProposalId)).ToArray();
         var adoptedNames=finalAdoptedProps.Select(x=>x.Responsibility).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var adoptedNamesList=finalAdoptedProps.Select(x=>x.Responsibility).Distinct(StringComparer.OrdinalIgnoreCase).Take(4).ToArray();
+        var activeCandidates=finalAdoptedProps.Select(x=>new DesignContractConsistencyValidator.ModuleHandoffCandidate(x.Responsibility,x.InterfaceContract,x.ChangeReason)).ToArray();
         var priorDispMap=existingDispositions.ToDictionary(x=>x.ProposalId);
 
         var disps=new List<ModuleDispositionRecord>();
@@ -476,16 +496,16 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                 continue;
             }
 
-            var wasAiGenerated=oldDisp is null
-                || oldDisp.Action is "AiSuggested" or "Kept" or "PendingReview"
-                || (prev.ChangeReason?.Contains("相依關係：",StringComparison.Ordinal) == true);
-            if(isFreshAiRun && wasAiGenerated)
+            var handoff=DesignContractConsistencyValidator.MatchEvidenceBackedSuccessors(
+                new DesignContractConsistencyValidator.ModuleHandoffCandidate(prev.Responsibility,prev.InterfaceContract,prev.ChangeReason),
+                activeCandidates);
+            if(handoff.HasEvidence && handoff.TargetModuleNames.Length>0)
             {
-                disps.Add(new(prev.ProposalId,prev.Responsibility,"Superseded","Consolidated",adoptedNamesList,"已由最新一輪 AI 架構分析之完整模組清單整併取代（無殘留依賴；移入歷史建議區，仍可手動展開恢復）",nowUtc));
+                disps.Add(new(prev.ProposalId,prev.Responsibility,"Superseded","Consolidated",handoff.TargetModuleNames,handoff.MatchEvidence+"（歷史紀錄保留供稽核，不寫入正式規格）",nowUtc));
             }
             else
             {
-                disps.Add(new(prev.ProposalId,prev.Responsibility,"CandidatePending","PendingReview",[],"新版模組建議未明確涵蓋此原模組；保留為候選待決供確認或恢復",nowUtc));
+                disps.Add(new(prev.ProposalId,prev.Responsibility,"CandidatePending","PendingReview",[],handoff.MatchEvidence,nowUtc));
             }
         }
 
@@ -509,7 +529,7 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
     private static bool IsRasterName(string name)=>Path.GetExtension(name).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg";
     private static string ProposalDigest(IntakeDetails d,Guid[] ids)=>Contract.Hash(string.Join('|',d.Proposals.Where(p=>ids.Contains(p.ProposalId)).OrderBy(p=>p.ProposalId).Select(p=>JsonSerializer.Serialize(p))));
     private static string Answer(PreparationState s,string key,string fallback)=>s.Answers.TryGetValue(key,out var value)&&!string.IsNullOrWhiteSpace(value)?IsUncertain(value)?value+"（待確認，僅供初稿假設）":value:Questions(fallback,[],[]).Any(q=>q.Id==key)?QuestionLabel(key)+"尚未提供，待確認；此處只是假設邊界":"依目前文字線索（仍需核對）："+fallback[..Math.Min(180,fallback.Length)];
-    private static bool IsUncertain(string value)=>Regex.IsMatch(value,"不知道|不曉得|不晓得|不清楚|不確定|不确定|尚未決定|尚未决定|未定|待定|待確認|待确认|由\\s*AI\\s*建議|採用\\s*AI\\s*建議|請提供建議|请提供建议|請建議|请建議|(?i)\\b(unknown|undecided|not sure|don't know)\\b");
+    private static bool IsUncertain(string value)=>Regex.IsMatch(value,"不知道|不曉得|不晓得|不清楚|不確定|不确定|尚未決定|尚未决定|尚未確認|尚未确认|未定|待定|待確認|待确认|由\\s*AI\\s*建議|採用\\s*AI\\s*建議|請提供建議|请提供建议|請建議|请建議|(?i)\\b(unknown|undecided|not sure|don't know)\\b");
     private static string QuestionLabel(string id)=>id switch{"users"=>"使用對象與情境","data"=>"資料來源與更新方式","features"=>"第一版功能與結果","security"=>"權限與資料安全","integration"=>"既有系統與外部整合","acceptance"=>"成功與失敗案例",_ when id.StartsWith("ai:",StringComparison.Ordinal)=>"AI 動態確認項目（"+id[3..]+"）",_=>id};
     private static string Context(string text,PreparationDocument[] docs,Dictionary<string,string> answers)=>text+"\n"+string.Join('\n',docs.Select(x=>x.Text+"\n"+x.HumanSummary))+"\n"+string.Join('\n',answers.Select(x=>x.Key+": "+x.Value));
     private static readonly string[] Keys=["users","data","features","security","integration","acceptance"];

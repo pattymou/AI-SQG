@@ -904,6 +904,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         3=>"\u6aa2\u8996\u4e26\u7de8\u4fee AI \u8a2d\u8a08\u8207\u6a21\u7d44\u5efa\u8b70\uff0c\u524d\u5f80\u7b2c 4 \u6b65\u78ba\u8a8d",
         _=>state=="EngineerConfirmed"?"\u4e0b\u8f09\u5df2\u78ba\u8a8d\u7684\u958b\u767c\u8a2d\u8a08\u6587\u4ef6\uff0c\u958b\u59cb\u958b\u767c":"\u78ba\u8a8d\u6b64\u7248\u8a2d\u8a08\u8207\u5f85\u78ba\u8a8d\u4e8b\u9805\uff1b\u958b\u767c\u524d\u7121\u9808\u7b49\u5f85\u7368\u7acb\u4eba\u5de5\u5be9\u6838"
     };
+    private static bool IsUncertainAnswer(string value)=>System.Text.RegularExpressions.Regex.IsMatch(value,"不知道|不曉得|不晓得|不清楚|不確定|不确定|尚未決定|尚未决定|尚未確認|尚未确认|未定|待定|待確認|待确认|由\\s*AI\\s*建議|由\\s*AI\\s*建议|讓\\s*AI\\s*決定|让\\s*AI\\s*决定",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
     public Guid ConfirmEngineering(Guid p,Guid i,long expected,bool acknowledged,bool acknowledgeReviewRisks=false){
         authorization.Require(actor,WorkspaceAction.AuthorDraft);using var s=sessions.Open(actor.Subject);var c=Mutable(s,p,i,expected);
         if(c[3]!="4")throw new ArgumentException("Open the design confirmation step first.");
@@ -932,6 +933,34 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             acknowledgeReviewRisks);
         if(!eval.Allowed)
             throw eval.IsArgumentError ? new ArgumentException(eval.ErrorMessage) : new InvalidOperationException(eval.ErrorMessage);
+
+        // Fail-Closed: unresolved critical business decisions or uncovered core capabilities MUST block formal sealing.
+        var curPrepForSeal=preparation.Read(s,p,i);
+        var curAiForSeal=ReadAiDesignAnalysis(p,i);
+        if(curAiForSeal is {IsCurrent:true, Report.DesignBlueprint: not null} && curPrepForSeal.AiAnalysisCurrent)
+        {
+            var sealBp=curAiForSeal.Report.DesignBlueprint!;
+            var blockingOpenQs=sealBp.ClarifyingQuestions
+                .Where(q=>q.BlocksConfirmation && (!curPrepForSeal.Answers.TryGetValue("ai:"+q.Id,out var ans) || string.IsNullOrWhiteSpace(ans) || IsUncertainAnswer(ans)))
+                .Select(q=>q.Question)
+                .ToArray();
+            if(blockingOpenQs.Length>0)
+                throw new ArgumentException($"尚有 {blockingOpenQs.Length} 項關鍵業務決策未確認（{string.Join("；",blockingOpenQs.Take(3))}）；AI 建議與「尚未確認」不得視為已定案，請先確認後再正式封存。");
+
+            var sealDraft=design.Read(s,p,i);
+            var activeModNames=sealDraft.Proposals
+                .Where(m=>curPrepForSeal.ProposalIds.Contains(m.ProposalId))
+                .Select(m=>m.Responsibility)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var uncoveredCaps=sealBp.CapabilityMappings
+                .Where(cm=>!string.Equals(cm.CoverageStatus,"Covered",StringComparison.OrdinalIgnoreCase)
+                    || string.IsNullOrWhiteSpace(cm.PrimaryModule)
+                    || !activeModNames.Contains(cm.PrimaryModule.Trim()))
+                .Select(cm=>$"{cm.CapabilityId} {cm.CapabilityName}")
+                .ToArray();
+            if(uncoveredCaps.Length>0)
+                throw new ArgumentException($"尚有 {uncoveredCaps.Length} 項必要功能未由目前採納之有效模組承接（{string.Join("、",uncoveredCaps.Take(4))}），依規定不得靜默遺漏或封存。");
+        }
 
         string? gateAckNote=null;
         if(eval.RequiresRiskAcknowledgement)

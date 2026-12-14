@@ -6,6 +6,7 @@
 @inject IdentityRoleStore RoleStore
 @inject IAiAnalysis Ai
 @inject WorkbenchCaseIndex CaseIndex
+@inject DevelopmentWorkbench Work
 
 @if (State is not null)
 {
@@ -493,23 +494,16 @@
                                                             <span>@opt</span>
                                                         </label>
                                                     }
-                                                    @if (!string.IsNullOrWhiteSpace(q.AiSuggestedOption))
+                                                    @if (!string.IsNullOrWhiteSpace(q.AiSuggestedOption) && !q.Options.Any(o => string.Equals(o.Trim(), q.AiSuggestedOption.Trim(), StringComparison.OrdinalIgnoreCase)))
                                                     {
                                                         <label class="check-row plain-check">
-                                                            <input type="radio" name="choice.ai:@q.Id" value="@($"由 AI 建議：{q.AiSuggestedOption}")" />
-                                                            <span><strong>由 AI 建議：</strong>@q.AiSuggestedOption（採 AI 提案假設，封存前仍須核對確認）</span>
-                                                        </label>
-                                                    }
-                                                    else
-                                                    {
-                                                        <label class="check-row plain-check">
-                                                            <input type="radio" name="choice.ai:@q.Id" value="由 AI 建議" />
-                                                            <span><strong>由 AI 建議</strong>（採 AI 提案假設，封存前仍須核對確認）</span>
+                                                            <input type="radio" name="choice.ai:@q.Id" value="@q.AiSuggestedOption" />
+                                                            <span><strong>採納 AI 建議（由我確認定案）：</strong>@q.AiSuggestedOption</span>
                                                         </label>
                                                     }
                                                     <label class="check-row plain-check">
-                                                        <input type="radio" name="choice.ai:@q.Id" value="尚未決定" />
-                                                        <span>尚未決定（留待後續確認）</span>
+                                                        <input type="radio" name="choice.ai:@q.Id" value="尚未確認" />
+                                                        <span>尚未確認（留待後續決定，不視為已定案）</span>
                                                     </label>
                                                 </div>
                                             }
@@ -789,18 +783,7 @@
                 </div>
             }
 
-            @if (State.PendingItems.Length > 0)
-            {
-                <div class="banner amber">
-                    <strong>尚待確認事項（@State.PendingItems.Length 項，將一併寫入開發設計文件第 9 節）</strong>
-                    <ul class="bullet-list">
-                        @foreach (var item in State.PendingItems)
-                        {
-                            <li>@item</li>
-                        }
-                    </ul>
-                </div>
-            }
+
 
             {
                 var aiOnlineStep3 = Ai.Availability.Available && Ai.Availability.IsRealModel;
@@ -818,20 +801,32 @@
                 <section class="card" id="design-scope-panel">
                     <div class="card-head">
                         <div>
-                            <span class="step-kicker">步驟 3.1 · AI 建議開發範圍（依需求與流程圖自動研判）</span>
-                            <h2>本版開發功能與外部整合範圍</h2>
-                            <small>開發範圍將寫入版本化快照，於完整性檢查、模組確認與最終開發文件全程一致使用；切換範圍將使舊檢查自動失效。</small>
+                            <span class="step-kicker">步驟 3.1 · AI 建議開發範圍（依需求與流程圖自動研判，不縮減您的原始需求）</span>
+                            <h2>本版開發功能與外部設備整合範圍</h2>
+                            <small>系統清楚區分「最終交付目標」、「開發期模擬驗證方式」與「真實外部整合狀態」，確保不因開發期模擬測試而誤刪真實設備需求。</small>
                         </div>
-                        <span class="badge @(scopeConfirmed ? "success" : "amber")">@(scopeConfirmed ? $"已確認：{DesignMaturityGateEvaluator.FormatScopeLabel(currentScope)}" : "待確認開發範圍")</span>
+                        <span class="badge @(scopeConfirmed ? "success" : "amber")">@(scopeConfirmed ? $"已確認：{DesignMaturityGateEvaluator.FormatPlainScopeLabel(currentScope)}" : "待確認開發範圍")</span>
                     </div>
 
                     <div class="banner @(scopeConfirmed ? "info" : "amber") mb-12">
                         <strong>@recScope.ScopeTitle</strong>
-                        <p class="mt-6 mb-6"><strong>功能範圍：</strong>@recScope.FunctionalScopeSummary</p>
-                        <p class="mt-6 mb-0"><strong>外部系統／設備邊界：</strong>@recScope.ExternalBoundaryNote</p>
+                        <div class="scope-grid">
+                            <div class="scope-pill">
+                                <strong>① 最終功能交付範圍</strong>
+                                <p>@recScope.FinalDeliveryScope</p>
+                            </div>
+                            <div class="scope-pill">
+                                <strong>② 開發期間的模擬測試方式</strong>
+                                <p>@recScope.DevTestingApproach</p>
+                            </div>
+                            <div class="scope-pill">
+                                <strong>③ 真實外部設備／系統整合狀態</strong>
+                                <p>@recScope.LiveIntegrationStatus</p>
+                            </div>
+                        </div>
                         @if (recScope.NeedsBusinessClarification && !string.IsNullOrWhiteSpace(recScope.ClarificationPrompt))
                         {
-                            <p class="mt-6 mb-0"><strong>業務確認提醒：</strong>@recScope.ClarificationPrompt</p>
+                            <p class="mt-8 mb-0"><strong>提醒：</strong>@recScope.ClarificationPrompt</p>
                         }
                     </div>
 
@@ -844,7 +839,7 @@
                                     <AntiforgeryToken />
                                     <ContextFields Case="View" />
                                     <input type="hidden" name="designScope" value="@recScope.RecommendedScope" />
-                                    <button type="submit" class="ai-btn">✓ 採用 AI 建議（@DesignMaturityGateEvaluator.FormatScopeLabel(recScope.RecommendedScope)）</button>
+                                    <button type="submit" class="ai-btn">✓ 採用 AI 建議（@DesignMaturityGateEvaluator.FormatPlainScopeLabel(recScope.RecommendedScope)）</button>
                                 </form>
                             }
                             else
@@ -854,18 +849,18 @@
                         </div>
 
                         <details class="drawer">
-                            <summary>調整開發範圍（手動切換本版是否納入真實外部系統整合）</summary>
+                            <summary>調整開發範圍（手動切換是否將真實外部整合列為本版封存必要條件）</summary>
                             <form method="post" action="/work-actions/set-design-scope" class="mt-10">
                                 <AntiforgeryToken />
                                 <ContextFields Case="View" />
                                 <div class="flex-row" style="gap:16px;flex-wrap:wrap;align-items:center;">
                                     <label style="display:inline-flex;gap:6px;align-items:center;cursor:pointer;">
                                         <input type="radio" name="designScope" value="@DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals" checked="@(currentScope == DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals)" required />
-                                        <span><strong>僅限核心開發，外部系統使用 Mock</strong>（須通過抽象介面隔離驗證，不假設真實串接已完成）</span>
+                                        <span><strong>核心功能先行開發，外部先以模擬環境驗證</strong>（外部真實整合仍保留為待完成目標，不假設已串接完成）</span>
                                     </label>
                                     <label style="display:inline-flex;gap:6px;align-items:center;cursor:pointer;">
                                         <input type="radio" name="designScope" value="@DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired" checked="@(currentScope == DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired)" required />
-                                        <span><strong>包含真實外部系統整合</strong>（外部 API 或通訊規格未取得前依 Fail-Closed 阻擋封存）</span>
+                                        <span><strong>完整交付含真實外部設備／系統整合</strong>（外部通訊或 API 規格未齊備前將阻擋正式封存）</span>
                                     </label>
                                     <button type="submit" class="secondary">套用調整後範圍</button>
                                 </div>
@@ -1258,9 +1253,9 @@
                 <section class="card">
                     <div class="card-head">
                         <div>
-                            <span class="step-kicker">@(State.AiAnalysisCurrent && !string.IsNullOrEmpty(State.AiModelVersion) ? $"目前採納有效模組 {activeModules.Length} 項 · 候選待決 {candidatePendingModules.Count} 項 · 已由其他模組承接 {supersededModules.Count} 項 · 明確拒絕 {rejectedModules.Count} 項" : $"目前採納有效模組 {activeModules.Length} 項 · 候選待決 {candidatePendingModules.Count} 項（僅勾選項目會寫入開發設計文件）")</span>
-                            <h2>本次開發有效模組與架構分工</h2>
-                            <p class="m-0">系統已由 AI 與一致性驗證器自動核對必要模組、整併重複項目並驗證介面依賴；您仍可隨時人工調整勾選或展開歷史建議區恢復舊模組。修改模組後舊檢查結果將自動失效。</p>
+                            <span class="step-kicker">@($"目前採納有效模組 {activeModules.Length} 項" + (candidatePendingModules.Count > 0 ? $" · 待核對候選 {candidatePendingModules.Count} 項" : "") + "（歷史建議已保存於資料庫供稽核，不干擾主操作畫面）")</span>
+                            <h2>原始必要功能承接與本次開發模組</h2>
+                            <p class="m-0">下方直接列出您需求的每一項必要功能由哪個模組負責；系統已自動過濾歷史已取代提案，僅將有效模組寫入最終 AI 開發規格書。</p>
                         </div>
                     </div>
 
@@ -1308,24 +1303,54 @@
                         }
                         @if (s3bp.CapabilityMappings.Length > 0)
                         {
-                            var missingMap = s3bp.CapabilityMappings.Count(x => x.CoverageStatus != "Covered");
-                            <details class="drawer mb-12">
-                                <summary>原始必要功能 → 最終承接模組設計覆蓋對照（共 @s3bp.CapabilityMappings.Length 項 · 設計已覆蓋 @(s3bp.CapabilityMappings.Length - missingMap) · 證據不足／遺漏 @missingMap · 僅代表設計覆蓋，非 Runtime 實作驗收）</summary>
-                                <ul class="bullet-list mt-6">
-                                    @foreach (var cm in s3bp.CapabilityMappings)
-                                    {
-                                        var cmBadge = cm.CoverageStatus == "Covered" ? "success" : (cm.CoverageStatus == "Missing" ? "danger" : "amber");
-                                        <li>
-                                            <span class="badge @cmBadge">@cm.CoverageStatus</span>
-                                            <code>@cm.CapabilityId</code> <strong>@cm.CapabilityName</strong>
-                                            → <strong>@(string.IsNullOrWhiteSpace(cm.PrimaryModule) ? "未指派" : cm.PrimaryModule)</strong>
-                                            @if (cm.CollaboratingModules.Length > 0) { <span>（協作：@string.Join("、", cm.CollaboratingModules)）</span> }
-                                            ｜契約：@cm.InterfaceContract｜驗收：@cm.AcceptanceTest
-                                            @if (!string.IsNullOrWhiteSpace(cm.RemediationProposal)) { <span>｜<strong>AI 補齊方案：</strong>@cm.RemediationProposal</span> }
-                                        </li>
-                                    }
-                                </ul>
-                            </details>
+                            var capRows = s3bp.CapabilityMappings.Select(cm => {
+                                var owner = cm.PrimaryModule?.Trim() ?? "";
+                                var ownerAdopted = !string.IsNullOrWhiteSpace(owner) && activeNames.Contains(owner);
+                                var isCovered = ownerAdopted && string.Equals(cm.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase);
+                                var statusText = isCovered ? "已承接" : (!string.IsNullOrWhiteSpace(owner) && !ownerAdopted ? "未承接（負責模組未採納，阻擋）" : $"未承接（{cm.CoverageStatus}，阻擋）");
+                                return (cm, owner, isCovered, statusText);
+                            }).ToArray();
+                            var uncoveredCount = capRows.Count(r => !r.isCovered);
+                            <div class="cap-table-card" id="capability-handoff-matrix">
+                                <div class="flex-between mb-6">
+                                    <h3 class="m-0">原始必要功能 → 目前負責模組 → 承接狀態</h3>
+                                    <span class="badge @(uncoveredCount == 0 ? "success" : "danger")">@(uncoveredCount == 0 ? $"全數 {capRows.Length} 項必要功能已承接" : $"發現 {uncoveredCount} 項功能未承接（阻擋封存）")</span>
+                                </div>
+                                @if (uncoveredCount > 0)
+                                {
+                                    <div class="banner danger mb-10">
+                                        <strong>有 @uncoveredCount 項必要功能尚未由目前採納之有效模組承接</strong>
+                                        <p class="m-0">依規定不得靜默遺漏必要功能；請勾選對應模組或補齊模組設計，未承接前無法正式封存。</p>
+                                    </div>
+                                }
+                                <div class="md-table-wrap">
+                                    <table class="md-table">
+                                        <thead>
+                                            <tr>
+                                                <th>原始必要功能</th>
+                                                <th>目前負責模組</th>
+                                                <th>承接狀態</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            @foreach (var row in capRows)
+                                            {
+                                                <tr>
+                                                    <td><code>@row.cm.CapabilityId</code> <strong>@row.cm.CapabilityName</strong></td>
+                                                    <td>
+                                                        <strong>@(string.IsNullOrWhiteSpace(row.owner) ? "未指派" : row.owner)</strong>
+                                                        @if (row.cm.CollaboratingModules.Length > 0)
+                                                        {
+                                                            <small>（協作：@string.Join("、", row.cm.CollaboratingModules)）</small>
+                                                        }
+                                                    </td>
+                                                    <td><span class="badge @(row.isCovered ? "success" : "danger")">@row.statusText</span></td>
+                                                </tr>
+                                            }
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
                         }
                     }
 
@@ -1416,62 +1441,104 @@
 
                     @if (supersededModules.Count > 0)
                     {
-                        <details class="drawer mt-14">
-                            <summary>歷史已被其他模組承接／取代之模組（共 @supersededModules.Count 項 · 預設收合，不會寫入最終開發設計文件）</summary>
-                            <div class="module-list">
-                                @foreach (var item in supersededModules)
-                                {
-                                    var m = item.Mod;
-                                    var dRec = item.Disp;
-                                    <div class="module-card">
-                                        <div class="module-card-head">
-                                            <label class="check-row plain-check">
-                                                <input type="checkbox" name="selected" value="@m.ProposalId" disabled="@(!Mutable)" />
-                                                <strong>@m.Responsibility</strong>
-                                            </label>
-                                            <span class="badge info">已由其他模組承接</span>
-                                        </div>
-                                        <dl>
-                                            @if (dRec is not null && dRec.TargetModuleNames.Length > 0)
-                                            {
-                                                <div><dt>承接新模組：</dt><dd><strong>@string.Join(" ／ ", dRec.TargetModuleNames)</strong>（@dRec.Action）</dd></div>
-                                            }
-                                            <div><dt>承接理由：</dt><dd>@(dRec?.Reason ?? "已由目前採納之同名新版模組取代。")</dd></div>
-                                            <div><dt>原介面契約：</dt><dd>@m.InterfaceContract</dd></div>
-                                            <div><dt>原職責說明：</dt><dd>@m.ChangeReason</dd></div>
-                                        </dl>
-                                    </div>
-                                }
-                            </div>
-                        </details>
+                        <p class="mt-12 mb-0"><small>備註：先前版本共有 @supersededModules.Count 項歷史模組建議已依介面與契約整併並保存於稽核紀錄中，不會混入正式開發規格書。</small></p>
                     }
                 </section>
 
-                @if (State.PendingItems.Length > 0)
+                @{
+                    var s3AllAiQs = AiReport?.Report.DesignBlueprint?.ClarifyingQuestions ?? [];
+                    var s3PendingAiQs = s3AllAiQs.Where(q => {
+                        var k = "ai:" + q.Id;
+                        return !State.Answers.TryGetValue(k, out var ans) || string.IsNullOrWhiteSpace(ans) || AiReadySpecBuilder.IsUncertainText(ans);
+                    }).ToArray();
+                    var s3PendingQTexts = s3PendingAiQs.Select(q => q.Question).ToHashSet(StringComparer.Ordinal);
+                    var s3OtherPending = State.PendingItems
+                        .Where(p => !s3PendingQTexts.Any(qt => p.StartsWith(qt, StringComparison.Ordinal)))
+                        .Distinct(StringComparer.Ordinal)
+                        .ToArray();
+                    var s3TotalPending = s3PendingAiQs.Length + s3OtherPending.Length;
+                }
+
+                @if (s3TotalPending > 0)
                 {
                     <section class="card" id="step3-pending-items">
                         <div class="card-head">
                             <div>
-                                <span class="step-kicker">僅列出本案真實未決業務項目與待核對附件（已過濾制式無關提問）</span>
-                                <h2>尚待確認事項（@State.PendingItems.Length 項）</h2>
+                                <span class="step-kicker">同一項問題僅顯示一次 · 回答後直接寫入開發規格，不重跑 AI</span>
+                                <h2>尚待確認事項（@s3TotalPending 項）</h2>
+                                <p class="m-0">AI 建議僅供參考，不會自動視為您已確認的答案；請直接選擇或輸入您的決定，未定案項目可先選「尚未確認」。</p>
                             </div>
                         </div>
-                        <ul class="bullet-list mb-0">
-                            @foreach (var pItem in State.PendingItems)
-                            {
-                                <li>@pItem</li>
-                            }
-                        </ul>
+
+                        @foreach (var q in s3PendingAiQs)
+                        {
+                            State.Answers.TryGetValue("ai:" + q.Id, out var prevAns);
+                            <div class="ai-question-card">
+                                <div class="flex-between mb-4">
+                                    <span class="field-label">@q.Question</span>
+                                    <span class="badge @(q.BlocksConfirmation ? "amber" : "info")">@(q.BlocksConfirmation ? "封存前必須確認" : "選填業務確認")</span>
+                                </div>
+                                <div class="ai-question-meta">
+                                    <span><strong>對功能的影響：</strong>@q.WhyNeeded（@(q.BlocksConfirmation ? "屬必要業務決策，確認前不可正式封存" : "屬選填業務對齊項")）</span>
+                                    @if (!string.IsNullOrWhiteSpace(q.AiSuggestedOption))
+                                    {
+                                        <span><strong>AI 參考建議（非已定案）：</strong>@q.AiSuggestedOption</span>
+                                    }
+                                    @if (!string.IsNullOrWhiteSpace(prevAns))
+                                    {
+                                        <span><strong>目前狀態：</strong>@prevAns</span>
+                                    }
+                                </div>
+                                <div class="mt-8 mb-8">
+                                    @foreach (var opt in q.Options)
+                                    {
+                                        <label class="check-row plain-check">
+                                            <input type="radio" name="choice.ai:@q.Id" value="@opt" disabled="@(!Mutable)" />
+                                            <span>@opt</span>
+                                        </label>
+                                    }
+                                    @if (!string.IsNullOrWhiteSpace(q.AiSuggestedOption) && !q.Options.Any(o => string.Equals(o.Trim(), q.AiSuggestedOption.Trim(), StringComparison.OrdinalIgnoreCase)))
+                                    {
+                                        <label class="check-row plain-check">
+                                            <input type="radio" name="choice.ai:@q.Id" value="@q.AiSuggestedOption" disabled="@(!Mutable)" />
+                                            <span><strong>採納 AI 建議（由我確認定案）：</strong>@q.AiSuggestedOption</span>
+                                        </label>
+                                    }
+                                    <label class="check-row plain-check">
+                                        <input type="radio" name="choice.ai:@q.Id" value="尚未確認" disabled="@(!Mutable)" />
+                                        <span>尚未確認（留待後續決定，不視為已定案）</span>
+                                    </label>
+                                </div>
+                                <textarea name="answer.ai:@q.Id" rows="2" disabled="@(!Mutable)" placeholder="其他答案或補充說明（選填；填寫後儲存即生效並寫入規格書）"></textarea>
+                            </div>
+                        }
+
+                        @if (s3OtherPending.Length > 0)
+                        {
+                            <ul class="bullet-list mt-8 mb-8">
+                                @foreach (var pItem in s3OtherPending)
+                                {
+                                    <li>@pItem</li>
+                                }
+                            </ul>
+                        }
+
+                        @if (Mutable && s3PendingAiQs.Length > 0)
+                        {
+                            <div class="flex-row mt-8">
+                                <button type="submit" name="stepAction" value="answer-pending" class="secondary">✓ 儲存確認答案並同步規格（不重跑 AI）</button>
+                            </div>
+                        }
                     </section>
                 }
 
                 <section class="card" id="step3-design-draft">
                     <div class="card-head">
                         <div>
-                            <h2>@(State.AiAnalysisCurrent ? "開發設計初稿（已完整整合 10 項 AI 分析架構，可直接編修）" : "系統整理的設計草稿（本機整理，不含 AI，可自由編修）")</h2>
+                            <h2>@(State.AiAnalysisCurrent ? "開發設計初稿（已完整整合 AI 分析結果，可預覽與直接編修）" : "系統整理的設計草稿（本機整理，不含 AI，可自由編修）")</h2>
                             <p class="m-0">
                                 @(State.AiAnalysisCurrent
-                                    ? "系統已由程式直接組裝既有 AI 分析結果（涵蓋需求範圍、操作流程、系統架構、模組職責、共用介面、依賴關係、輸入輸出、例外處理、驗收條件與待確認事項），無需重跑 AI 即可直接編修。"
+                                    ? "上方提供易讀的 Markdown 渲染預覽，下方保留完整編輯區；重組初稿時將自動保留您既有的人工編修內容，無需重跑 AI。"
                                     : "此草稿僅由本機規則整理（不含 DGX AI 分析），請工程師補充或回步驟 2 執行 DGX AI 分析。")
                             </p>
                         </div>
@@ -1480,9 +1547,14 @@
                             <button type="submit" form="rebuild-ai-draft-form" class="secondary">↻ 依最新 AI 分析重新組裝完整初稿（不重跑 AI）</button>
                         }
                     </div>
-                    <label class="field mb-0">
-                        <textarea name="designText" required rows="18" disabled="@(!Mutable)">@State.DesignText</textarea>
-                    </label>
+                    <h3 class="mt-8 mb-6">易讀格式預覽（Markdown 渲染）</h3>
+                    @((MarkupString)MarkdownPreviewRenderer.ToHtml(State.DesignText))
+                    <details class="drawer mt-12" open>
+                        <summary>✎ 編修設計初稿原始文字（保留完整編輯能力）</summary>
+                        <label class="field mt-10 mb-0">
+                            <textarea name="designText" required rows="20" disabled="@(!Mutable)">@State.DesignText</textarea>
+                        </label>
+                    </details>
                 </section>
             </form>
 
@@ -1585,46 +1657,42 @@
             {
                 var docName = FileProvenance?.FileName ?? "開發設計-v1.md";
                 var verNum = FileProvenance?.VersionNumber ?? 1;
-                <section class="card">
-                    <span class="step-kicker">工程師確認的開發設計版本（v@(verNum)）</span>
+                string? confirmedSpecMd = null;
+                try { confirmedSpecMd = System.Text.Encoding.UTF8.GetString(Work.DesignDocument(View.Project, View.Intake).Content); } catch { }
+                <section class="card" id="confirmed-ai-spec">
+                    <span class="step-kicker">已確認 AI-Ready 開發規格書（v@(verNum) · 下載／複製／後續程式審核完全同源）</span>
                     <div class="banner success">
-                        <strong>設計規格已由工程師確認，現在可以下載完整開發設計文件並開始開發！</strong>
-                        <p>系統已封存不可變設計版本 <code>@docName</code>（版本號 <code>v@(verNum)</code> 僅代表設計修訂版次，<strong>不代表 AI 審核或公司品質核准</strong>）。</p>
+                        <strong>設計規格已由工程師確認，可直接交給 Codex／Claude Code／Gemini CLI 開始開發！</strong>
+                        <p>系統已封存不可變設計基準 <code>@docName</code>（版本號 <code>v@(verNum)</code> 僅代表設計修訂版次，<strong>不代表正式人工品質核准</strong>）。下載、複製與後續程式審核皆使用同一已確認版本基線。</p>
                     </div>
-                    <div class="provenance-grid">
-                        <div class="provenance-card">
-                            <strong>「@docName」完整 10 章節架構</strong>
-                            <p>整合需求摘要、DGX Vision 流程圖判讀（若已執行且未過期）、業務流程簡化、系統架構與資料流、選定模組契約、重用評估、權限安全、開發任務與驗收測試、待確認風險與完整 SHA-256 追溯紀錄。</p>
-                        </div>
-                        <div class="provenance-card @(AiReport?.IsCurrent == true ? "ai-src" : "")">
-                            <strong>DGX AI 分析紀錄狀態</strong>
-                            @if (AiReport is not null && AiReport.IsCurrent)
-                            {
-                                <p>已整合最新 DGX AI 分析（模型：<code>@AiReport.Report.ModelVersion</code>，時間：@AiReport.Report.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm")）並綁定當次輸入快照。</p>
-                            }
-                            else if (AiReport is not null)
-                            {
-                                <p>先前 AI 分析因輸入變更已過期，本版匯出檔未將過期結果視為最新依據。</p>
-                            }
-                            else
-                            {
-                                <p>本案未執行 DGX AI 分析；此文件僅包含工程師輸入與本機整理結果。</p>
-                            }
-                        </div>
-                    </div>
-                    <div class="flex-row mt-16">
-                        <a class="btn secondary" href="/api/work/@View.Project/@View.Intake/design-file">↓ 下載完整開發設計文件（@docName）</a>
+                    <div class="flex-row mt-12 mb-16" style="gap:10px;flex-wrap:wrap;">
+                        <a class="btn ai-btn" href="/api/work/@View.Project/@View.Intake/design-file">↓ 下載 .md 檔（@docName）</a>
+                        @if (!string.IsNullOrWhiteSpace(confirmedSpecMd))
+                        {
+                            <button type="button" class="secondary" data-copy-target="#confirmed-spec-raw">📋 複製完整開發指令</button>
+                        }
                         <form method="post" action="/work-actions/begin-development" class="m-0">
                             <AntiforgeryToken />
                             <ContextFields Case="View" />
-                            <button type="submit">開始開發（完成後進入上傳程式審查） →</button>
+                            <button type="submit">開始開發（完成後上傳程式審查） →</button>
                         </form>
                         <form method="post" action="/work-actions/new-design-version" class="m-0">
                             <AntiforgeryToken />
                             <ContextFields Case="View" />
-                            <button type="submit" class="secondary">修改需求／重跑 AI（建立新設計版本，保留 v@(verNum) 不可變紀錄）</button>
+                            <button type="submit" class="secondary">修改需求／建立新版本（保留 v@(verNum) 不可變紀錄）</button>
                         </form>
                     </div>
+
+                    @if (!string.IsNullOrWhiteSpace(confirmedSpecMd))
+                    {
+                        <h3 class="mt-8 mb-8">AI-Ready 開發規格書預覽（14 章節 Markdown 渲染）</h3>
+                        @((MarkupString)MarkdownPreviewRenderer.ToHtml(confirmedSpecMd))
+                        <textarea id="confirmed-spec-raw" class="sr-only-copy" readonly>@confirmedSpecMd</textarea>
+                        <details class="drawer mt-12">
+                            <summary>檢視完整 Markdown 原始碼（與下載檔案 100% 一致）</summary>
+                            <pre class="mt-8">@confirmedSpecMd</pre>
+                        </details>
+                    }
                 </section>
             }
             else
@@ -1634,7 +1702,7 @@
                     <h2>確認設計規格，匯出完整開發設計文件</h2>
                     <div class="banner info">
                         <strong>開發前不需等待人工審核</strong>
-                        <p>確認後系統將建立不可變設計基準並產出含 10 大章節與完整 SHA-256 來源追溯的 <code>開發設計-vN.md</code>，供開發與後續 AI 程式審查對照。</p>
+                        <p>確認後系統將建立不可變設計基準並產出含 14 章節 AI-Ready 開發規格與完整 SHA-256 來源追溯的 <code>開發設計-vN.md</code>，供開發與後續 AI 程式審查對照。</p>
                     </div>
 
                     @if (AiReport is not null && !AiReport.IsCurrent)
@@ -1649,8 +1717,45 @@
                         var aiOnlineStep4 = Ai.Availability.Available && Ai.Availability.IsRealModel;
                         var step4Qg = QualityGate?.Report.QualityGate;
                         var step4QgCurrent = QualityGate?.IsCurrent == true && step4Qg is not null;
-                        var step4BlockedByGate = !step4QgCurrent || step4Qg!.Verdict is not ("PASS" or "REVIEW_REQUIRED");
+                        var s4Bp = AiReport?.IsCurrent == true ? AiReport.Report.DesignBlueprint : null;
+                        var s4ActiveMods = View.Draft.Proposals.Where(m => State.ProposalIds.Contains(m.ProposalId)).ToArray();
+                        var s4ActiveNames = s4ActiveMods.Select(m => m.Responsibility).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        var s4BlockingQs = (s4Bp?.ClarifyingQuestions ?? [])
+                            .Where(q => q.BlocksConfirmation && (!State.Answers.TryGetValue("ai:" + q.Id, out var a) || AiReadySpecBuilder.IsUncertainText(a)))
+                            .ToArray();
+                        var s4UncoveredCaps = (s4Bp?.CapabilityMappings ?? [])
+                            .Where(cm => !string.Equals(cm.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase)
+                                || string.IsNullOrWhiteSpace(cm.PrimaryModule)
+                                || !s4ActiveNames.Contains(cm.PrimaryModule.Trim()))
+                            .ToArray();
+                        var step4BlockedByPending = s4BlockingQs.Length > 0 || s4UncoveredCaps.Length > 0;
+                        var step4BlockedByGate = !step4QgCurrent || step4Qg!.Verdict is not ("PASS" or "REVIEW_REQUIRED") || step4BlockedByPending;
                         var step4NeedsRiskAck = step4QgCurrent && step4Qg!.Verdict == "REVIEW_REQUIRED";
+                    }
+
+                    @if (s4BlockingQs.Length > 0)
+                    {
+                        <div class="banner danger mt-10">
+                            <strong>尚有 @s4BlockingQs.Length 項關鍵業務決策未確認 — 暫無法正式封存</strong>
+                            <ul class="bullet-list mt-6 mb-0">
+                                @foreach (var bq in s4BlockingQs)
+                                {
+                                    <li>@bq.Question（AI 建議不得冒充已確認答案；請回步驟 3 完成確認）</li>
+                                }
+                            </ul>
+                        </div>
+                    }
+                    @if (s4UncoveredCaps.Length > 0)
+                    {
+                        <div class="banner danger mt-10">
+                            <strong>尚有 @s4UncoveredCaps.Length 項必要功能未由採納模組承接 — 暫無法正式封存</strong>
+                            <ul class="bullet-list mt-6 mb-0">
+                                @foreach (var uc in s4UncoveredCaps)
+                                {
+                                    <li><code>@uc.CapabilityId</code> @uc.CapabilityName（原指派：@(string.IsNullOrWhiteSpace(uc.PrimaryModule) ? "未指派" : uc.PrimaryModule)）</li>
+                                }
+                            </ul>
+                        </div>
                     }
 
                     @if (!step4QgCurrent)
@@ -1735,17 +1840,55 @@
                         </div>
                         <div class="provenance-card">
                             <strong>④ 確認後匯出不可變版本</strong>
-                            <p>產出 10 章節 <code>開發設計-v@(View.Draft.Versions.Count + 1).md</code>；既有已確認舊版永不覆寫。</p>
+                            <p>產出 14 章節 AI-Ready 開發規格書 <code>開發設計-v@(View.Draft.Versions.Count + 1).md</code>；既有已確認舊版永不覆寫。</p>
                         </div>
                     </div>
 
-                    <h3>工程師編修之設計說明預覽</h3>
-                    <pre>@State.DesignText</pre>
+                    @{
+                        var previewAdopted = View.Draft.Proposals.Where(m => State.ProposalIds.Contains(m.ProposalId))
+                            .Select(m => new AdoptedModuleSpec(
+                                m.Responsibility,
+                                m.ProposedClassification == ModuleClassification.SharedCandidate ? "共用候選（尚未晉升正式共用）" : "本案專用（Internal）",
+                                m.InterfaceContract, m.ChangeReason, m.ReusePotential, m.NoSplitRationale)).ToArray();
+                        var previewQas = State.Answers.OrderBy(k => k.Key, StringComparer.Ordinal)
+                            .Select(kv => new ConfirmedQaEntry(
+                                kv.Key,
+                                State.QuestionCatalog.TryGetValue(kv.Key, out var qm) && !string.IsNullOrWhiteSpace(qm.QuestionText) ? qm.QuestionText : kv.Key,
+                                kv.Value,
+                                State.QuestionCatalog.TryGetValue(kv.Key, out var qm2) ? qm2.SourceReference : "",
+                                AiReadySpecBuilder.IsUncertainText(kv.Value))).ToArray();
+                        var previewDocs = State.Documents.Select(d => new SourceDocumentSpec(d.FileName, d.Version, d.Status, d.Tool, d.ToolVersion, d.Digest, "", d.IsSystemGenerated)).ToArray();
+                        var step4PreviewMd = AiReadySpecBuilder.Build(new AiReadySpecInput(
+                            ProjectName: $"開發專案（{View.Project.ToString()[..8]}）",
+                            VersionNumber: View.Draft.Versions.Count + 1,
+                            BaselineKind: "DraftPreview",
+                            VersionId: null, BaselineId: null, DesignDigest: null, ConfirmedBy: null, ConfirmedAt: null,
+                            RawRequirement: View.Draft.Text,
+                            EngineerDesignText: State.DesignText,
+                            ConfirmedDesignScope: State.DesignScope,
+                            ScopeConfirmedAt: State.DesignScopeConfirmedAt,
+                            BoundAiReport: AiReport?.IsCurrent == true ? AiReport.Report : null,
+                            AiArtifactDigest: AiReport?.ArtifactDigest,
+                            AiWasStale: AiReport is not null && !AiReport.IsCurrent,
+                            BoundQgReport: QualityGate?.IsCurrent == true ? QualityGate.Report : null,
+                            QgArtifactDigest: QualityGate?.ArtifactDigest,
+                            QgDecisionNote: State.QualityGateDecisionNote,
+                            AdoptedModules: previewAdopted,
+                            Answers: previewQas,
+                            PendingItems: State.PendingItems,
+                            SourceDocuments: previewDocs));
+                    }
+                    <div class="flex-between mt-16 mb-8">
+                        <h3 class="m-0">最終 AI-Ready 開發規格書預覽（14 章節 Markdown 渲染）</h3>
+                        <button type="button" class="secondary" data-copy-target="#step4-preview-raw">📋 複製完整開發指令</button>
+                    </div>
+                    @((MarkupString)MarkdownPreviewRenderer.ToHtml(step4PreviewMd))
+                    <textarea id="step4-preview-raw" class="sr-only-copy" readonly>@step4PreviewMd</textarea>
 
                     @if (State.PendingItems.Length > 0)
                     {
                         <div class="banner amber mt-16">
-                            <strong>以下待確認事項會隨規格一併保存於第 9 節</strong>
+                            <strong>以下待確認事項會隨規格一併保存於第 13 節</strong>
                             <ul class="bullet-list">
                                 @foreach (var item in State.PendingItems)
                                 {
@@ -1768,7 +1911,7 @@
                             {
                                 <label class="check-row mt-10">
                                     <input type="checkbox" name="acknowledgeRisks" required />
-                                    <span><strong>我已檢視上述 REVIEW_REQUIRED 風險項目</strong>，同意納入第 9 節待確認清單並於開發階段追蹤解決（此非公司獨立品質核准）。</span>
+                                    <span><strong>我已檢視上述 REVIEW_REQUIRED 風險項目</strong>，同意納入第 13 節待確認與整合阻擋清單並於開發階段追蹤解決（此非公司獨立品質核准）。</span>
                                 </label>
                             }
                         </form>

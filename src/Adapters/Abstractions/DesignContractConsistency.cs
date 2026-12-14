@@ -1111,6 +1111,90 @@ public static class DesignContractConsistencyValidator
             }
         }
 
+        // CHECK 1C: Modularity Quality — Independent External Tool Change Boundaries & Anti-Scope-Creep
+        var bpModByName = bp.SuggestedModules
+            .GroupBy(m => m.Name.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var concreteToolPattern = new Regex(@"(?i)\b(iperf3?|chariot|ping|telnet|ssh|snmp|modbus|opcua|gpib|visa|scpi|rs232|serialport|smtpclient|sqlconnection|npgsql|sqliteconnection|selenium|playwright|ffmpeg|curl|powershell)\b", RegexOptions.Compiled);
+
+        foreach (var mod in modules)
+        {
+            bpModByName.TryGetValue(mod.Name.Trim(), out var bpMod);
+            var modResp = bpMod?.Responsibility ?? "";
+            var modExtTech = bpMod?.ExternalTechnology ?? "";
+            var modClass = bpMod?.Classification ?? "Internal";
+
+            var isOrch = mod.ModuleRole.Equals("Orchestrator", StringComparison.OrdinalIgnoreCase)
+                || mod.Name.Contains("Orchestrator", StringComparison.OrdinalIgnoreCase)
+                || mod.Name.Contains("Coordinator", StringComparison.OrdinalIgnoreCase);
+            if (isOrch)
+            {
+                var directTools = concreteToolPattern.Matches($"{mod.Dependencies} {mod.InterfaceContract}")
+                    .Select(mx => mx.Groups[1].Value).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                if (directTools.Length > 0)
+                {
+                    Add("OrchestratorDirectExternalToolCoupling", "DesignContradiction", "High",
+                        $"Module:{mod.Name}",
+                        $"模組清單 {mod.Name}",
+                        $"核心流程編排模組「{mod.Name}」直接相依具體外部工具或底層協定（{string.Join("、", directTools)}），未透過抽象介面隔離，將導致工具更換或測試模擬困難。",
+                        $"改由抽象介面（如 I*Port / I*Runner）注入，將 {string.Join("、", directTools)} 封裝至各自獨立之 Adapter 模組。",
+                        isBlocking: true);
+                }
+            }
+
+            // Detect over-consolidation of multiple distinct external tools into one single adapter without independent implementations
+            var toolMentions = concreteToolPattern.Matches($"{mod.Name} {modResp} {mod.InterfaceContract} {modExtTech}")
+                .Select(mx => mx.Groups[1].Value.ToLowerInvariant() switch { "iperf" => "iperf3", var v => v })
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            if (toolMentions.Length >= 2)
+            {
+                var hasSeparateToolAdapters = toolMentions.All(t =>
+                    modules.Any(other => !other.Name.Equals(mod.Name, StringComparison.OrdinalIgnoreCase) &&
+                        (other.Name.Contains(t, StringComparison.OrdinalIgnoreCase)
+                         || (bpModByName.TryGetValue(other.Name.Trim(), out var oBp) && oBp.ExternalTechnology.Contains(t, StringComparison.OrdinalIgnoreCase)))));
+                if (!hasSeparateToolAdapters)
+                {
+                    Add("OverConsolidatedExternalBoundary", "ModularityRisk", "Medium",
+                        $"Module:{mod.Name}",
+                        $"模組清單 {mod.Name}",
+                        $"單一模組「{mod.Name}」同時綁定多個不同外部工具／協定（{string.Join("、", toolMentions)}），缺乏獨立變更邊界；單一工具升級或參數調整將波及其他工具。",
+                        $"於共用抽象介面下為 {string.Join("、", toolMentions)} 各自保留獨立 Adapter 實作或明確策略邊界，避免過度整併。",
+                        isBlocking: false);
+                }
+            }
+
+            // Anti-Speculative Scope Creep: do not invent unrequested DB, history query, auth, or shared modules without evidence
+            var modText = $"{mod.Name} {modResp}";
+            if (!scopeProfile.RequiresPersistenceOrDb && Regex.IsMatch(modText, @"(?i)\b(Database|DbContext|SqlRepository|HistoryQuery|AuditRepository)\b|資料庫|歷史查詢"))
+            {
+                Add("UnrequestedScopeCreep", "OverEngineering", "Medium",
+                    $"Module:{mod.Name}",
+                    $"模組清單 {mod.Name}",
+                    $"原始需求未要求資料庫或歷史查詢功能，模組「{mod.Name}」疑似無依據自行擴張資料庫／歷史查詢架構。",
+                    $"移除無需求依據之資料庫／歷史查詢模組，或於需求中明文補充持久化需求。",
+                    isBlocking: false);
+            }
+            if (!scopeProfile.RequiresAuthOrRoles && Regex.IsMatch(modText, @"(?i)\b(AuthService|PermissionManager|Rbac|RoleManager|UserAuth)\b|權限管理|帳號管理|角色管理"))
+            {
+                Add("UnrequestedScopeCreep", "OverEngineering", "Medium",
+                    $"Module:{mod.Name}",
+                    $"模組清單 {mod.Name}",
+                    $"原始需求未要求帳號登入或權限管理功能，模組「{mod.Name}」疑似無依據自行擴張權限管理架構。",
+                    $"移除無需求依據之權限／帳號管理模組，避免增加不必要開發複雜度。",
+                    isBlocking: false);
+            }
+            if (scopeProfile.IsMinimalLocalTool && modClass.Equals("SharedCandidate", StringComparison.OrdinalIgnoreCase))
+            {
+                Add("UnrequestedScopeCreep", "OverEngineering", "Low",
+                    $"Module:{mod.Name}",
+                    $"模組清單 {mod.Name}",
+                    $"本案屬精簡單機工具且無跨專案共用需求，模組「{mod.Name}」不應無依據標記為 SharedCandidate。",
+                    $"將「{mod.Name}」改回本案專用（Internal），避免不必要共用抽離。",
+                    isBlocking: false);
+            }
+        }
+
         // ---------------------------------------------------------------------
         // CHECK 2: Canonical Enum Consistency Across CoreDataModels, StateLifecycles, DtoContracts, OperationContracts
         // (Zero silent alias guessing: e.g. User vs Employee or InUse vs CheckedIn MUST match explicitly!)
@@ -2553,6 +2637,135 @@ public static class DesignContractConsistencyValidator
             }
         }
         return set.Take(24).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
+    public sealed record ModuleHandoffCandidate(string Name, string InterfaceContract, string ChangeReason);
+    public sealed record ModuleHandoffMatch(string[] TargetModuleNames, string MatchEvidence, bool HasEvidence);
+
+    private static readonly HashSet<string> GenericModuleTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "module","service","adapter","manager","controller","handler","system","internal","client","helper",
+        "provider","orchestrator","coordinator","workflow","engine","processor","runner","executor","wrapper",
+        "port","interface","contract","shared","common","core","base","impl","default","async","task","result",
+        "data","model","info","item","list","request","response","input","output","config","option","options",
+        "string","void","bool","guid","cancellationtoken","ilogger","iconfiguration","idbconnection","ihttpclientfactory",
+        "模組","系統","管理","服務","介面","流程","功能","資料","處理","執行","控制","相依關係","共用介面",
+        "角色","外部","核心","本案","工具","元件","規格","分析","建議","設計","開發","整合","驗證","檢查","確認"
+    };
+
+    public static ModuleHandoffMatch MatchEvidenceBackedSuccessors(
+        ModuleHandoffCandidate prior,
+        IReadOnlyList<ModuleHandoffCandidate> activeAdopted)
+    {
+        if (activeAdopted.Count == 0)
+            return new([], "目前無已採納之有效模組可供承接。", false);
+
+        // 1. Exact module name match
+        var exact = activeAdopted.FirstOrDefault(a => string.Equals(a.Name.Trim(), prior.Name.Trim(), StringComparison.OrdinalIgnoreCase));
+        if (exact is not null)
+            return new([exact.Name.Trim()], $"由最新版同名模組「{exact.Name.Trim()}」直接取代。", true);
+
+        var priorIfs = ExtractInterfaceIdentifiers($"{prior.ChangeReason} {prior.InterfaceContract} {prior.Name}");
+        var priorMethods = ExtractMethodIdentifiers(prior.InterfaceContract);
+        var priorTokens = ExtractDomainTokens($"{prior.Name} {prior.InterfaceContract} {prior.ChangeReason}");
+
+        var scored = new List<(string Name, int Score, string Evidence)>();
+        foreach (var act in activeAdopted)
+        {
+            var actIfs = ExtractInterfaceIdentifiers($"{act.ChangeReason} {act.InterfaceContract} {act.Name}");
+            var actMethods = ExtractMethodIdentifiers(act.InterfaceContract);
+            var actTokens = ExtractDomainTokens($"{act.Name} {act.InterfaceContract} {act.ChangeReason}");
+
+            var sharedIfs = priorIfs.Intersect(actIfs, StringComparer.OrdinalIgnoreCase).ToArray();
+            var sharedMethods = priorMethods.Intersect(actMethods, StringComparer.OrdinalIgnoreCase).ToArray();
+            var sharedTokens = priorTokens.Intersect(actTokens, StringComparer.OrdinalIgnoreCase).ToArray();
+            var sharedAsciiTokens = sharedTokens.Where(t => t.Length >= 4 && t.All(c => c < 128)).ToArray();
+
+            var score = sharedIfs.Length * 10 + sharedMethods.Length * 6 + sharedAsciiTokens.Length * 4 + sharedTokens.Length * 2;
+            var hasConcreteEvidence = sharedIfs.Length > 0
+                || sharedMethods.Length > 0
+                || sharedTokens.Length >= 2
+                || (sharedAsciiTokens.Length >= 1 && (prior.Name.Contains(sharedAsciiTokens[0], StringComparison.OrdinalIgnoreCase) || act.Name.Contains(sharedAsciiTokens[0], StringComparison.OrdinalIgnoreCase)));
+
+            if (hasConcreteEvidence)
+            {
+                var reasons = new List<string>();
+                if (sharedIfs.Length > 0) reasons.Add($"共用介面 {string.Join("、", sharedIfs.Take(3))}");
+                if (sharedMethods.Length > 0) reasons.Add($"操作契約 {string.Join("、", sharedMethods.Take(3))}");
+                if (sharedTokens.Length > 0) reasons.Add($"功能語意 {string.Join("、", sharedTokens.Take(4))}");
+                scored.Add((act.Name.Trim(), score, string.Join("；", reasons)));
+            }
+        }
+
+        if (scored.Count == 0)
+            return new([], "目前採納之有效模組查無明確介面、操作契約或職責承接證據，不得無證據標示已整併。", false);
+
+        var maxScore = scored.Max(x => x.Score);
+        // Keep only the strongest evidence-backed successor(s) (never blindly dumping all adopted modules!)
+        var threshold = Math.Max(4, maxScore / 2);
+        var winners = scored
+            .Where(x => x.Score >= threshold)
+            .OrderByDescending(x => x.Score)
+            .ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        if (winners.Length == activeAdopted.Count && activeAdopted.Count >= 3 && maxScore < 10)
+            return new([], "比對僅見泛用詞彙重疊且缺乏具體介面／操作契約證據，不得無證據指派全部模組承接。", false);
+
+        var names = winners.Select(x => x.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var evidence = string.Join("｜", winners.Select(w => $"{w.Name}（{w.Evidence}）"));
+        return new(names, $"依具體證據判定承接：{evidence}", true);
+    }
+
+    private static HashSet<string> ExtractInterfaceIdentifiers(string text)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Match m in Regex.Matches(text ?? "", @"\b(I[A-Z][A-Za-z0-9_]{2,})\b"))
+        {
+            var v = m.Groups[1].Value;
+            if (!InfraDependencies.Contains(v)) set.Add(v);
+        }
+        return set;
+    }
+
+    private static HashSet<string> ExtractMethodIdentifiers(string text)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var genericMethods = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { "Execute","ExecuteAsync","Run","RunAsync","Process","ProcessAsync","Handle","HandleAsync","Start","Stop","Init","Get","Set","Create","Update","Delete","Dispose" };
+        foreach (Match m in Regex.Matches(text ?? "", @"\b([A-Z][A-Za-z0-9_]{3,})\s*\("))
+        {
+            var v = m.Groups[1].Value;
+            if (!genericMethods.Contains(v)) set.Add(v);
+        }
+        return set;
+    }
+
+    private static HashSet<string> ExtractDomainTokens(string text)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(text)) return set;
+        foreach (Match m in Regex.Matches(text, @"[A-Z]?[a-z0-9]{3,}|[A-Z]{2,}[0-9]*"))
+        {
+            var tok = m.Value.Trim();
+            if (tok.Length >= 3 && !GenericModuleTokens.Contains(tok))
+                set.Add(tok);
+        }
+        foreach (Match m in Regex.Matches(text, @"[\u4e00-\u9fff]{2,6}"))
+        {
+            var seg = m.Value;
+            if (seg.Length <= 4 && !GenericModuleTokens.Contains(seg))
+                set.Add(seg);
+            else if (seg.Length > 4)
+            {
+                for (var i = 0; i <= seg.Length - 2; i += 2)
+                {
+                    var bi = seg.Substring(i, 2);
+                    if (!GenericModuleTokens.Contains(bi)) set.Add(bi);
+                }
+            }
+        }
+        return set;
     }
 
     private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "...";
