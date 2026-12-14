@@ -55,12 +55,35 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
             }).ToArray();
             saved=saved with{Documents=reconciled};
         }
-        var questions=saved.ReadCompleted?Questions(d.Text,saved.Documents,saved.Answers):[];
+        var questions=(saved.ReadCompleted && !saved.AiAnalysisCurrent)?Questions(d.Text,saved.Documents,saved.Answers):[];
         var documentReady=saved.Documents.All(x=>x.Status=="ReadSuccess" || !string.IsNullOrWhiteSpace(x.HumanSummary)&&x.ConfirmedBy is not null);
-        var pending=Questions(d.Text,saved.Documents,saved.Answers).Select(q=>QuestionLabel(q.Id)+"：尚未提供，待確認。")
-            .Concat(saved.Answers.Where(a=>IsUncertain(a.Value)).Select(a=>(saved.QuestionCatalog.TryGetValue(a.Key,out var qm)&&!string.IsNullOrWhiteSpace(qm.QuestionText)?qm.QuestionText:QuestionLabel(a.Key))+"："+a.Value+"（待確認，不會重複追問）。"))
-            .Concat(saved.Documents.Where(x=>x.Status!="ReadSuccess" && (string.IsNullOrWhiteSpace(x.HumanSummary)||x.ConfirmedBy is null||IsUncertain(x.HumanSummary))).Select(x=>x.FileName+"："+(x.Status=="Uploaded"?"尚未讀取":x.Status=="ReadFailed"?"讀取失敗":(saved.AiAnalysisCurrent && saved.HasVisualFlowchart && IsRasterName(x.FileName)?"已完成 DGX Vision AI 視覺推論（待工程師核對）":"圖片或流程語意未經視覺AI判讀，需人工確認"))+"。"))
-            .ToArray();
+        var pendingList=new List<string>();
+        if(!saved.AiAnalysisCurrent) {
+            pendingList.AddRange(Questions(d.Text,saved.Documents,saved.Answers).Select(q=>QuestionLabel(q.Id)+"：尚未提供，待確認。"));
+        } else if(saved.ActiveAiQuestionIds is {Length:>0}) {
+            foreach(var qid in saved.ActiveAiQuestionIds) {
+                if(saved.Answers.TryGetValue(qid,out var ans) && !string.IsNullOrWhiteSpace(ans)) continue;
+                if(saved.QuestionCatalog.TryGetValue(qid,out var qm) && !string.IsNullOrWhiteSpace(qm.QuestionText)) {
+                    var extra=new List<string>();
+                    if(!string.IsNullOrWhiteSpace(qm.WhyNeeded)) extra.Add("原因："+qm.WhyNeeded);
+                    if(!string.IsNullOrWhiteSpace(qm.AiSuggestedOption)) extra.Add("AI 建議："+qm.AiSuggestedOption);
+                    if(!string.IsNullOrWhiteSpace(qm.ImpactSummary)) extra.Add("影響："+qm.ImpactSummary);
+                    pendingList.Add(extra.Count>0 ? $"{qm.QuestionText}（{string.Join("；",extra)}）" : qm.QuestionText+"（待決定）。");
+                }
+            }
+        }
+        foreach(var a in saved.Answers.Where(a=>IsUncertain(a.Value))) {
+            var qLabel=saved.QuestionCatalog.TryGetValue(a.Key,out var qm)&&!string.IsNullOrWhiteSpace(qm.QuestionText)?qm.QuestionText:QuestionLabel(a.Key);
+            var hint=saved.QuestionCatalog.TryGetValue(a.Key,out var qm2)&&!string.IsNullOrWhiteSpace(qm2.AiSuggestedOption)?$"；AI 建議：{qm2.AiSuggestedOption}":"";
+            pendingList.Add($"{qLabel}：{a.Value}（待確認，不會重複追問{hint}）。");
+        }
+        foreach(var x in saved.Documents.Where(x=>!x.IsSystemGenerated && x.Status!="ReadSuccess" && (string.IsNullOrWhiteSpace(x.HumanSummary)||x.ConfirmedBy is null||IsUncertain(x.HumanSummary)))) {
+            if(saved.AiAnalysisCurrent && saved.HasVisualFlowchart && IsRasterName(x.FileName))
+                continue;
+            var msg=x.Status=="Uploaded"?"尚未讀取":x.Status=="ReadFailed"?"讀取失敗":"圖片或流程語意尚未經視覺 AI 判讀，需人工補充確認";
+            pendingList.Add($"{x.FileName}：{msg}。");
+        }
+        var pending=pendingList.Distinct(StringComparer.Ordinal).ToArray();
         var blockers=(!saved.ReadCompleted?new[]{"尚未完成文件讀取；可先看初稿，正式送審前需讀取並核對結果。"}:Array.Empty<string>()).Concat(pending).ToArray();
         var actualDigest=ProposalDigest(d,saved.ProposalIds);
         var complete=saved.ReadCompleted && documentReady && blockers.Length==0 && saved.ProposalIds.Length>0 && actualDigest==saved.ProposalDigest && saved.DesignText.Length>=30;
@@ -114,7 +137,8 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                     foreach(var m in seedList) {
                         var existing=d.Proposals.FirstOrDefault(x=>
                             string.Equals(x.Responsibility,m.Responsibility,StringComparison.Ordinal)
-                            && string.Equals(x.InterfaceContract,m.InterfaceContract,StringComparison.Ordinal));
+                            && string.Equals(x.InterfaceContract,m.InterfaceContract,StringComparison.Ordinal)
+                            && string.Equals(x.ChangeReason,m.ChangeReason,StringComparison.Ordinal));
                         if(existing is not null) {
                             selectedList.Add(existing.ProposalId);
                         } else {
@@ -134,18 +158,8 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                 d=drafts.Read(s,p,i);
                 var aiCatalog=MergeQuestionCatalog(state.QuestionCatalog,edit.QuestionCatalogUpdates);
                 var nowUtc=DateTimeOffset.UtcNow;
-                var aiAdoptedNames=d.Proposals.Where(x=>aiIds.Contains(x.ProposalId)).Select(x=>x.Responsibility).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                var aiDispUpdates=new List<ModuleDispositionRecord>();
-                foreach(var prop in d.Proposals.Where(x=>aiIds.Contains(x.ProposalId)))
-                    aiDispUpdates.Add(new(prop.ProposalId,prop.Responsibility,"Adopted","AiSuggested",[],"由本次 DGX AI 分析建議並採納",nowUtc));
-                foreach(var prevId in state.ProposalIds.Where(id=>!aiIds.Contains(id))) {
-                    var prev=d.Proposals.FirstOrDefault(x=>x.ProposalId==prevId);
-                    if(prev is null) continue;
-                    if(aiAdoptedNames.Contains(prev.Responsibility))
-                        aiDispUpdates.Add(new(prev.ProposalId,prev.Responsibility,"Superseded","Replaced",[prev.Responsibility],"由本次 DGX AI 建議之同名新版模組取代",nowUtc));
-                    else
-                        aiDispUpdates.Add(new(prev.ProposalId,prev.Responsibility,"CandidatePending","PendingReview",[],"新版 AI 模組建議未涵蓋此原模組，且尚無明確合併／拆分承接對應；保留於畫面「候選待決」供工程師決定恢復勾選或明確拒絕",nowUtc));
-                }
+                var (reconciledAiIds,aiDispUpdates)=ReconcileAdoptedAndPriorProposals(d,aiIds,state.ProposalIds,state.ModuleDispositions,[],"由本次 DGX AI 分析建議並採納",nowUtc,isFreshAiRun:seedList.Length>0);
+                aiIds=reconciledAiIds;
                 var aiMergedDisp=MergeDispositions(state.ModuleDispositions,aiDispUpdates);
                 var aiOrigSnap=seedList.Length>0 ? seedList.Select(x=>x.Responsibility).Distinct(StringComparer.OrdinalIgnoreCase).ToArray() : state.OriginalAiModuleSnapshot;
                 state=state with{
@@ -164,7 +178,8 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                     QuestionCatalog=aiCatalog,
                     QualityGateCurrent=false,
                     ModuleDispositions=aiMergedDisp,
-                    OriginalAiModuleSnapshot=aiOrigSnap
+                    OriginalAiModuleSnapshot=aiOrigSnap,
+                    ActiveAiQuestionIds=edit.ActiveAiQuestionIdsUpdate ?? state.ActiveAiQuestionIds
                 };break;
             case "record-quality-gate":
                 state=state with{
@@ -181,7 +196,8 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                 foreach(var m in normList) {
                     var existing=d.Proposals.FirstOrDefault(x=>
                         string.Equals(x.Responsibility,m.Responsibility,StringComparison.Ordinal)
-                        && string.Equals(x.InterfaceContract,m.InterfaceContract,StringComparison.Ordinal));
+                        && string.Equals(x.InterfaceContract,m.InterfaceContract,StringComparison.Ordinal)
+                        && string.Equals(x.ChangeReason,m.ChangeReason,StringComparison.Ordinal));
                     if(existing is not null) {
                         normIds.Add(existing.ProposalId);
                     } else {
@@ -206,15 +222,9 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                         }
                     }
                 }
-                var handledIds=consDispUpdates.Select(x=>x.ProposalId).ToHashSet();
-                foreach(var prop in d.Proposals.Where(x=>finalNormIds.Contains(x.ProposalId)))
-                    consDispUpdates.Add(new(prop.ProposalId,prop.Responsibility,"Adopted","Kept",[],"採納 AI 模組化正規化方案納入本版有效模組",consNow));
-                foreach(var prevId in state.ProposalIds.Where(id=>!finalNormIds.Contains(id) && !handledIds.Contains(id))) {
-                    var prev=d.Proposals.FirstOrDefault(x=>x.ProposalId==prevId);
-                    if(prev is null) continue;
-                    consDispUpdates.Add(new(prev.ProposalId,prev.Responsibility,"CandidatePending","PendingReview",[],"AI 正規化方案未明確列出此原模組的功能承接對應；保留為「候選待決」直接顯示供工程師確認恢復或拒絕",consNow));
-                }
-                var consMergedDisp=MergeDispositions(state.ModuleDispositions,consDispUpdates);
+                var (reconciledNormIds,reconciledConsDisps)=ReconcileAdoptedAndPriorProposals(d,finalNormIds,state.ProposalIds,state.ModuleDispositions,consDispUpdates,"採納 AI 模組化正規化方案納入本版有效模組",consNow,isFreshAiRun:false);
+                finalNormIds=reconciledNormIds;
+                var consMergedDisp=MergeDispositions(state.ModuleDispositions,reconciledConsDisps);
                 var consOrigSnap=edit.OriginalAiModuleSnapshotUpdate is {Length:>0} ? edit.OriginalAiModuleSnapshotUpdate : (state.OriginalAiModuleSnapshot.Length>0 ? state.OriginalAiModuleSnapshot : d.Proposals.Where(x=>state.ProposalIds.Contains(x.ProposalId)).Select(x=>x.Responsibility).Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
                 state=state with{
                     ProposalIds=finalNormIds,
@@ -337,6 +347,151 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
         foreach(var item in updates) map[item.ProposalId]=item;
         return map.Values.OrderBy(x=>x.ModuleName,StringComparer.Ordinal).ThenBy(x=>x.ProposalId).ToArray();
     }
+    private static readonly HashSet<string> StandardInfraInterfaces=new(StringComparer.OrdinalIgnoreCase){
+        "ILogger","IConfiguration","IDbConnection","IHttpClientFactory","IOptions","IMemoryCache","IClock","ITimeProvider","IServiceProvider","IServiceScopeFactory","IAsyncDisposable","IDisposable"
+    };
+
+    private static HashSet<string> ExtractDeclaredInterfaceDeps(ModuleProposalSummary prop)
+    {
+        var result=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var cr=prop.ChangeReason ?? "";
+        var m=Regex.Match(cr,@"相依關係[：:]([^｜\r\n]+)");
+        var depSegment=m.Success ? m.Groups[1].Value : "";
+        foreach(Match tok in Regex.Matches(depSegment,@"\b(I[A-Z][A-Za-z0-9_]{2,})\b"))
+        {
+            var name=tok.Groups[1].Value;
+            if(!StandardInfraInterfaces.Contains(name)) result.Add(name);
+        }
+        return result;
+    }
+
+    private static HashSet<string> ExtractImplementedInterfaces(ModuleProposalSummary prop)
+    {
+        var result=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var cr=prop.ChangeReason ?? "";
+        var sm=Regex.Match(cr,@"共用介面[：:]([^｜\r\n]+)");
+        if(sm.Success)
+        {
+            foreach(Match tok in Regex.Matches(sm.Groups[1].Value,@"\b(I[A-Z][A-Za-z0-9_]{2,})\b"))
+                result.Add(tok.Groups[1].Value);
+        }
+        foreach(Match tok in Regex.Matches(prop.InterfaceContract ?? "",@"\b(I[A-Z][A-Za-z0-9_]{2,})\b"))
+            result.Add(tok.Groups[1].Value);
+        if(prop.Responsibility.StartsWith('I') && prop.Responsibility.Length>=3 && char.IsUpper(prop.Responsibility[1]))
+            result.Add(prop.Responsibility.Trim());
+        return result;
+    }
+
+    private static (Guid[] AdoptedIds,List<ModuleDispositionRecord> Dispositions) ReconcileAdoptedAndPriorProposals(
+        IntakeDetails d,
+        Guid[] initialAdoptedIds,
+        Guid[] priorSelectedIds,
+        ModuleDispositionRecord[] existingDispositions,
+        List<ModuleDispositionRecord> prebuiltDispositions,
+        string adoptReason,
+        DateTimeOffset nowUtc,
+        bool isFreshAiRun)
+    {
+        var adoptedSet=new HashSet<Guid>(initialAdoptedIds);
+        var adoptedList=new List<Guid>(initialAdoptedIds.Distinct());
+        var rescuedReasons=new Dictionary<Guid,string>();
+
+        // 1. Dependency rescue loop: if any adopted module depends on an I* interface that NO adopted module implements,
+        //    automatically adopt the most recent matching implementer proposal so zero dangling dependencies remain!
+        var maxIter=Math.Max(1,d.Proposals.Count);
+        for(var iter=0;iter<maxIter;iter++)
+        {
+            var adoptedProps=d.Proposals.Where(x=>adoptedSet.Contains(x.ProposalId)).ToArray();
+            var requiredIfs=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var implementedIfs=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach(var ap in adoptedProps)
+            {
+                foreach(var dep in ExtractDeclaredInterfaceDeps(ap)) requiredIfs.Add(dep);
+                foreach(var imp in ExtractImplementedInterfaces(ap)) implementedIfs.Add(imp);
+            }
+            var dangling=requiredIfs.Where(r=>!implementedIfs.Contains(r)).ToArray();
+            if(dangling.Length==0) break;
+
+            var rescuedAny=false;
+            foreach(var reqIf in dangling)
+            {
+                var candidate=d.Proposals.Reverse().FirstOrDefault(x=>!adoptedSet.Contains(x.ProposalId) && ExtractImplementedInterfaces(x).Contains(reqIf));
+                if(candidate is not null)
+                {
+                    adoptedSet.Add(candidate.ProposalId);
+                    adoptedList.Add(candidate.ProposalId);
+                    rescuedReasons[candidate.ProposalId]=$"因已採納模組相依於「{reqIf}」，系統自動納入此必要實作模組以維持依賴一致";
+                    rescuedAny=true;
+                }
+            }
+            if(!rescuedAny) break;
+        }
+
+        var finalIds=adoptedList.Distinct().ToArray();
+        var finalAdoptedProps=d.Proposals.Where(x=>adoptedSet.Contains(x.ProposalId)).ToArray();
+        var adoptedNames=finalAdoptedProps.Select(x=>x.Responsibility).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var adoptedNamesList=finalAdoptedProps.Select(x=>x.Responsibility).Distinct(StringComparer.OrdinalIgnoreCase).Take(4).ToArray();
+        var priorDispMap=existingDispositions.ToDictionary(x=>x.ProposalId);
+
+        var disps=new List<ModuleDispositionRecord>();
+        var explicitlyHandled=new HashSet<Guid>();
+        foreach(var pre in prebuiltDispositions)
+        {
+            if(adoptedSet.Contains(pre.ProposalId)) continue;
+            disps.Add(pre);
+            explicitlyHandled.Add(pre.ProposalId);
+        }
+
+        foreach(var prop in finalAdoptedProps)
+        {
+            var reason=rescuedReasons.TryGetValue(prop.ProposalId,out var rr) ? rr : adoptReason;
+            var action=rescuedReasons.ContainsKey(prop.ProposalId) ? "DependencyRequired" : (isFreshAiRun ? "AiSuggested" : "Kept");
+            disps.Add(new(prop.ProposalId,prop.Responsibility,"Adopted",action,[],reason,nowUtc));
+        }
+
+        var nonAdoptedIds=priorSelectedIds.Concat(existingDispositions.Select(x=>x.ProposalId)).Concat(d.Proposals.Select(x=>x.ProposalId))
+            .Where(id=>!adoptedSet.Contains(id) && !explicitlyHandled.Contains(id))
+            .Distinct()
+            .ToArray();
+
+        foreach(var prevId in nonAdoptedIds)
+        {
+            var prev=d.Proposals.FirstOrDefault(x=>x.ProposalId==prevId);
+            if(prev is null) continue;
+            priorDispMap.TryGetValue(prevId,out var oldDisp);
+
+            if(adoptedNames.Contains(prev.Responsibility))
+            {
+                disps.Add(new(prev.ProposalId,prev.Responsibility,"Superseded","Replaced",[prev.Responsibility],"由最新版同名模組取代（保留歷史紀錄）",nowUtc));
+                continue;
+            }
+            if(oldDisp?.Status=="Rejected")
+            {
+                disps.Add(oldDisp);
+                continue;
+            }
+            if(oldDisp?.Status=="Superseded")
+            {
+                disps.Add(oldDisp);
+                continue;
+            }
+
+            var wasAiGenerated=oldDisp is null
+                || oldDisp.Action is "AiSuggested" or "Kept" or "PendingReview"
+                || (prev.ChangeReason?.Contains("相依關係：",StringComparison.Ordinal) == true);
+            if(isFreshAiRun && wasAiGenerated)
+            {
+                disps.Add(new(prev.ProposalId,prev.Responsibility,"Superseded","Consolidated",adoptedNamesList,"已由最新一輪 AI 架構分析之完整模組清單整併取代（無殘留依賴；移入歷史建議區，仍可手動展開恢復）",nowUtc));
+            }
+            else
+            {
+                disps.Add(new(prev.ProposalId,prev.Responsibility,"CandidatePending","PendingReview",[],"新版模組建議未明確涵蓋此原模組；保留為候選待決供確認或恢復",nowUtc));
+            }
+        }
+
+        return (finalIds,disps);
+    }
+
     private static Dictionary<string,SavedQuestionMetadata> MergeQuestionCatalog(Dictionary<string,SavedQuestionMetadata>? existing,Dictionary<string,SavedQuestionMetadata>? updates) {
         var merged=existing is null ? new Dictionary<string,SavedQuestionMetadata>(StringComparer.Ordinal) : new Dictionary<string,SavedQuestionMetadata>(existing,StringComparer.Ordinal);
         if(updates is not null) {

@@ -5,7 +5,7 @@ public sealed record PreparationDocument(Guid Id,string FileName,int Version,str
 {
     public bool IsSystemGenerated {get;init;}
 }
-public sealed record SavedQuestionMetadata(string QuestionText,string WhyNeeded,string SourceReference,string? AskedByModel=null);
+public sealed record SavedQuestionMetadata(string QuestionText,string WhyNeeded,string SourceReference,string? AskedByModel=null,string? AiSuggestedOption=null,string? ImpactSummary=null);
 public sealed record PreparationQuestion(string Id,string Prompt,string Reason,string Answer);
 public sealed record ProposedModuleInput(string Responsibility,string InterfaceContract,string ChangeReason,string ReusePotential,string NoSplitRationale,string Classification);
 public sealed record ModuleDispositionRecord(Guid ProposalId,string ModuleName,string Status,string Action,string[] TargetModuleNames,string Reason,DateTimeOffset UpdatedAt);
@@ -35,6 +35,7 @@ public sealed record PreparationState(string SchemaVersion,string InputDigest,Da
     public string? DesignScope {get;init;}
     public string? DesignScopeConfirmedBy {get;init;}
     public DateTimeOffset? DesignScopeConfirmedAt {get;init;}
+    public string[] ActiveAiQuestionIds {get;init;}=[];
 }
 public sealed record PreparationEdit(string Action,Dictionary<string,string>? Answers=null,Dictionary<string,string>? DocumentNotes=null,string? DesignText=null,Guid[]? ProposalIds=null,bool Confirm=false,int? Step=null,string[]? ReviewedDocuments=null)
 {
@@ -58,6 +59,7 @@ public sealed record PreparationEdit(string Action,Dictionary<string,string>? An
     public ModuleDispositionRecord[]? ModuleDispositionUpdates {get;init;}
     public string[]? OriginalAiModuleSnapshotUpdate {get;init;}
     public string? DesignScope {get;init;}
+    public string[]? ActiveAiQuestionIdsUpdate {get;init;}
 }
 public interface IDesignPreparation
 {

@@ -1066,6 +1066,51 @@ public static class DesignContractConsistencyValidator
             }
         }
 
+        // CHECK 1B: Dangling Interface Dependency — any I* interface/port referenced by an active module MUST have an active implementer!
+        var activeImplementedInterfaces = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var m in modules)
+        {
+            if (!string.IsNullOrWhiteSpace(m.SharedInterface))
+            {
+                foreach (var tok in ParseDependencyTokens(m.SharedInterface))
+                    activeImplementedInterfaces.Add(tok);
+            }
+            foreach (Match im in Regex.Matches(m.InterfaceContract ?? "", @"\b(I[A-Z][A-Za-z0-9_]{2,})\b"))
+                activeImplementedInterfaces.Add(im.Groups[1].Value);
+            if (m.Name.StartsWith('I') && m.Name.Length >= 3 && char.IsUpper(m.Name[1]))
+                activeImplementedInterfaces.Add(m.Name.Trim());
+        }
+        foreach (var si in bp.SharedInterfaces)
+        {
+            if (string.IsNullOrWhiteSpace(si.InterfaceName)) continue;
+            var hasActiveAdapter = si.ConcreteAdapters.Any(a =>
+                !string.IsNullOrWhiteSpace(a) && moduleNames.Contains(a.Trim()));
+            if (hasActiveAdapter)
+                activeImplementedInterfaces.Add(si.InterfaceName.Trim());
+        }
+        var reportedDangling = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var mod in modules)
+        {
+            foreach (var dep in ParseDependencyTokens(mod.Dependencies))
+            {
+                if (!(dep.StartsWith('I') && dep.Length >= 3 && char.IsUpper(dep[1]))) continue;
+                if (InfraDependencies.Contains(dep) || moduleNames.Contains(dep)) continue;
+                var isDeclaredPortOrIf = sharedIfNames.Contains(dep)
+                    || dep.EndsWith("Port", StringComparison.OrdinalIgnoreCase)
+                    || dep.EndsWith("Adapter", StringComparison.OrdinalIgnoreCase);
+                if (!isDeclaredPortOrIf) continue;
+                if (activeImplementedInterfaces.Contains(dep)) continue;
+                var key = $"{mod.Name}->{dep}";
+                if (!reportedDangling.Add(key)) continue;
+                Add("MissingInterfaceImplementer", "DesignContradiction", "High",
+                    $"Module:{mod.Name} -> {dep}",
+                    $"模組清單 {mod.Name}.Dependencies",
+                    $"模組「{mod.Name}」相依於介面「{dep}」，但目前採納的有效模組清單中沒有任何實作該介面的模組（對應實作可能被移出或留在歷史／候選區，導致依賴斷裂）。",
+                    $"採納實作「{dep}」的對應模組，或將「{mod.Name}」的相依介面更新為目前採納模組所實作的介面。",
+                    isBlocking: true);
+            }
+        }
+
         // ---------------------------------------------------------------------
         // CHECK 2: Canonical Enum Consistency Across CoreDataModels, StateLifecycles, DtoContracts, OperationContracts
         // (Zero silent alias guessing: e.g. User vs Employee or InUse vs CheckedIn MUST match explicitly!)

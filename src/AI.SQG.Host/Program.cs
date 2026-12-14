@@ -345,6 +345,15 @@ app.MapPost("/work-actions/{operation}",async(string operation,HttpContext c,Dev
                 ReplaceProposalId=Guid.TryParse(V("replaceId"),out var repId)?repId:null,
                 ReplacementModule=stepAct=="replace-proposal"?new ProposedModuleInput(V("responsibility"),V("contract"),V("reason"),V("reuse"),V("noSplit"),V("classification")):null
             };
+            if(stepAct=="save" && target==4)
+            {
+                c.Items["AiActionFailed"]=true;
+                var (_,_,advNotice)=await gate.SaveStep3AndAdvanceAsync(p,i,expected,prepEdit,c.RequestAborted);
+                c.Items.Remove("AiActionFailed");
+                if(!string.IsNullOrWhiteSpace(advNotice))
+                    redirect=$"/work/{p}/{i}?notice="+Uri.EscapeDataString(advNotice);
+                break;
+            }
             if(stepAct=="draft" && !prepEdit.AllowLocalFallback) c.Items["AiActionFailed"]=true;
             await gate.PrepareStepAsync(p,i,expected,prepEdit,c.RequestAborted);
             c.Items.Remove("AiActionFailed");break;
@@ -369,6 +378,10 @@ app.MapPost("/work-actions/{operation}",async(string operation,HttpContext c,Dev
             c.Items.Remove("AiActionFailed");break;
         case "adopt-consolidation":
             gate.AdoptQualityGateConsolidation(p,i,expected);break;
+        case "rebuild-ai-draft":
+            gate.RebuildAiDraft(p,i,expected);
+            redirect=$"/work/{p}/{i}?notice="+Uri.EscapeDataString("已依最新 AI 分析結果重新組裝 10 章節開發設計初稿並核對模組依賴（未重跑 AI）。");
+            break;
         case "ai-code-review":await work.RunAiCodeReviewAsync(p,i,Guid.Parse(V("run")),c.RequestAborted);redirect=$"/work/{p}/{i}/report";break;
         case "module":gate.Propose(p,i,expected,V("responsibility"),V("contract"),V("reason"),V("reuse"),V("noSplit"),V("classification"));break;
         case "submit-design":work.SubmitDesign(p,i,expected);break;

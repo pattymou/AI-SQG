@@ -654,7 +654,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         return new AiAnalysisSnapshot(report,artifact.Location.ObjectKey,artifact.Digest,true);
     }
 
-    private void ApplyAiReportToPreparation(IDataSession s,Guid p,Guid i,AiAnalysisReport report,string artifactKey)
+    private void ApplyAiReportToPreparation(IDataSession s,Guid p,Guid i,AiAnalysisReport report,string artifactKey,string? overrideDraftText=null)
     {
         var bp=report.DesignBlueprint;
         var seedModules=bp?.SuggestedModules is {Length:>0}
@@ -667,12 +667,27 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
                 m.Classification)).ToArray()
             : BuildFallbackModulesFromObservations(report);
 
+        var curPrep=preparation.Read(s,p,i);
         var qUpdates=new Dictionary<string,SavedQuestionMetadata>(StringComparer.Ordinal);
+        var activeQIds=new List<string>();
         if(bp?.ClarifyingQuestions is {Length:>0})
+        {
             foreach(var q in bp.ClarifyingQuestions)
-                qUpdates["ai:"+q.Id]=new SavedQuestionMetadata(q.Question,q.WhyNeeded,q.SourceReference,report.ModelVersion);
+            {
+                var qKey="ai:"+q.Id;
+                var impact=q.BlocksConfirmation
+                    ? "關鍵業務決策，確認前將影響核心實作與封存判定"
+                    : "一般業務確認項，不影響核心架構但建議於開發前對齊";
+                qUpdates[qKey]=new SavedQuestionMetadata(q.Question,q.WhyNeeded,q.SourceReference,report.ModelVersion,q.AiSuggestedOption,impact);
+                activeQIds.Add(qKey);
+            }
+        }
 
-        var draftText=BuildEditableDesignDraft(report);
+        var hasRasterDoc=curPrep.Documents.Any(d=>!d.IsSystemGenerated && Path.GetExtension(d.FileName).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg");
+        var hasVisual=(bp?.Flowchart.HasVisualInput ?? false)
+            || (hasRasterDoc && (bp?.Flowchart.Nodes.Length > 0 || bp?.Flowchart.ExecutionSequence.Length > 0));
+
+        var draftText=overrideDraftText ?? BuildEditableDesignDraft(report,curPrep);
         preparation.Edit(s,p,i,new PreparationEdit("apply-ai-draft",DesignText:draftText){
             SeedModules=seedModules,
             AiProvider=report.Provider,
@@ -680,9 +695,10 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             AiInputDigest=report.InputDigest,
             AiArtifactKey=artifactKey,
             AiAnalysisCurrent=true,
-            HasVisualFlowchart=bp?.Flowchart.HasVisualInput ?? false,
-            FlowchartVisualStatus=bp?.Flowchart.VisualStatus ?? "Analyzed",
-            QuestionCatalogUpdates=qUpdates
+            HasVisualFlowchart=hasVisual,
+            FlowchartVisualStatus=hasVisual ? (string.IsNullOrWhiteSpace(bp?.Flowchart.VisualStatus) ? "Analyzed" : bp!.Flowchart.VisualStatus) : (bp?.Flowchart.VisualStatus ?? "NotApplicable"),
+            QuestionCatalogUpdates=qUpdates,
+            ActiveAiQuestionIdsUpdate=activeQIds.ToArray()
         });
     }
 
@@ -709,7 +725,10 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         return items.Length>0 ? items : [new ProposedModuleInput("核心功能模組","依需求定義輸入輸出","依 DGX AI 分析結果建立","待人工評估","保持單一職責","Internal")];
     }
 
-    private static string BuildEditableDesignDraft(AiAnalysisReport report)
+    public static string BuildEditableDesignDraft(AiAnalysisReport report,PreparationState? prep=null)=>
+        DesignMaturityGateEvaluator.BuildEditableDesignDraft(report,prep?.DesignScope,prep?.Answers);
+
+    private static string BuildLegacyShortDraft(AiAnalysisReport report)
     {
         var sb=new StringBuilder();
         var bp=report.DesignBlueprint;
@@ -723,14 +742,87 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
                 sb.AppendLine("【架構與邊界補充】" + bp.ReuseAndModularityAssessment.Trim());
             }
         }
-        else
+        return sb.ToString().Trim();
+    }
+
+    public PreparationState RebuildAiDraft(Guid p,Guid i,long expected)
+    {
+        authorization.Require(actor,WorkspaceAction.AuthorDraft);
+        using var s=sessions.Open(actor.Subject);
+        var c=Mutable(s,p,i,expected);
+        var aiRows=s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),RealDesignAiAuthor);
+        var latest=aiRows.Select(r=>{
+            var key=r[0]!;var dig=r[1]!;
+            return (Key:key,Report:JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(key,dig))!);
+        }).OrderByDescending(x=>x.Report.CapturedAt).FirstOrDefault();
+        if(latest.Report is null)
+            throw new ArgumentException("此案件尚未有可重組的 DGX AI 分析結果，請先於步驟 2 執行 DGX AI 分析。");
+
+        var prevPrep=preparation.Read(s,p,i);
+        var prevText=(prevPrep.DesignText ?? "").Trim();
+        var legacyShort=BuildLegacyShortDraft(latest.Report);
+        var rebuilt=BuildEditableDesignDraft(latest.Report,prevPrep);
+        const string manualMarker="## 附錄：先前人工編修保留內容";
+        string? mergedOverride=null;
+        if(!string.IsNullOrWhiteSpace(prevText)
+            && !string.Equals(prevText,legacyShort,StringComparison.Ordinal)
+            && !string.Equals(prevText,rebuilt.Trim(),StringComparison.Ordinal)
+            && !prevText.StartsWith("DGX AI（",StringComparison.Ordinal)
+            && !prevText.Contains(manualMarker,StringComparison.Ordinal))
         {
-            sb.AppendLine($"DGX AI（{report.ModelVersion}）分析重點：");
-            foreach(var o in report.Observations)
-                sb.AppendLine($"- {o.Topic}（{o.Certainty}）：{o.Conclusion}｜建議：{o.Improvement}");
+            var combined=rebuilt.TrimEnd()+"\n\n"+manualMarker+"\n"+prevText;
+            mergedOverride=combined.Length>48000 ? combined[..48000] : combined;
         }
-        var text=sb.ToString().Trim();
-        return text.Length>=30 ? text : $"DGX AI（{report.ModelVersion}）已完成分析，請工程師於此補充系統架構、資料流與實作決策後確認。";
+
+        ApplyAiReportToPreparation(s,p,i,latest.Report,latest.Key,mergedOverride);
+        s.Query("UPDATE reviews.review_case SET wizard_step=3,row_version=row_version+1 WHERE project_id=$1::uuid AND id=$2::uuid",p.ToString(),c[0]);
+        Event(s,p,i,"DesignDraftRebuiltFromAi",Contract.Hash(latest.Report.InputDigest));
+        s.Commit();
+        return Preparation(p,i);
+    }
+
+    public async Task<(PreparationState State,int TargetStep,string? Notice)> SaveStep3AndAdvanceAsync(Guid p,Guid i,long expected,PreparationEdit edit,CancellationToken ct)
+    {
+        // Step 1: Persist engineer edits cleanly on Step 3 first (0 AI calls!)
+        var savedState=PrepareStep(p,i,expected,edit with{Step=3});
+
+        // Step 2: Check existing Quality Gate snapshot — REUSE if still current (0 DGX calls!)
+        var existingQg=ReadDesignQualityGate(p,i);
+        if(existingQg is {IsCurrent:true})
+        {
+            if(string.Equals(existingQg.Report.QualityGate?.Verdict,"NEEDS_REVISION",StringComparison.OrdinalIgnoreCase))
+                return (savedState,3,"開發設計完整性檢查發現必須修正的問題，請依下方提示修正後再進入下一步。");
+            if(existingQg.Report.QualityGate?.Verdict is "PASS" or "REVIEW_REQUIRED")
+            {
+                var latestCase=Read(p,i);
+                var advanced=PrepareStep(p,i,latestCase.RowVersion,new PreparationEdit("navigate",Step:4));
+                return (advanced,4,null);
+            }
+        }
+
+        // Step 3: Fail-Closed checks before auto-running Quality Gate
+        if(!DesignMaturityGateEvaluator.IsExplicitScope(savedState.DesignScope))
+            return (savedState,3,"請先確認本版開發範圍（可點擊「採用 AI 建議」一鍵套用），系統將自動執行開發設計完整性檢查。");
+
+        if(!ai.Availability.Available || !ai.Availability.IsRealModel)
+            return (savedState,3,"目前 DGX AI 離線且無符合目前設計的有效完整性檢查報告；依 Fail-Closed 原則無法略過檢查。");
+
+        // Step 4: Auto-run required Quality Gate (1 call, reusing confirmed scope)
+        var newQg=await RunDesignQualityGateAsync(p,i,ct,savedState.DesignScope);
+        if(string.Equals(newQg.Report.QualityGate?.Verdict,"NEEDS_REVISION",StringComparison.OrdinalIgnoreCase))
+            return (Preparation(p,i),3,"已完成開發設計完整性檢查：發現必須修正的問題，請依下方提示修正後再進入下一步。");
+
+        if(newQg.Report.QualityGate?.Verdict is "PASS" or "REVIEW_REQUIRED")
+        {
+            var latestCase=Read(p,i);
+            var advanced=PrepareStep(p,i,latestCase.RowVersion,new PreparationEdit("navigate",Step:4));
+            var msg=newQg.Report.QualityGate?.Verdict=="PASS"
+                ? "開發設計完整性檢查已通過，請確認設計並下載開發文件。"
+                : "已完成開發設計完整性檢查（存在可接受之待確認風險），請於步驟 4 檢視並勾選確認。";
+            return (advanced,4,msg);
+        }
+
+        return (Preparation(p,i),3,"開發設計完整性檢查結果無效，已依 Fail-Closed 阻擋進入封存。");
     }
 
     public Guid Attach(Guid p,Guid i,long expected,string kind,string extension,byte[] bytes,Guid? previous,string? originalName=null)

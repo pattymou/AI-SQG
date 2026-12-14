@@ -476,7 +476,12 @@
                                             </div>
                                             <div class="ai-question-meta">
                                                 <span><strong>為什麼需要這個決定：</strong>@q.WhyNeeded</span>
-                                                <span><strong>對應來源／節點：</strong><code>@q.SourceReference</code></span>
+                                                <span><strong>業務情境與來源：</strong><code>@q.SourceReference</code></span>
+                                                <span><strong>對開發設計的影響：</strong>@(q.BlocksConfirmation ? "屬關鍵業務決策，未確認前會影響核心邏輯與封存判定" : "屬選填業務對齊項目，不影響核心架構，建議於開發前確認")</span>
+                                                @if (!string.IsNullOrWhiteSpace(q.AiSuggestedOption))
+                                                {
+                                                    <span><strong>AI 建議答案：</strong>@q.AiSuggestedOption</span>
+                                                }
                                             </div>
                                             @if (q.Options.Length > 0)
                                             {
@@ -803,73 +808,102 @@
                 var qgCurrent = QualityGate?.IsCurrent == true && qg is not null;
                 var verdictTone = !qgCurrent ? "amber" : qg!.Verdict switch { "PASS" => "success", "REVIEW_REQUIRED" => "amber", _ => "danger" };
                 var verdictLabel = !qgCurrent
-                    ? (QualityGate is null ? "尚未執行品質 Gate 檢查" : "設計已變更，舊檢查已過期")
-                    : qg!.Verdict switch { "PASS" => "PASS · 設計完整可進入確認", "REVIEW_REQUIRED" => "REVIEW_REQUIRED · 存在可接受風險須確認", _ => "NEEDS_REVISION · 存在重大缺漏或矛盾（阻擋封存）" };
+                    ? (QualityGate is null ? "尚未執行檢查（下一步時將自動執行）" : "設計已更新，待重新檢查")
+                    : qg!.Verdict switch { "PASS" => "檢查通過 · 可進入確認", "REVIEW_REQUIRED" => "可進入確認 · 有待確認風險", _ => "發現必須修正問題 · 暫無法封存" };
 
-                <section class="card" id="design-quality-gate">
+                var currentScope = DesignMaturityGateEvaluator.NormalizeScope(State.DesignScope);
+                var recScope = DesignMaturityGateEvaluator.BuildRecommendedDesignScope(View.Draft.Text, AiReport?.Report.DesignBlueprint, currentScope);
+                var scopeConfirmed = DesignMaturityGateEvaluator.IsExplicitScope(currentScope);
+
+                <section class="card" id="design-scope-panel">
                     <div class="card-head">
                         <div>
-                            <span class="step-kicker">AI 設計品質 Gate 與模組化審查（步驟 4 封存前必檢）</span>
-                            <h2>模組重複、回答一致性與規格完整性檢查</h2>
-                            @if (QualityGate is not null)
-                            {
-                                <small>
-                                    模型：<strong>@QualityGate.Report.ModelVersion</strong> · 檢查時間：@QualityGate.Report.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
-                                    · 輸入快照：<code>@QualityGate.Report.InputDigest[..12]</code>
-                                </small>
-                            }
-                            else
-                            {
-                                <small>系統將檢查已選模組職責是否重複或邊界重疊、工程師回答是否切題或版本衝突，以及關鍵開發規格是否完整。</small>
-                            }
+                            <span class="step-kicker">步驟 3.1 · AI 建議開發範圍（依需求與流程圖自動研判）</span>
+                            <h2>本版開發功能與外部整合範圍</h2>
+                            <small>開發範圍將寫入版本化快照，於完整性檢查、模組確認與最終開發文件全程一致使用；切換範圍將使舊檢查自動失效。</small>
                         </div>
-                        <span class="badge @verdictTone">@verdictLabel</span>
+                        <span class="badge @(scopeConfirmed ? "success" : "amber")">@(scopeConfirmed ? $"已確認：{DesignMaturityGateEvaluator.FormatScopeLabel(currentScope)}" : "待確認開發範圍")</span>
                     </div>
 
-                    @{
-                        var currentScope = DesignMaturityGateEvaluator.NormalizeScope(State.DesignScope);
-                        var scopeHint = DesignMaturityGateEvaluator.DetectRequirementIntegrationHint(View.Draft.Text);
-                    }
-                    <div class="banner @(currentScope == DesignMaturityGateEvaluator.ScopeUnconfirmed ? "amber" : "info") mb-14" id="design-scope-panel">
-                        <strong>本版開發範圍：@DesignMaturityGateEvaluator.FormatScopeLabel(currentScope)</strong>
-                        @if (scopeHint.MentionsExternalIntegration)
+                    <div class="banner @(scopeConfirmed ? "info" : "amber") mb-12">
+                        <strong>@recScope.ScopeTitle</strong>
+                        <p class="mt-6 mb-6"><strong>功能範圍：</strong>@recScope.FunctionalScopeSummary</p>
+                        <p class="mt-6 mb-0"><strong>外部系統／設備邊界：</strong>@recScope.ExternalBoundaryNote</p>
+                        @if (recScope.NeedsBusinessClarification && !string.IsNullOrWhiteSpace(recScope.ClarificationPrompt))
                         {
-                            <p class="mt-6 mb-6">@scopeHint.Summary</p>
-                        }
-                        else
-                        {
-                            <p class="mt-6 mb-6">開發範圍將寫入版本化權威快照，於品質 Gate、模組採納、步驟 4 封存與設計文件匯出全程一致使用；切換範圍將使舊品質 Gate 立即失效。</p>
-                        }
-                        @if (Mutable)
-                        {
-                            <form method="post" action="/work-actions/set-design-scope" class="mt-6">
-                                <AntiforgeryToken />
-                                <ContextFields Case="View" />
-                                <div class="flex-row" style="gap:16px;flex-wrap:wrap;align-items:center;">
-                                    <label style="display:inline-flex;gap:6px;align-items:center;cursor:pointer;">
-                                        <input type="radio" name="designScope" value="@DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals" checked="@(currentScope == DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals)" required />
-                                        <span><strong>僅限核心開發，外部系統使用 Mock</strong>（須通過逐一 Port／Adapter 隔離驗證）</span>
-                                    </label>
-                                    <label style="display:inline-flex;gap:6px;align-items:center;cursor:pointer;">
-                                        <input type="radio" name="designScope" value="@DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired" checked="@(currentScope == DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired)" required />
-                                        <span><strong>包含真實外部系統整合</strong>（外部 API 未取得前依 Fail-Closed 阻擋封存）</span>
-                                    </label>
-                                    <button type="submit" class="secondary">確認開發範圍</button>
-                                </div>
-                            </form>
+                            <p class="mt-6 mb-0"><strong>業務確認提醒：</strong>@recScope.ClarificationPrompt</p>
                         }
                     </div>
 
                     @if (Mutable)
                     {
-                        <div class="flex-row mb-14">
-                            <form method="post" action="/work-actions/quality-gate" class="m-0" data-ai-loading="true" data-ai-title="DGX AI 正在執行設計品質 Gate 與模組化審查" data-ai-desc="正在檢查模組重複、回答一致性與關鍵規格完整性，完成後將顯示判定結果">
+                        <div class="flex-row mb-10" style="gap:12px;flex-wrap:wrap;align-items:center;">
+                            @if (!scopeConfirmed || currentScope != recScope.RecommendedScope)
+                            {
+                                <form method="post" action="/work-actions/set-design-scope" class="m-0">
+                                    <AntiforgeryToken />
+                                    <ContextFields Case="View" />
+                                    <input type="hidden" name="designScope" value="@recScope.RecommendedScope" />
+                                    <button type="submit" class="ai-btn">✓ 採用 AI 建議（@DesignMaturityGateEvaluator.FormatScopeLabel(recScope.RecommendedScope)）</button>
+                                </form>
+                            }
+                            else
+                            {
+                                <span class="badge success">已採用 AI 建議開發範圍</span>
+                            }
+                        </div>
+
+                        <details class="drawer">
+                            <summary>調整開發範圍（手動切換本版是否納入真實外部系統整合）</summary>
+                            <form method="post" action="/work-actions/set-design-scope" class="mt-10">
                                 <AntiforgeryToken />
                                 <ContextFields Case="View" />
-                                <button type="submit" class="ai-btn" disabled="@(!aiOnlineStep3)">
+                                <div class="flex-row" style="gap:16px;flex-wrap:wrap;align-items:center;">
+                                    <label style="display:inline-flex;gap:6px;align-items:center;cursor:pointer;">
+                                        <input type="radio" name="designScope" value="@DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals" checked="@(currentScope == DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals)" required />
+                                        <span><strong>僅限核心開發，外部系統使用 Mock</strong>（須通過抽象介面隔離驗證，不假設真實串接已完成）</span>
+                                    </label>
+                                    <label style="display:inline-flex;gap:6px;align-items:center;cursor:pointer;">
+                                        <input type="radio" name="designScope" value="@DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired" checked="@(currentScope == DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired)" required />
+                                        <span><strong>包含真實外部系統整合</strong>（外部 API 或通訊規格未取得前依 Fail-Closed 阻擋封存）</span>
+                                    </label>
+                                    <button type="submit" class="secondary">套用調整後範圍</button>
+                                </div>
+                            </form>
+                        </details>
+                    }
+                </section>
+
+                <section class="card" id="design-quality-gate">
+                    <div class="card-head">
+                        <div>
+                            <span class="step-kicker">步驟 3.2 · 封存前自動把關（無需每次編輯手動重跑）</span>
+                            <h2>開發設計完整性檢查</h2>
+                            @if (QualityGate is not null)
+                            {
+                                <small>
+                                    最近檢查：@QualityGate.Report.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
+                                    · 狀態：@(qgCurrent ? "符合目前最新設計（可直接沿用，不重複呼叫 AI）" : "設計已修改，進入下一步時將自動重檢")
+                                </small>
+                            }
+                            else
+                            {
+                                <small>點選頁尾「下一步：確認設計並下載開發文件」時，系統會自動執行開發設計完整性檢查；亦可先按下方按鈕預先檢查。</small>
+                            }
+                        </div>
+                        <span class="badge @verdictTone">@verdictLabel</span>
+                    </div>
+
+                    @if (Mutable)
+                    {
+                        <div class="flex-row mb-14">
+                            <form method="post" action="/work-actions/quality-gate" class="m-0" data-ai-loading="true" data-ai-title="正在執行開發設計完整性檢查" data-ai-desc="系統正在檢查模組依賴、回答一致性與關鍵開發規格完整性，完成後將顯示需要處理的項目">
+                                <AntiforgeryToken />
+                                <ContextFields Case="View" />
+                                <button type="submit" class="secondary" disabled="@(!aiOnlineStep3 || !scopeConfirmed)">
                                     @(!aiOnlineStep3
                                         ? "DGX AI 目前離線（無法執行新檢查）"
-                                        : QualityGate is null ? $"執行 AI 設計品質 Gate 檢查（{Ai.Availability.TextModel}）" : $"以最新設計重新執行品質 Gate 檢查（{Ai.Availability.TextModel}）")
+                                        : !scopeConfirmed ? "請先確認上方開發範圍後再檢查" : (QualityGate is null ? "立即執行開發設計完整性檢查" : "重新執行開發設計完整性檢查"))
                                 </button>
                             </form>
                             @if (qgCurrent && qg!.ConsolidationPlan.NormalizedModules.Length > 0)
@@ -877,7 +911,7 @@
                                 <form method="post" action="/work-actions/adopt-consolidation" class="m-0">
                                     <AntiforgeryToken />
                                     <ContextFields Case="View" />
-                                    <button type="submit" class="secondary">採納 AI 建議模組合併方案（@qg.ConsolidationPlan.NormalizedModules.Length 個正規化模組，不覆寫舊版）</button>
+                                    <button type="submit" class="secondary">採納 AI 建議模組整併方案（@qg.ConsolidationPlan.NormalizedModules.Length 個有效模組）</button>
                                 </form>
                             }
                         </div>
@@ -1034,6 +1068,8 @@
                             }
                         }
 
+                        <details class="drawer mt-14">
+                            <summary>展開詳細技術檢查證據（建議改善 @advisoryCount 項 · 模組整併方案 · 核心功能覆蓋 · 九大架構維度 · 重用查證）</summary>
                         @if (advisoryCount > 0)
                         {
                             <details class="drawer mt-12">
@@ -1071,7 +1107,7 @@
 
                         @if (qg.ConsolidationPlan.MergeSuggestions.Length > 0 || qg.ConsolidationPlan.SplitSuggestions.Length > 0 || qg.ConsolidationPlan.NormalizedModules.Length > 0)
                         {
-                            <details class="drawer mt-12" open="@(blockingOverlaps.Length > 0)">
+                            <details class="drawer mt-12">
                                 <summary>④ 模組化正規化方案（保留 @qg.ConsolidationPlan.KeepModules.Length · 合併 @qg.ConsolidationPlan.MergeSuggestions.Length · 拆分 @qg.ConsolidationPlan.SplitSuggestions.Length · 最終清單 @qg.ConsolidationPlan.NormalizedModules.Length 個）</summary>
                                 @if (!string.IsNullOrWhiteSpace(qg.ConsolidationPlan.UnifiedResourceManagement))
                                 {
@@ -1142,7 +1178,7 @@
                         @if (qg.CapabilityCoverageFindings.Length > 0)
                         {
                             var missingCov = qg.CapabilityCoverageFindings.Count(x => x.CoverageStatus != "Covered");
-                            <details class="drawer mt-12" open="@(missingCov > 0)">
+                            <details class="drawer mt-12">
                                 <summary>④.5 流程圖與需求核心功能設計覆蓋查核（共 @qg.CapabilityCoverageFindings.Length 項 · 設計已覆蓋 @(qg.CapabilityCoverageFindings.Length - missingCov) · 缺漏／證據不足 @missingCov · 非 Runtime 實作驗收）</summary>
                                 <ul class="bullet-list mt-6">
                                     @foreach (var cov in qg.CapabilityCoverageFindings)
@@ -1163,7 +1199,7 @@
                         @if (qg.ArchitectureChecks.Length > 0)
                         {
                             var blkChecks = qg.ArchitectureChecks.Count(x => x.Status == "Blocking");
-                            <details class="drawer mt-12" open="@(blkChecks > 0)">
+                            <details class="drawer mt-12">
                                 <summary>④.8 九大通用架構品質維度檢查（共 @qg.ArchitectureChecks.Length 項 · 阻擋 @blkChecks）</summary>
                                 <ul class="bullet-list mt-6">
                                     @foreach (var ac in qg.ArchitectureChecks)
@@ -1186,6 +1222,7 @@
                             <strong>⑤ 可重用能力查證評估</strong>
                             <p class="m-0">@qg.ReuseVerificationAssessment</p>
                         </div>
+                        </details>
                     }
                 </section>
             }
@@ -1222,8 +1259,8 @@
                     <div class="card-head">
                         <div>
                             <span class="step-kicker">@(State.AiAnalysisCurrent && !string.IsNullOrEmpty(State.AiModelVersion) ? $"目前採納有效模組 {activeModules.Length} 項 · 候選待決 {candidatePendingModules.Count} 項 · 已由其他模組承接 {supersededModules.Count} 項 · 明確拒絕 {rejectedModules.Count} 項" : $"目前採納有效模組 {activeModules.Length} 項 · 候選待決 {candidatePendingModules.Count} 項（僅勾選項目會寫入開發設計文件）")</span>
-                            <h2>採納、保留候選或編修本次開發模組</h2>
-                            <p class="m-0">勾選代表「目前採納」（寫入最終開發設計文件），取消勾選代表「明確拒絕」；所有尚未確認承接的「候選待決」模組直接顯示於下方，避免核心功能默默遺失。修改模組後舊品質 Gate 將自動失效。</p>
+                            <h2>本次開發有效模組與架構分工</h2>
+                            <p class="m-0">系統已由 AI 與一致性驗證器自動核對必要模組、整併重複項目並驗證介面依賴；您仍可隨時人工調整勾選或展開歷史建議區恢復舊模組。修改模組後舊檢查結果將自動失效。</p>
                         </div>
                     </div>
 
@@ -1247,7 +1284,7 @@
                     {
                         @if (s3bp.SharedInterfaces.Length > 0)
                         {
-                            <details class="drawer mb-12" open>
+                            <details class="drawer mb-12">
                                 <summary>共用抽象介面與可替換 Adapter 邊界（共 @s3bp.SharedInterfaces.Length 組）</summary>
                                 @foreach (var sif in s3bp.SharedInterfaces)
                                 {
@@ -1272,7 +1309,7 @@
                         @if (s3bp.CapabilityMappings.Length > 0)
                         {
                             var missingMap = s3bp.CapabilityMappings.Count(x => x.CoverageStatus != "Covered");
-                            <details class="drawer mb-12" open="@(missingMap > 0)">
+                            <details class="drawer mb-12">
                                 <summary>原始必要功能 → 最終承接模組設計覆蓋對照（共 @s3bp.CapabilityMappings.Length 項 · 設計已覆蓋 @(s3bp.CapabilityMappings.Length - missingMap) · 證據不足／遺漏 @missingMap · 僅代表設計覆蓋，非 Runtime 實作驗收）</summary>
                                 <ul class="bullet-list mt-6">
                                     @foreach (var cm in s3bp.CapabilityMappings)
@@ -1410,22 +1447,52 @@
                     }
                 </section>
 
-                <section class="card">
+                @if (State.PendingItems.Length > 0)
+                {
+                    <section class="card" id="step3-pending-items">
+                        <div class="card-head">
+                            <div>
+                                <span class="step-kicker">僅列出本案真實未決業務項目與待核對附件（已過濾制式無關提問）</span>
+                                <h2>尚待確認事項（@State.PendingItems.Length 項）</h2>
+                            </div>
+                        </div>
+                        <ul class="bullet-list mb-0">
+                            @foreach (var pItem in State.PendingItems)
+                            {
+                                <li>@pItem</li>
+                            }
+                        </ul>
+                    </section>
+                }
+
+                <section class="card" id="step3-design-draft">
                     <div class="card-head">
                         <div>
-                            <h2>@(State.AiAnalysisCurrent ? "開發設計初稿（已自動整合 DGX AI 建議，可直接編修）" : "系統整理的設計草稿（本機整理，不含 AI，可自由編修）")</h2>
+                            <h2>@(State.AiAnalysisCurrent ? "開發設計初稿（已完整整合 10 項 AI 分析架構，可直接編修）" : "系統整理的設計草稿（本機整理，不含 AI，可自由編修）")</h2>
                             <p class="m-0">
                                 @(State.AiAnalysisCurrent
-                                    ? "系統已將 DGX AI 分析結果自動填入此編輯區，無需手動複製貼上；請直接修訂並調整至符合實際開發需求。"
-                                    : "此草稿僅由本機規則整理（不含 DGX AI 分析），請工程師補充或執行 DGX AI 分析。")
+                                    ? "系統已由程式直接組裝既有 AI 分析結果（涵蓋需求範圍、操作流程、系統架構、模組職責、共用介面、依賴關係、輸入輸出、例外處理、驗收條件與待確認事項），無需重跑 AI 即可直接編修。"
+                                    : "此草稿僅由本機規則整理（不含 DGX AI 分析），請工程師補充或回步驟 2 執行 DGX AI 分析。")
                             </p>
                         </div>
+                        @if (Mutable && AiReport is not null)
+                        {
+                            <button type="submit" form="rebuild-ai-draft-form" class="secondary">↻ 依最新 AI 分析重新組裝完整初稿（不重跑 AI）</button>
+                        }
                     </div>
                     <label class="field mb-0">
-                        <textarea name="designText" required rows="14" disabled="@(!Mutable)">@State.DesignText</textarea>
+                        <textarea name="designText" required rows="18" disabled="@(!Mutable)">@State.DesignText</textarea>
                     </label>
                 </section>
             </form>
+
+            @if (Mutable && AiReport is not null)
+            {
+                <form id="rebuild-ai-draft-form" method="post" action="/work-actions/rebuild-ai-draft" style="display:none;">
+                    <AntiforgeryToken />
+                    <ContextFields Case="View" />
+                </form>
+            }
 
             @if (Mutable)
             {
@@ -1492,7 +1559,13 @@
                 <div class="step-footer-right">
                     @if (State.ReadCompleted)
                     {
-                        <button type="submit" form="step3-save-form" name="wizardTarget" value="4" disabled="@(!Mutable)">下一步：確認設計並下載開發文件 →</button>
+                        var nextNeedsCheck = QualityGate is null || !QualityGate.IsCurrent;
+                        <button type="submit" form="step3-save-form" name="wizardTarget" value="4" disabled="@(!Mutable)"
+                                data-ai-submit="@(nextNeedsCheck ? "true" : null)"
+                                data-ai-title="正在自動執行開發設計完整性檢查"
+                                data-ai-desc="系統已先儲存您的修改，正在執行封存前必要完整性檢查（若通過將直接進入步驟 4）">
+                            @(nextNeedsCheck ? "下一步：自動執行完整性檢查並前往確認 →" : "下一步：沿用有效檢查並前往確認 →")
+                        </button>
                     }
                     else
                     {
@@ -1743,7 +1816,7 @@
     private DesignFileProvenance? FileProvenance;
     private PreparationDocument[] UserDocuments = [];
     private PreparationDocument[] SystemRequirementDocuments = [];
-    private static readonly string[] Names = ["需求與附件", "AI 分析與動態提問", "設計編修與品質 Gate", "確認並下載文件"];
+    private static readonly string[] Names = ["需求與附件", "AI 分析與動態提問", "設計編修與完整性檢查", "確認並下載文件"];
 
     protected override void OnParametersSet()
     {

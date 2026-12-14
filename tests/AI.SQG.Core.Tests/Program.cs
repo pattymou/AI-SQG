@@ -11,7 +11,7 @@ using CatalogModule = AI.SQG.Catalog.Domain.Module;
 
 var checks = new List<(string Name, Func<Task> Run)>();
 void Check(string name, Action action) => checks.Add((name, () => { action(); return Task.CompletedTask; }));
-void Assert(bool condition) { if (!condition) throw new Exception("Assertion failed."); }
+void Assert(bool condition, string? message = null) { if (!condition) throw new Exception(message ?? "Assertion failed."); }
 void Reject<T>(Action action) where T : Exception
 {
     try { action(); } catch (T) { return; }
@@ -3529,6 +3529,173 @@ checks.Add(("Slim AI Schema & C# Assembly: synthesizes observations, capabilityM
     Assert(bp.AcceptanceTests.Length == 1 && bp.AcceptanceTests[0].Contains("Given Existing text file"));
     Assert(!string.IsNullOrWhiteSpace(bp.ReuseAndModularityAssessment));
     Assert(!string.IsNullOrWhiteSpace(bp.SecurityPermissionsAndErrors));
+}));
+
+// -------------------------------------------------------------------------
+// Human UI Acceptance Fixes (Scope, Integrity Check, Dangling Deps, Pending Items, 10-Section Draft)
+// -------------------------------------------------------------------------
+checks.Add(("UI Fix 1: BuildRecommendedDesignScope yields plain Chinese recommendation & preserves Fail-Closed", async () => {
+    await Task.Yield();
+    var pureInternal = DesignMaturityGateEvaluator.BuildRecommendedDesignScope(
+        "建立單機文字統計工具，統計行數與字數並輸出報表。", null, null);
+    Assert(pureInternal.RecommendedScope == DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals);
+    Assert(!pureInternal.NeedsBusinessClarification);
+    Assert(pureInternal.ScopeTitle.Contains("標準核心功能開發"));
+
+    var liveReq = DesignMaturityGateEvaluator.BuildRecommendedDesignScope(
+        "系統必須完成真實外部系統串接並即時控制實體設備介面。", null, null);
+    Assert(liveReq.RecommendedScope == DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired);
+    Assert(liveReq.ExternalBoundaryNote.Contains("Fail-Closed") && liveReq.ExternalBoundaryNote.Contains("不會自行降級"));
+
+    var extBp = new AiDesignBlueprint(
+        "環境感測與自動化紀錄系統",
+        "工程師操作感測收集",
+        new AiFlowchartAnalysis(false, "NotApplicable", [], [], [], [], [], [], [], []),
+        "啟動 -> 感測 -> 匯出",
+        "核心編排與外部介面分離",
+        [new AiSuggestedModule("FlowOrchestrator", "編排主流程", "Run()", "ISensorPort, IExportPort", "單一編排職責", "無", "Internal") { ModuleRole = "Orchestrator" }],
+        "僅依授權目錄查核",
+        "基本驗證",
+        ["實作主流程"],
+        ["正常執行並產出報表"],
+        []) {
+        RequiredCapabilities = [new AiRequiredCapability("cap_01", "感測讀取", "需求", true, "Cmd -> Reading", "SensorAPI", "重試", "成功回傳", false)],
+        SharedInterfaces = [new AiSharedInterfaceContract("ISensorPort", "感測讀取抽象", "ReadSensor()", ["SerialSensorAdapter"], "可替換不同廠牌", ["實際序列埠協定待查證"])]
+    };
+    var mockable = DesignMaturityGateEvaluator.BuildRecommendedDesignScope(
+        "透過外部設備收集數據並輸出結果。", extBp, null);
+    Assert(mockable.RecommendedScope == DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals);
+    Assert(mockable.NeedsBusinessClarification);
+    Assert(mockable.FunctionalScopeSummary.Contains("感測讀取"));
+    Assert(mockable.ExternalBoundaryNote.Contains("ISensorPort"));
+}));
+
+checks.Add(("UI Fix 3C: DesignContractConsistencyValidator flags MissingInterfaceImplementer when active module depends on unimplemented port", async () => {
+    await Task.Yield();
+    var brokenBp = new AiDesignBlueprint(
+        "通用自動化控制與匯出系統",
+        "工程師操作自動化控制",
+        new AiFlowchartAnalysis(false, "NotApplicable", [], [], [], [], [], [], [], []),
+        "控制 -> 紀錄",
+        "編排模組依賴抽象 Port",
+        [
+            new AiSuggestedModule("WorkflowOrchestrator", "流程編排", "ExecuteAsync()", "IDeviceControlPort, IRecordStoragePort", "單一編排職責", "無", "Internal") { ModuleRole = "Orchestrator" },
+            new AiSuggestedModule("AngleAdapter", "角度控制", "SetAngle()", "無", "單一設備控制", "無", "Internal") { ModuleRole = "Adapter", SharedInterface = "IAnglePort" }
+        ],
+        "無重用",
+        "錯誤處理",
+        ["實作自動化控制"],
+        ["執行成功"],
+        []) {
+        RequiredCapabilities = [new AiRequiredCapability("cap_01", "控制與紀錄", "需求", true, "Cmd -> Result", "DeviceAPI", "重試", "成功", false)],
+        SharedInterfaces = [
+            new AiSharedInterfaceContract("IDeviceControlPort", "設備控制", "SendCommand()", ["DeviceController"], "可替換", []),
+            new AiSharedInterfaceContract("IRecordStoragePort", "紀錄存取", "SaveRecord()", ["RecordRepository"], "可替換", [])
+        ]
+    };
+    var resBroken = DesignContractConsistencyValidator.Validate(brokenBp, requirementText: "透過外部設備執行自動化流程並紀錄結果。");
+    var dangling = resBroken.Where(f => f.Category == "MissingInterfaceImplementer" && f.IsBlocking).ToArray();
+    Assert(dangling.Length == 2, $"Expected 2 MissingInterfaceImplementer findings, got {dangling.Length}");
+    Assert(dangling.Any(f => f.Location.Contains("IDeviceControlPort")));
+    Assert(dangling.Any(f => f.Location.Contains("IRecordStoragePort")));
+
+    var fixedBp = brokenBp with {
+        SuggestedModules = [
+            brokenBp.SuggestedModules[0],
+            new AiSuggestedModule("DeviceController", "實作設備控制", "SendCommand()", "無", "設備實作", "無", "Internal") { ModuleRole = "Adapter", SharedInterface = "IDeviceControlPort" },
+            new AiSuggestedModule("RecordRepository", "實作紀錄存取", "SaveRecord()", "無", "存取實作", "無", "Internal") { ModuleRole = "Adapter", SharedInterface = "IRecordStoragePort" }
+        ]
+    };
+    var resFixed = DesignContractConsistencyValidator.Validate(fixedBp, requirementText: "透過外部設備執行自動化流程並紀錄結果。");
+    Assert(!resFixed.Any(f => f.Category == "MissingInterfaceImplementer"));
+
+    // Verify InterfaceContract regex extraction (proves \b word boundary works, not 0x08)
+    var viaContractBp = brokenBp with {
+        SuggestedModules = [
+            brokenBp.SuggestedModules[0],
+            new AiSuggestedModule("DeviceController", "實作設備控制", "Implements IDeviceControlPort: SendCommand()", "無", "設備實作", "無", "Internal") { ModuleRole = "Adapter" },
+            new AiSuggestedModule("RecordRepository", "實作紀錄存取", "Implements IRecordStoragePort: SaveRecord()", "無", "存取實作", "無", "Internal") { ModuleRole = "Adapter" }
+        ]
+    };
+    var resViaContract = DesignContractConsistencyValidator.Validate(viaContractBp, requirementText: "透過外部設備執行自動化流程並紀錄結果。");
+    Assert(!resViaContract.Any(f => f.Category == "MissingInterfaceImplementer"), "InterfaceContract I* regex failed to match implementer");
+}));
+
+checks.Add(("UI Fix 5: BuildEditableDesignDraft assembles all 10 sections purely in C# without extra AI calls", async () => {
+    await Task.Yield();
+    var bp = new AiDesignBlueprint(
+        "設備巡檢排程與異常回報工具",
+        "維運人員定期巡檢並發送異常告警",
+        new AiFlowchartAnalysis(true, "Analyzed", ["開始", "巡檢", "回報"], ["1. 載入設定", "2. 執行巡檢"], ["異常時觸發告警"], ["輸入：設定檔；輸出：巡檢報告"], ["呼叫告警服務"], ["連線失敗"], [], []) { RecoveryAndLoopPaths = ["連線失敗重試三次"] },
+        "載入設定 -> 巡檢 -> 產出報告",
+        "分層架構：編排層透過 Port 隔離外部告警服務",
+        [
+            new AiSuggestedModule("InspectionOrchestrator", "巡檢主流程編排", "RunAsync(Config) -> Report", "IAlertPort", "編排", "無", "Internal") { ModuleRole = "Orchestrator", CoveredCapabilities = ["cap_01"] },
+            new AiSuggestedModule("WebhookAlertAdapter", "發送告警通知", "NotifyAsync(Alert) -> bool", "無", "外部適配", "無", "Internal") { ModuleRole = "Adapter", SharedInterface = "IAlertPort", CoveredCapabilities = ["cap_02"] }
+        ],
+        "可重用通知介面",
+        "僅允許操作員觸發巡檢，失敗須保留日誌",
+        ["建立巡檢排程與告警模組"],
+        ["巡檢成功產生報告"],
+        ["外部 Webhook Timeout 上限待確認"]) {
+        ClarifyingQuestions = [
+            new AiClarifyingQuestion("q1", "告警失敗時是否需改寄 Email？", "決定異常通知備援路徑", "流程節點：異常告警") { AiSuggestedOption = "先記錄錯誤日誌並由排程重試", BlocksConfirmation = true },
+            new AiClarifyingQuestion("q2", "巡檢報表保留天數？", "決定歷史清理策略", "需求第 3 段") { AiSuggestedOption = "保留 90 天", BlocksConfirmation = false }
+        ],
+        RequiredCapabilities = [
+            new AiRequiredCapability("cap_01", "批次巡檢", "需求第 1 段", true, "Config -> Report", "無", "記錄失敗項目", "全部項目產出狀態", false),
+            new AiRequiredCapability("cap_02", "異常告警", "需求第 2 段", true, "Alert -> Ack", "Webhook", "重試三次", "異常時發送告警", false)
+        ],
+        SharedInterfaces = [new AiSharedInterfaceContract("IAlertPort", "異常通知抽象", "NotifyAsync(Alert)", ["WebhookAlertAdapter"], "可替換 Email/Teams", ["Webhook 驗證標頭待查證"])],
+        CoreDataModels = [new AiDataModelSpec("InspectionRecord", "Id: Guid, Status: string", "無", "Id 主鍵")],
+        OperationContracts = [new AiOperationContract("op_01", "InspectionOrchestrator", "RunInspection", "Operator", [new AiParameterSpec("configId", "Guid", true)], "InspectionReport", ["CONFIG_NOT_FOUND"], "None", true, "需求第 1 段", ["cap_01"])],
+        ErrorCodeCatalog = [new AiErrorCodeSpec("CONFIG_NOT_FOUND", "找不到指定巡檢設定", "Validation", false, "回傳錯誤並提示檢查設定檔", "需求第 1 段")],
+        AcceptanceAssertions = [new AiAcceptanceAssertionSpec("ac_01", "cap_01", "設定檔存在", "執行 RunInspection", "回傳完整 InspectionReport", "", "需求第 1 段")]
+    };
+    var report = new AiAnalysisReport("ai-analysis-report/1.0", "digest123", "DGX-Ollama", "qwen3.8:27b", AiAnalysisTask.Design, DateTimeOffset.UtcNow, []) { DesignBlueprint = bp };
+    var answers = new Dictionary<string, string>(StringComparer.Ordinal) { ["ai:q2"] = "保留 90 天" };
+    var draft = DesignMaturityGateEvaluator.BuildEditableDesignDraft(report, DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, answers);
+    foreach (var heading in new[] {
+        "## 1. 需求及功能範圍", "## 2. 操作流程", "## 3. 系統架構與資料流", "## 4. 模組職責分工",
+        "## 5. 共用介面及 Adapter", "## 6. 模組依賴關係", "## 7. 輸入輸出、操作契約與資料流",
+        "## 8. 例外處理與安全邊界", "## 9. 驗收條件", "## 10. 尚待確認事項"
+    })
+        Assert(draft.Contains(heading), $"Missing draft section: {heading}");
+    Assert(draft.Contains("告警失敗時是否需改寄 Email？"), "Unanswered question q1 must be included");
+    Assert(!draft.Contains("巡檢報表保留天數？"), "Already answered question q2 must not be repeated as pending");
+    Assert(draft.Length > 500, $"Expected rich draft > 500 chars, got {draft.Length}");
+}));
+
+checks.Add(("UI Fix 2/3/4: Host UI & DesignPreparation source contracts verified cleanly", async () => {
+    await Task.Yield();
+    var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+    var razor = File.ReadAllText(Path.Combine(root, "src", "AI.SQG.Host", "Components", "GuidedDesign.razor"));
+    Assert(razor.Contains("開發設計完整性檢查"), "Renamed Quality Gate heading missing");
+    Assert(razor.Contains("採用 AI 建議") && razor.Contains("調整開發範圍"), "Scope AI recommendation UI missing");
+    Assert(razor.Contains("展開詳細技術檢查證據"), "Collapsed technical evidence drawer missing");
+    Assert(razor.Contains("依最新 AI 分析重新組裝完整初稿（不重跑 AI）"), "One-click C# rebuild draft button missing");
+    Assert(razor.Contains("data-ai-submit="), "Auto-run loading attribute on Step 3 next button missing");
+
+    var prep = File.ReadAllText(Path.Combine(root, "src", "Modules", "Design", "Application", "DesignPreparation.cs"));
+    Assert(prep.Contains("string.Equals(x.ChangeReason,m.ChangeReason,StringComparison.Ordinal)"), "Proposal matching must include ChangeReason");
+    Assert(prep.Contains("ReconcileAdoptedAndPriorProposals"), "Generic dependency reconciliation missing");
+    Assert(prep.Contains("!saved.AiAnalysisCurrent"), "Legacy regex questions must be suppressed when AI analysis is current");
+    var cons = File.ReadAllText(Path.Combine(root, "src", "Adapters", "Abstractions", "DesignContractConsistency.cs"));
+    Assert(!prep.Contains('\u0008'), "DesignPreparation.cs must not contain literal 0x08 backspace char");
+    Assert(!cons.Contains('\u0008'), "DesignContractConsistency.cs must not contain literal 0x08 backspace char");
+    Assert(prep.Contains(@"@""\b(I[A-Z][A-Za-z0-9_]{2,})\b"""), "DesignPreparation.cs must use valid regex word boundaries");
+    Assert(cons.Contains(@"@""\b(I[A-Z][A-Za-z0-9_]{2,})\b"""), "DesignContractConsistency.cs must use valid regex word boundaries");
+    var sampleCr = "角色：Orchestrator｜相依關係：IDeviceControlPort, IRecordStoragePort, ILogger｜共用介面：IWorkflowRunner";
+    var depMatch = System.Text.RegularExpressions.Regex.Match(sampleCr, @"相依關係[：:]([^｜
+
+]+)");
+    Assert(depMatch.Success, "Dependency regex failed to match ChangeReason");
+    var depTokens = System.Text.RegularExpressions.Regex.Matches(depMatch.Groups[1].Value, @"\b(I[A-Z][A-Za-z0-9_]{2,})\b").Select(m => m.Groups[1].Value).ToArray();
+    Assert(depTokens.Contains("IDeviceControlPort") && depTokens.Contains("IRecordStoragePort"), "Regex word boundary failed to extract declared interface deps");
+    var shMatch = System.Text.RegularExpressions.Regex.Match(sampleCr, @"共用介面[：:]([^｜
+
+]+)");
+    Assert(shMatch.Success && System.Text.RegularExpressions.Regex.Matches(shMatch.Groups[1].Value, @"\b(I[A-Z][A-Za-z0-9_]{2,})\b").Any(m => m.Groups[1].Value == "IWorkflowRunner"), "Shared interface regex failed");
 }));
 
 var failed = 0;
