@@ -4037,6 +4037,254 @@ checks.Add(("MD Quality 3/4/5: Sections 5/6/12 completeness, 6 acceptance dimens
     Assert(md.Contains("受限開發規格／草稿 v3"), "Restricted draft directive must align with restricted banner");
 }));
 
+
+checks.Add(("Human Acceptance Fix 1: Physical hardware endpoints are NOT false composite sub-capabilities, while missing op contracts block complete status", async () => {
+    await Task.Yield();
+    Assert(DesignContractConsistencyValidator.IsPhysicalHardwareOrEndpoint("Control PC"));
+    Assert(DesignContractConsistencyValidator.IsPhysicalHardwareOrEndpoint("轉接器"));
+    Assert(DesignContractConsistencyValidator.IsPhysicalHardwareOrEndpoint("DUT WIFI"));
+    Assert(DesignContractConsistencyValidator.IsPhysicalHardwareOrEndpoint("STA PC"));
+    Assert(!DesignContractConsistencyValidator.IsPhysicalHardwareOrEndpoint("IxChariot"));
+    Assert(!DesignContractConsistencyValidator.IsPhysicalHardwareOrEndpoint("Iperf3"));
+    Assert(!DesignContractConsistencyValidator.IsPhysicalHardwareOrEndpoint("Ping"));
+
+    var capHw = new AiRequiredCapability("cap_hw", "環境初始化", "流程圖起點", true, "連線狀態", "DUT, Control PC, 轉接器", "提示重連", "連線成功", false);
+    Assert(AiReadySpecBuilder.ExtractCompositeToolSubItems(capHw).Length == 0, "Physical endpoints must NOT become composite tool sub-items");
+
+    var capTools = new AiRequiredCapability("cap_tools", "工具選擇", "流程圖分支", true, "工具 -> 流程", "IxChariot, Iperf3", "報錯", "啟動工具", false);
+    var toolSubs = AiReadySpecBuilder.ExtractCompositeToolSubItems(capTools);
+    Assert(toolSubs.Length == 2 && toolSubs.Contains("IxChariot") && toolSubs.Contains("Iperf3"));
+
+    // Capability with responsible module but ZERO OperationContracts MUST NOT be labeled 已完整承接（Covered）
+    var bpNoOp = new AiDesignBlueprint(
+        "設備測試工具", "單機操作", new AiFlowchartAnalysis(false, "NotApplicable", [], [], [], [], [], [], [], []),
+        "初始化並執行", "分層",
+        [new AiSuggestedModule("DeviceAdapter", "控制設備", "Init()", "無", "單一職責", "無", "Internal") { ModuleRole = "ExternalAdapter", CoveredCapabilities = ["cap_hw"] }],
+        "獨立", "無權限", ["實作"], ["驗證"], [])
+    {
+        RequiredCapabilities = [capHw],
+        CapabilityMappings = [new AiCapabilityModuleMapping("cap_hw", "環境初始化", "DeviceAdapter", [], "Init", "連線成功", "Covered")],
+        OperationContracts = []
+    };
+    var aiRep = new AiAnalysisReport("ai-analysis-report/1.0", "d-noop", "DGX", "qwen3.8:27b", AiAnalysisTask.Design, DateTimeOffset.UtcNow, []) { DesignBlueprint = bpNoOp };
+    var mdNoOp = AiReadySpecBuilder.Build(new AiReadySpecInput(
+        "NoOpCapTest", 1, "DraftPreview", null, null, null, null, null,
+        "初始化設備連線。", null, DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, null,
+        aiRep, null, false, null, null, null,
+        [new AdoptedModuleSpec("DeviceAdapter", "本案專用（Internal）", "Init()", "控制設備", "無", "單一職責")], [], [], []));
+    Assert(mdNoOp.Contains("已有負責模組"), "Section 2 must show module assignment status");
+    Assert(mdNoOp.Contains("缺少操作契約，不可標示已完整承接"), "Capability lacking OperationContract MUST NOT be marked Covered");
+    Assert(!mdNoOp.Contains("設計規格已完整｜已完整承接（Covered）"), "Capability lacking OperationContract must not claim complete spec");
+}));
+
+checks.Add(("Human Acceptance Fix 2: Pure-technical architecture modules auto-resolved without burdening non-coder engineers", async () => {
+    await Task.Yield();
+    Assert(DesignContractConsistencyValidator.IsPureTechnicalArchitectureModule("SharedKernel"));
+    Assert(DesignContractConsistencyValidator.IsPureTechnicalArchitectureModule("CommonDtos"));
+    Assert(DesignContractConsistencyValidator.IsPureTechnicalArchitectureModule("BaseRepository"));
+    Assert(!DesignContractConsistencyValidator.IsPureTechnicalArchitectureModule("ChariotAdapter"));
+    Assert(!DesignContractConsistencyValidator.IsPureTechnicalArchitectureModule("ReportService"));
+
+    var repoRoot = AppContext.BaseDirectory;
+    while (!File.Exists(Path.Combine(repoRoot, "AI-SQG.sln")) && Directory.GetParent(repoRoot) is { } parent)
+        repoRoot = parent.FullName;
+    var prepSrc = File.ReadAllText(Path.Combine(repoRoot, "src/Modules/Design/Application/DesignPreparation.cs"));
+    var uiSrc = File.ReadAllText(Path.Combine(repoRoot, "src/AI.SQG.Host/Components/GuidedDesign.razor"));
+    Assert(prepSrc.Contains("IsPureTechnicalArchitectureModule") && prepSrc.Contains("AutoResolvedTechnical"), "DesignPreparation must auto-resolve pure technical modules");
+    Assert(prepSrc.Contains("ComputeDerivedQuestionsAndPending"), "DesignPreparation must recompute derived questions/pending on both Read and Save");
+    Assert(uiSrc.Contains("AI 技術設計尚未完成") && uiSrc.Contains("advanced-tech-architecture-drawer"), "GuidedDesign must label unresolved tech gaps clearly and collapse deep tech drawer");
+}));
+
+checks.Add(("Human Acceptance Fix 3/4: Generic deterministic remediation fixes all 10 observed defects cleanly without hardcoding", async () => {
+    await Task.Yield();
+    var rawReq = "使用多點位無線量測自動化工具：支援 Chariot 或 Iperf3 針對多點位與多角度進行 Ping 健檢、訊號掃描（RSSI）與吞吐量測試並匯出報告。";
+    var rawBp = new AiDesignBlueprint(
+        "建立自動化無線覆蓋量測流程，支援 Chariot 與 Iperf3，針對多點位與多角度進行 Ping、RSSI 掃描與吞吐量測試。",
+        "量測工程師依序執行多點位與多角度量測。",
+        new AiFlowchartAnalysis(true, "Analyzed",
+            ["開始", "DUT LAN 與 Control PC 連接", "連接轉接", "選擇測試工具", "角度歸零檢查", "Ping 10S", "轉好角度等待 10s 讀取 RSSI", "吞吐量測試", "匯出報告"],
+            ["初始化 -> 選擇工具 -> Ping -> 角度定位與 RSSI -> 吞吐量 -> 匯出"],
+            ["角度連接為 0 (YES/NO)", "Ping 10S (YES/NO)", "選擇測試工具 (Chariot/Iperf3)"],
+            ["輸入：角度與點位清單；輸出：量測報告"],
+            ["DUT、STA PC、IxChariot、Iperf3"],
+            ["Ping 失敗觸發恢復，失敗則鎖定會話"],
+            [], []) { RecoveryAndLoopPaths = ["Point Ping Fail -> 檢查重連，失敗則鎖定會話"] },
+        "自動化依序執行各階段量測",
+        "編排層透過 Port 隔離硬體與工具 Adapter",
+        [
+            new AiSuggestedModule("TestOrchestrator", "協調環境初始化、工具配置、Ping、RSSI 及吞吐量測試。", "StartTestSession, ExecutePhase", "ITestExecutionPort, IToolAdapterPort, IDutControlPort, IReportService", "單一編排職責", "待查證", "Internal")
+                { ModuleRole = "Orchestrator", SharedInterface = "ITestExecutionPort, IToolAdapterPort, IDutControlPort", CoveredCapabilities = ["環境連接與初始化", "測試工具選擇與配置", "多點位 Ping 健康檢查", "訊號掃描 (RSSI)", "吞吐量測試 (Chariot)", "吞吐量測試 (Iperf3)", "數據記錄與報告"] },
+            new AiSuggestedModule("ChariotAdapter", "封裝 IxChariot API 執行吞吐量測試。", "RunThroughputTest, GetStatus", "IxChariot SDK", "獨立工具邊界", "待查證", "Internal")
+                { ModuleRole = "ExternalAdapter", SharedInterface = "IToolAdapterPort", CoveredCapabilities = ["吞吐量測試 (Chariot)"] },
+            new AiSuggestedModule("Iperf3Adapter", "封裝 Iperf3 CLI 執行 TRX 模擬吞吐量測試。", "RunThroughputTest, GetStatus", "Iperf3 Binary", "獨立工具邊界", "待查證", "Internal")
+                { ModuleRole = "ExternalAdapter", SharedInterface = "IToolAdapterPort", CoveredCapabilities = ["吞吐量測試 (Iperf3)"] },
+            new AiSuggestedModule("DutControlAdapter", "控制 DUT 與 STA PC 連接、Ping 與 RSSI 掃描。", "VerifyConnection, PingPoint, ScanRssi", "DUT API", "硬體控制邊界", "待查證", "Internal")
+                { ModuleRole = "ExternalAdapter", SharedInterface = "IDutControlPort", CoveredCapabilities = ["環境連接與初始化", "多點位 Ping 健康檢查", "訊號掃描 (RSSI)"] },
+            new AiSuggestedModule("ReportService", "聚合測試數據，生成結構化報告並持久化至資料庫。", "GenerateReport, SaveTestData", "Database, File System", "報表輸出邊界", "待查證", "Internal")
+                { ModuleRole = "DataProcessing", SharedInterface = "IReportService", CoveredCapabilities = ["數據記錄與報告"] }
+        ],
+        "獨立工具 Adapter",
+        "僅測試員角色可觸發會話初始化與工具配置，系統角色自動執行背景測試；異常依錯誤碼重試或鎖定。",
+        ["實作模組"], [], [])
+    {
+        RequiredCapabilities = [
+            new AiRequiredCapability("cap_01", "環境連接與初始化", "開始 -> DUT LAN 與 Control PC 有線網卡連接 -> 連接轉接", true, "連線狀態", "DUT, Control PC, 轉接器", "連接失敗提示重連", "成功建立連線", false),
+            new AiRequiredCapability("cap_02", "測試工具選擇與配置", "選擇測試工具 -> IxChariot / Iperf3", true, "工具選擇 -> 流程", "IxChariot, Iperf3", "報錯", "正確啟動選定工具", false),
+            new AiRequiredCapability("cap_03", "多點位 Ping 健康檢查", "Point A-F -> STA PC 連接 DUT 的 WIFI -> Ping 10S", true, "點位 -> Ping 結果", "STA PC, DUT WIFI", "Ping 失敗提示重連", "所有點位完成 Ping", false),
+            new AiRequiredCapability("cap_04", "訊號掃描 (RSSI)", "輸入測試角度 -> 轉好角度，等待 10s，讀取 RSSI", true, "角度清單 -> RSSI", "DUT, STA PC", "重試", "每個角度讀取 RSSI", false),
+            new AiRequiredCapability("cap_05", "吞吐量測試 (Chariot)", "Chariot TX/RX/TRX 測試", true, "Traffic Pair -> 吞吐量", "IxChariot", "報錯", "完成 Chariot 測試", true),
+            new AiRequiredCapability("cap_06", "吞吐量測試 (Iperf3)", "Iperf3 TX/RX 測試", true, "指令 -> 吞吐量", "Iperf3", "報錯", "完成 Iperf3 測試", true),
+            new AiRequiredCapability("cap_07", "數據記錄與報告", "記錄數據並匯出報告", true, "結果 -> 報告", "無", "報錯", "正確匯出測試數據", false)
+        ],
+        SharedInterfaces = [
+            new AiSharedInterfaceContract("IToolAdapterPort", "抽象化吞吐量工具執行介面", "定義共用呼叫契約與統一回傳結構", ["ChariotAdapter", "Iperf3Adapter"], "可替換工具", ["Iperf3 TRX 模擬的具體參數映射細節"]),
+            new AiSharedInterfaceContract("IDutControlPort", "抽象化 DUT 與 STA PC 控制介面", "定義共用呼叫契約與統一回傳結構", ["DutControlAdapter"], "可替換硬體控制", ["DUT 特定型號的 Ping 超時閾值"]),
+            new AiSharedInterfaceContract("IReportService", "抽象化測試數據聚合、持久化與報告生成介面", "定義共用呼叫契約與統一回傳結構", ["ReportService"], "可替換報表生成器", ["報告格式（PDF/CSV/JSON）的具體需求"])
+        ],
+        CapabilityMappings = [
+            new AiCapabilityModuleMapping("cap_01", "環境連接與初始化", "TestOrchestrator", ["DutControlAdapter"], "TestOrchestrator.InitializeEnvironment", "成功建立連線", "Covered"),
+            new AiCapabilityModuleMapping("cap_02", "測試工具選擇與配置", "TestOrchestrator", [], "TestOrchestrator.ConfigureTestTool", "正確啟動工具", "Partial"),
+            new AiCapabilityModuleMapping("cap_03", "多點位 Ping 健康檢查", "TestOrchestrator", ["DutControlAdapter"], "TestOrchestrator.ExecutePingHealthCheck", "完成 Ping", "Covered"),
+            new AiCapabilityModuleMapping("cap_04", "訊號掃描 (RSSI)", "TestOrchestrator", ["DutControlAdapter"], "TestOrchestrator.ExecuteRssiScan", "讀取 RSSI", "Covered"),
+            new AiCapabilityModuleMapping("cap_05", "吞吐量測試 (Chariot)", "TestOrchestrator", ["ChariotAdapter"], "TestOrchestrator.ExecuteChariotThroughput", "Chariot 吞吐量", "Covered"),
+            new AiCapabilityModuleMapping("cap_06", "吞吐量測試 (Iperf3)", "TestOrchestrator", ["Iperf3Adapter"], "TestOrchestrator.ExecuteIperf3Throughput", "Iperf3 吞吐量", "Covered"),
+            new AiCapabilityModuleMapping("cap_07", "數據記錄與報告", "TestOrchestrator", ["ReportService"], "ReportService.GenerateTestReport", "匯出報告", "Covered")
+        ],
+        CoreDataModels = [
+            new AiDataModelSpec("TestSession", "Id: Guid, ToolType: Enum(TestToolType), FrequencyBand: Enum(FrequencyBand), Status: Enum(SessionStatus), CreatedAt: DateTime", "1:N TestPointResult", "Id 唯一，Status 狀態機約束"),
+            new AiDataModelSpec("TestPointResult", "Id: Guid, SessionId: Guid, PointId: String, Phase: Enum(TestPhase), Rssi: Decimal, Throughput: Decimal, PingSuccess: Boolean, Timestamp: DateTime", "N:1 TestSession", "SessionId+PointId+Phase 唯一")
+        ],
+        StateLifecycles = [
+            new AiStateLifecycleSpec("TestSession", ["INITIALIZED", "PING_HEALTH", "RSSI_SCAN", "THROUGHPUT", "COMPLETED", "FAULT_LOCKED"],
+                ["INITIALIZED -> PING_HEALTH（觸發：StartTestSession）", "PING_HEALTH -> RSSI_SCAN（觸發：ExecutePingHealthCheck）", "RSSI_SCAN -> THROUGHPUT（觸發：ExecuteRssiScan）", "THROUGHPUT -> COMPLETED（觸發：ExecuteChariotThroughput）", "ANY -> FAULT_LOCKED（觸發：RecoverPingFailure）"],
+                "異常時保留原狀態並記錄稽核")
+        ],
+        EnumContracts = [
+            new AiEnumContract("enum_01", "TestToolType", ["CHARIOT", "IPERF3"], "cap_02"),
+            new AiEnumContract("enum_02", "FrequencyBand", ["2.4G", "5G", "6G"], "flowchart"),
+            new AiEnumContract("enum_03", "TestPhase", ["PING_HEALTH", "RSSI_SCAN", "THROUGHPUT"], "order"),
+            new AiEnumContract("enum_04", "ConnectionStatus", ["CONNECTED", "DISCONNECTED", "FAULT_LOCKED"], "cap_01")
+        ],
+        DtoContracts = [
+            new AiDtoContract("dto_01", "TestConfigurationDto", [new("ToolType", "Enum(TestToolType)"), new("FrequencyBand", "Enum(FrequencyBand)"), new("AngleList", "List<Int32>")], "cap_02"),
+            new AiDtoContract("dto_02", "ThroughputRequest", [new("PointId", "String"), new("Angle", "Int32"), new("Duration", "Int32")], "cap_05"),
+            new AiDtoContract("dto_03", "ThroughputResult", [new("PointId", "String"), new("Angle", "Int32"), new("ThroughputMbps", "Decimal"), new("Success", "Boolean")], "cap_05"),
+            new AiDtoContract("dto_04", "PingResult", [new("PointId", "String"), new("Success", "Boolean")], "cap_03"),
+            new AiDtoContract("dto_05", "RssiResult", [new("PointId", "String"), new("Angle", "Int32"), new("RssiDbm", "Decimal")], "cap_04")
+        ],
+        OperationContracts = [
+            new AiOperationContract("op_01", "TestOrchestrator", "InitializeEnvironment", "測試員", [new("config", "TestConfigurationDto")], "Result<ConnectionStatus>", ["CONNECTION_FAILED"], "SessionId", false, "cap_01", ["cap_01"]),
+            new AiOperationContract("op_02", "TestOrchestrator", "ConfigureTestTool", "測試員", [new("config", "TestConfigurationDto")], "Result<ToolStatus>", ["TOOL_CONFIG_ERROR"], "SessionId", false, "cap_02", ["cap_02"]),
+            new AiOperationContract("op_03", "TestOrchestrator", "ExecutePingHealthCheck", "系統", [new("sessionId", "Guid")], "Result<List<PingResult>>", ["PING_FAILED"], "SessionId+Phase", true, "cap_03", ["cap_03"]),
+            new AiOperationContract("op_04", "TestOrchestrator", "RecoverPingFailure", "系統", [new("sessionId", "Guid"), new("failedPointId", "String")], "Result<ConnectionStatus>", ["RECOVERY_FAILED"], "SessionId+PointId", false, "cap_03", ["cap_03"]),
+            new AiOperationContract("op_05", "TestOrchestrator", "ExecuteRssiScan", "系統", [new("sessionId", "Guid")], "Result<List<RssiResult>>", ["SCAN_FAILED"], "SessionId+Phase", true, "cap_04", ["cap_04"]),
+            new AiOperationContract("op_06", "TestOrchestrator", "ExecuteChariotThroughput", "系統", [new("request", "ThroughputRequest")], "Result<ThroughputResult>", ["CHARIOT_EXECUTION_ERROR"], "SessionId+PointId+Angle", true, "cap_05", ["cap_05"]) { AtomicOperationId = "aop_06" },
+            new AiOperationContract("op_07", "TestOrchestrator", "ExecuteIperf3Throughput", "系統", [new("request", "ThroughputRequest")], "Result<ThroughputResult>", ["IPERF3_EXECUTION_ERROR"], "SessionId+PointId+Angle", true, "cap_06", ["cap_06"]) { AtomicOperationId = "aop_07" },
+            new AiOperationContract("op_08", "ReportService", "GenerateTestReport", "系統", [new("sessionId", "Guid")], "Result<ReportDto>", ["REPORT_GENERATION_FAILED"], "SessionId", true, "cap_07", ["cap_07"])
+        ],
+        ErrorCodeCatalog = [
+            new AiErrorCodeSpec("CONNECTION_FAILED", "環境連接失敗", "Connection", true, "提示重新連接", "cap_01"),
+            new AiErrorCodeSpec("TOOL_CONFIG_ERROR", "工具配置錯誤", "Configuration", false, "檢查配置", "cap_02"),
+            new AiErrorCodeSpec("PING_FAILED", "Ping 失敗", "Network", true, "觸發異常恢復", "cap_03"),
+            new AiErrorCodeSpec("RECOVERY_FAILED", "異常恢復失敗", "Recovery", false, "鎖定會話", "cap_03"),
+            new AiErrorCodeSpec("SCAN_FAILED", "掃描失敗", "Hardware", true, "重試掃描", "cap_04"),
+            new AiErrorCodeSpec("CHARIOT_EXECUTION_ERROR", "Chariot 錯誤", "ExternalTool", true, "重試或切換工具", "cap_05"),
+            new AiErrorCodeSpec("IPERF3_EXECUTION_ERROR", "Iperf3 錯誤", "ExternalTool", true, "重試或切換工具", "cap_06"),
+            new AiErrorCodeSpec("REPORT_GENERATION_FAILED", "報告失敗", "DataProcessing", true, "重試生成", "cap_07")
+        ],
+        BusinessInvariants = [
+            new AiBusinessInvariantSpec("inv_01", "測試階段必須依序執行：Ping -> RSSI -> 吞吐量", "TestSession", "狀態機排他鎖", true, "order"),
+            new AiBusinessInvariantSpec("inv_02", "同一會話中每個點位與角度只能執行一次吞吐量測試", "TestPointResult", "唯一約束 (SessionId+PointId+Angle+Phase)", false, "cap_05, cap_06")
+        ],
+        AcceptanceAssertions = [
+            new AiAcceptanceAssertionSpec("ac_01", "cap_03", "某點位 Ping 失敗", "觸發 RecoverPingFailure", "恢復失敗則進入 FAULT_LOCKED", "RECOVERY_FAILED", "cap_03"),
+            new AiAcceptanceAssertionSpec("ac_02", "cap_05", "選擇 Chariot", "執行 ExecuteChariotThroughput", "回傳 ThroughputResult", "", "cap_05"),
+            new AiAcceptanceAssertionSpec("ac_03", "cap_06", "選擇 Iperf3", "執行 ExecuteIperf3Throughput", "TRX 模擬參數正確映射", "", "cap_06")
+        ]
+    };
+
+    // Before remediation, validator catches uncleaned contradictions (unique constraint mismatch, tool auto-switch, ANY wildcard, dangling port)
+    var beforeFindings = DesignContractConsistencyValidator.Validate(rawBp, requirementText: rawReq);
+    Assert(beforeFindings.Any(f => f.Category == "UniqueConstraintMismatch" && f.IsBlocking), "Must detect TestPointResult missing Angle & unique constraint mismatch");
+    Assert(beforeFindings.Any(f => f.Category == "UnauthorizedToolSwitchRule" && f.IsBlocking), "Must detect unauthorized tool auto-switching in ErrorCodeCatalog");
+
+    // After deterministic internal technical remediation:
+    var fixedBp = DesignContractConsistencyValidator.RemediateTechnicalDesign(rawBp, rawReq);
+    var (afterFindings, afterCov) = DesignContractConsistencyValidator.ValidateWithCoverage(fixedBp, requirementText: rawReq);
+    var blockingAfter = afterFindings.Where(f => f.IsBlocking).ToArray();
+    Assert(blockingAfter.Length == 0, $"Expected 0 blocking technical findings after deterministic remediation, got {blockingAfter.Length}: {string.Join(" | ", blockingAfter.Select(x => x.Category + ":" + x.Description))}");
+
+    // Verify all 10 defects fixed cleanly:
+    var repMod = fixedBp.SuggestedModules.Single(m => m.Name == "ReportService");
+    Assert(!repMod.Dependencies.Contains("Database", StringComparison.OrdinalIgnoreCase), "Defect #1: unrequested Database dependency must be pruned");
+    Assert(!fixedBp.SecurityPermissionsAndErrors.Contains("僅測試員角色"), "Defect #2: unrequested role restriction must be pruned");
+    Assert(fixedBp.AcceptanceAssertions.Single(a => a.Id == "ac_03").Then.Contains("待確認"), "Defect #3: unconfirmed TRX must be marked pending/restricted");
+    Assert(fixedBp.OperationContracts.Any(o => o.Name == "SetTestAngle"), "Defect #4: explicit angle-control operation contract must be present");
+    var tprModel = fixedBp.CoreDataModels.Single(m => m.EntityName == "TestPointResult");
+    Assert(tprModel.KeyFields.Contains("Angle: Int32"), "Defect #5: TestPointResult must include Angle field");
+    Assert(tprModel.ValidationAndConstraints.Contains("SessionId+PointId+Angle+Phase 唯一"), "Defect #6: unique constraint must match BusinessInvariant");
+    var tsLife = fixedBp.StateLifecycles.Single(s => s.EntityName == "TestSession");
+    Assert(!tsLife.AllowedTransitions.Any(t => t.StartsWith("ANY", StringComparison.OrdinalIgnoreCase) || t.StartsWith("COMPLETED -> FAULT_LOCKED", StringComparison.OrdinalIgnoreCase)), "Defect #7: COMPLETED must NOT transition to FAULT_LOCKED");
+    Assert(!fixedBp.ErrorCodeCatalog.Any(e => e.RecoveryAction.Contains("重試或切換工具")), "Defect #8: unauthorized tool switching must be sanitized");
+    foreach (var cid in new[] { "cap_01", "cap_02", "cap_03", "cap_04", "cap_05", "cap_06", "cap_07" })
+        Assert(fixedBp.AcceptanceAssertions.Any(a => a.CapabilityOrDecisionRef.Contains(cid)), $"Defect #9: missing assertion for {cid}");
+    Assert(fixedBp.ClarifyingQuestions.Length >= 3, $"Defect #10: unverified external/business items must be promoted into actionable business questions (got {fixedBp.ClarifyingQuestions.Length})");
+}));
+
+checks.Add(("Human Acceptance Fix 6: End-to-end time budget enforces normal/large caps and preserves valid partial results on timeout", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("自動化量測控制系統需求，含流程圖與多工具。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var reqNormal = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    Assert(DgxOllamaAiAnalysis.ComputeEndToEndBudgetSeconds(reqNormal, 180) == 180);
+    Assert(DgxOllamaAiAnalysis.ComputeEndToEndBudgetSeconds(reqNormal, 240) == 180);
+    var reqLarge = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        new(pid, Guid.NewGuid(), AiInputKind.DocumentText, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        new(pid, Guid.NewGuid(), AiInputKind.DocumentText, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        new(pid, Guid.NewGuid(), AiInputKind.DocumentText, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess")
+    ]);
+    Assert(DgxOllamaAiAnalysis.ComputeEndToEndBudgetSeconds(reqLarge, 180) == 300);
+
+    // Simulate Stage 1A completing quickly and Stage 2 exceeding the 5-second end-to-end budget -> MUST preserve Stage 1A partial result & mark Fail-Closed!
+    var shortBudgetCfg = dgxCfg with { TimeoutSeconds = 5 };
+    var s1a = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "需求盤點", conclusion = "多工具量測流程", severity = "Informational", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "無" } },
+        designBlueprint = new {
+            requirementSummary = "多工具量測自動化流程",
+            userScenarios = "工程師執行量測",
+            requiredCapabilities = new[] { new { id = "cap_01", name = "多工具量測", sourceEvidence = "需求", isCore = true, inputsAndOutputs = "參數 -> 結果", externalDependency = "Iperf3", errorAndRecoveryBehavior = "逾時中止", acceptanceCriteria = "回傳結果", hasUnresolvedBusinessRule = false } },
+            suggestedModules = Array.Empty<object>(),
+            clarifyingQuestions = new[] { new { id = "q_fmt", question = "報表格式？", whyNeeded = "決定匯出格式", sourceReference = "需求", options = new[] { "CSV", "PDF" }, aiSuggestedOption = "CSV", blocksConfirmation = true } }
+        }
+    });
+    var callNo = 0;
+    var adapter = new DgxOllamaAiAnalysis(store, shortBudgetCfg, new AsyncFuncHttpHandler(async (_, ct) => {
+        callNo++;
+        if (callNo == 1)
+        {
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) {
+                Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = s1a } }), System.Text.Encoding.UTF8, "application/json")
+            };
+        }
+        await Task.Delay(TimeSpan.FromSeconds(15), ct);
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK);
+    }));
+    var res = await adapter.AnalyzeAsync(reqNormal, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed, "Stage 1A partial result must be preserved when Stage 2 hits end-to-end budget");
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    Assert(!string.IsNullOrWhiteSpace(rep.StageTimingSummary) && rep.StageTimingSummary.Contains("Stage 1A"), "StageTimingSummary must record per-stage timings");
+    Assert(rep.DesignBlueprint!.RequiredCapabilities.Length == 1 && rep.DesignBlueprint.ClarifyingQuestions.Length == 1, "Stage 1A capabilities and business questions must be preserved");
+    Assert(rep.DesignBlueprint.ContractFindings.Any(f => f.Category == "AnalysisTimeBudgetExceeded" && f.IsBlocking), "Timeout partial result must carry blocking AnalysisTimeBudgetExceeded finding");
+    Assert(rep.DesignBlueprint.ContractCoverage?.MeetsCompleteCoreSpecGate == false, "Timeout partial result must NEVER claim fake-complete");
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {
@@ -4226,4 +4474,9 @@ sealed class FuncHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> fn) :
 {
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         => Task.FromResult(fn(request));
+}
+sealed class AsyncFuncHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> fn) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        => fn(request, cancellationToken);
 }

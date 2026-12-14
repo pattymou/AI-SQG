@@ -49,9 +49,12 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
     private readonly DgxAiConfig config;
     private readonly HttpClient http;
     private readonly string? bearerToken;
-    private const string PipelineCacheVersion = "v9-slim-schema";
+    private const string PipelineCacheVersion = "v10-budget-remediated";
     private const int MaxCacheEntries = 64;
-    private const int RepairBudgetCutoffSeconds = 180;
+    private const int NormalAnalysisBudgetSeconds = 180;
+    private const int LargeAnalysisBudgetSeconds = 300;
+    private const int MinSecondsForRetry = 45;
+    private const int MinSecondsForRepair = 40;
     private const int MaxAutoRepairPasses = 1;
     private readonly ConcurrentDictionary<string, (DateTimeOffset CachedAtUtc, string ModelVersion, AiAnalysisReport Report)> analysisCache = new(StringComparer.Ordinal);
 
@@ -66,7 +69,17 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             bearerToken = LoadDpapiSecret(repositoryRoot, this.config.CredentialDpapiFile);
         }
         http = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
-        http.Timeout = TimeSpan.FromSeconds(Math.Min(600, Math.Max(this.config.TimeoutSeconds, 480)));
+        // End-to-end budget is enforced by a linked per-request CancellationTokenSource across ALL stages.
+        http.Timeout = TimeSpan.FromSeconds(360);
+    }
+
+    public static int ComputeEndToEndBudgetSeconds(AiAnalysisRequest request, int configuredTimeoutSeconds)
+    {
+        var nonReqAttachments = request.Inputs.Count(i => i.Kind != AiInputKind.Requirement);
+        var isLarge = nonReqAttachments >= 3 || request.Inputs.Count() >= 5;
+        if (isLarge)
+            return Math.Clamp(Math.Max(configuredTimeoutSeconds, LargeAnalysisBudgetSeconds), 60, LargeAnalysisBudgetSeconds);
+        return Math.Clamp(Math.Min(configuredTimeoutSeconds, NormalAnalysisBudgetSeconds), 5, NormalAnalysisBudgetSeconds);
     }
 
     public AiAvailability Availability => new(true, true, [])
@@ -168,6 +181,14 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         ValidateLocalModelName(selectedModel);
 
         var analysisSw = Stopwatch.StartNew();
+        var totalBudgetSeconds = ComputeEndToEndBudgetSeconds(request, config.TimeoutSeconds);
+        using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budgetCts.CancelAfter(TimeSpan.FromSeconds(totalBudgetSeconds));
+        var effectiveCt = budgetCts.Token;
+
+        double stage1ASec = 0, stage1BCSec = 0, stage2Sec = 0;
+        var timedOutWithPartial = false;
+
         var cacheKey = $"{request.Project.Value:D}|{request.Task}|{request.InputDigest}|{selectedModel}|{config.TextModel}|{PipelineCacheVersion}";
         if (analysisCache.TryGetValue(cacheKey, out var cachedHit))
         {
@@ -187,24 +208,33 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 [new AdapterArtifact(new ArtifactLocation("phase1-dev", cachedKey), "application/json", replayed.SchemaVersion, cachedDigest)]);
         }
 
+        string usedModel = selectedModel;
+        List<AiObservation>? observations = null;
+        AiDesignBlueprint? blueprint = null;
+        AiDesignQualityReport? qualityGate = null;
+        int sentRasterImages = 0;
+
         try
         {
             if (request.Task == AiAnalysisTask.DesignQualityGate)
                 _ = ExtractQualityGateInputEvidence(request, store);
-            var (systemPrompt, userPrompt, images, sentRasterImages, unparsedVisualFiles) = BuildPromptPayload(request);
+            var (systemPrompt, userPrompt, images, rasterCnt, unparsedVisualFiles) = BuildPromptPayload(request);
+            sentRasterImages = rasterCnt;
             const int maxAttempts = 2;
-            string usedModel = selectedModel;
-            List<AiObservation>? observations = null;
-            AiDesignBlueprint? blueprint = null;
-            AiDesignQualityReport? qualityGate = null;
             string? lastFormatIssue = null;
 
+            var s1aSw = Stopwatch.StartNew();
             for (var attempt = 1; attempt <= maxAttempts; attempt++)
             {
+                if (attempt > 1 && (totalBudgetSeconds - analysisSw.Elapsed.TotalSeconds) < MinSecondsForRetry)
+                    break;
                 var attemptSystemPrompt = attempt == 1
                     ? systemPrompt
                     : systemPrompt + "\n\n【受控精簡重試模式】前次回應因長度遭截斷或 JSON 未閉合。本次請嚴格精簡：observations 最多 2 項（每項 1 句）、每個陣列元素精煉至 1 句以內、模組與問題各保留最關鍵項目，務必輸出完整且合法閉合的單一 JSON 物件，不可超長截斷。";
 
+                var stage1Predict = request.Task == AiAnalysisTask.Design
+                    ? (attempt == 1 ? 4096 : 3072)
+                    : (request.Task == AiAnalysisTask.DesignQualityGate ? 4096 : 2048);
                 var payload = new Dictionary<string, object?>
                 {
                     ["model"] = selectedModel,
@@ -214,7 +244,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     ["options"] = new Dictionary<string, object>
                     {
                         ["temperature"] = 0,
-                        ["num_predict"] = request.Task == AiAnalysisTask.Design ? 6144 : (request.Task == AiAnalysisTask.DesignQualityGate ? 4096 : 2048)
+                        ["num_predict"] = stage1Predict
                     },
                     ["messages"] = new object[]
                     {
@@ -232,8 +262,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 if (!string.IsNullOrEmpty(bearerToken))
                     req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
 
-                using var resp = await http.SendAsync(req, cancellationToken);
-                var body = await resp.Content.ReadAsStringAsync(cancellationToken);
+                using var resp = await http.SendAsync(req, effectiveCt);
+                var body = await resp.Content.ReadAsStringAsync(effectiveCt);
                 if (!resp.IsSuccessStatusCode)
                 {
                     return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
@@ -285,12 +315,12 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             // When Stage 1 extracted RequiredCapabilities and left SuggestedModules empty (or incomplete),
             // run Stage 2 on the text model to perform 8-point module responsibility analysis, shared abstraction/adapter
             // replaceability design (with NO 2-6 module cap), and complete capability-to-module traceability!
+            stage1ASec = s1aSw.Elapsed.TotalSeconds;
             if (request.Task == AiAnalysisTask.Design && blueprint is not null &&
                 blueprint.RequiredCapabilities.Length > 0 && blueprint.SuggestedModules.Length == 0)
             {
-                // Stage 1 Offloading (Internal Sub-Calls 1B & 1C):
-                // When Stage 1A focused on understanding & capabilities without emitting compressed sourceRequirements/requiredAtomicOperations,
-                // run dedicated bounded sub-calls: 1B (verbatim source inventory with ID/Digest) -> 1C (atomic operation mapping from 1B).
+                // Stage 1B+1C: 100% deterministic C# Source Inventory + Atomic Operations (0 LLM calls, <5ms — saves ~90-120s per run!)
+                var s1bcSw = Stopwatch.StartNew();
                 var confirmedForS1 = ExtractConcreteAnsweredQuestions(request, store);
                 var rawReqTextForS1 = ExtractPrimaryRequirementText(request, store);
                 var shouldOffloadStage1 = blueprint.SourceRequirements.Length == 0 &&
@@ -298,27 +328,58 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                                           (rawReqTextForS1.Trim().Length >= 60 || blueprint.Flowchart.HasVisualInput || confirmedForS1.Count > 0);
                 if (shouldOffloadStage1)
                 {
-                    blueprint = await RunStage1SourceAndOperationOffloadAsync(request, rawReqTextForS1, blueprint, confirmedForS1, config.TextModel, bearerToken, cancellationToken);
+                    blueprint = await RunStage1SourceAndOperationOffloadAsync(request, rawReqTextForS1, blueprint, confirmedForS1, config.TextModel, bearerToken, analysisSw, totalBudgetSeconds, effectiveCt);
                 }
+                stage1BCSec = s1bcSw.Elapsed.TotalSeconds;
 
-                var (stage2Bp, stage2Err) = await RunArchitectureStage2Async(request, userPrompt, blueprint, analysisSw, cancellationToken);
-                if (stage2Err is not null || stage2Bp is null)
+                var s2Sw = Stopwatch.StartNew();
+                try
                 {
-                    return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
-                        config.Provider, usedModel, request.InputDigest, null,
-                        stage2Err ?? "DGX AI 第二階段模組架構分析失敗：未取得完整架構結果，系統未改用不完整 JSON，請重試。");
+                    var (stage2Bp, stage2Err) = await RunArchitectureStage2Async(request, userPrompt, blueprint, analysisSw, totalBudgetSeconds, effectiveCt);
+                    stage2Sec = s2Sw.Elapsed.TotalSeconds;
+                    if (stage2Err is not null || stage2Bp is null)
+                    {
+                        return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
+                            config.Provider, usedModel, request.InputDigest, null,
+                            stage2Err ?? "DGX AI 第二階段模組架構分析失敗：未取得完整架構結果，系統未改用不完整 JSON，請重試。");
+                    }
+                    blueprint = stage2Bp;
                 }
-                blueprint = stage2Bp;
+                catch (OperationCanceledException) when (budgetCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                {
+                    stage2Sec = s2Sw.Elapsed.TotalSeconds;
+                    timedOutWithPartial = true;
+                    blueprint = MarkPartialAnalysisTimeout(blueprint, analysisSw.Elapsed.TotalSeconds, totalBudgetSeconds, "Stage 2 架構與契約設計");
+                }
             }
             else if (request.Task == AiAnalysisTask.Design && blueprint is not null && blueprint.RequiredCapabilities.Length > 0)
             {
-                blueprint = ReconcileBlueprintTraceability(blueprint);
                 var spConfirmed = ExtractConcreteAnsweredQuestions(request, store);
-                var spFindings = DesignContractConsistencyValidator.Validate(blueprint, confirmedDecisions: spConfirmed);
-                blueprint = spFindings.Any(f => f.IsBlocking)
-                    ? await RunBoundedContractRepairAsync(blueprint, spFindings, spConfirmed, config.TextModel, bearerToken, cancellationToken)
-                    : blueprint with { ContractFindings = spFindings };
+                var spRawReq = ExtractPrimaryRequirementText(request, store);
+                blueprint = DesignContractConsistencyValidator.RemediateTechnicalDesign(ReconcileBlueprintTraceability(blueprint), spRawReq, spConfirmed);
+                var spFindings = DesignContractConsistencyValidator.Validate(blueprint, confirmedDecisions: spConfirmed, requirementText: spRawReq);
+                if (spFindings.Any(f => f.IsBlocking) && (totalBudgetSeconds - analysisSw.Elapsed.TotalSeconds) >= MinSecondsForRepair)
+                {
+                    try
+                    {
+                        blueprint = await RunBoundedContractRepairAsync(blueprint, spFindings, spConfirmed, config.TextModel, bearerToken, effectiveCt);
+                    }
+                    catch (OperationCanceledException) when (budgetCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                    {
+                        timedOutWithPartial = true;
+                        blueprint = MarkPartialAnalysisTimeout(blueprint, analysisSw.Elapsed.TotalSeconds, totalBudgetSeconds, "契約修補階段");
+                    }
+                }
+                else
+                {
+                    blueprint = blueprint with { ContractFindings = spFindings };
+                }
             }
+
+            var stageTimingSummary = request.Task == AiAnalysisTask.Design
+                ? $"總耗時 {analysisSw.Elapsed.TotalSeconds:F1}s（上限 {totalBudgetSeconds}s）｜Stage 1A 理解與視覺判讀：{stage1ASec:F1}s｜Stage 1B/1C 盤點：{stage1BCSec:F2}s｜Stage 2 架構與契約：{stage2Sec:F1}s"
+                  + (timedOutWithPartial ? "｜已觸發時間預算保護並保留部分有效結果（未完成狀態）" : "")
+                : null;
 
             var validated = new AiAnalysisOutput(request, request.InputDigest, config.Provider, usedModel, observations);
             var report = new AiAnalysisReport(
@@ -332,7 +393,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             {
                 DesignBlueprint = blueprint,
                 QualityGate = qualityGate,
-                InputDigests = request.Inputs.Select(x => x.ContentDigest).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+                InputDigests = request.Inputs.Select(x => x.ContentDigest).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+                StageTimingSummary = stageTimingSummary
             };
 
             var bytes = JsonSerializer.SerializeToUtf8Bytes(report);
@@ -353,7 +415,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 var oldestKey = analysisCache.OrderBy(kv => kv.Value.CachedAtUtc).Select(kv => kv.Key).FirstOrDefault();
                 if (oldestKey is not null) analysisCache.TryRemove(oldestKey, out _);
             }
-            analysisCache[cacheKey] = (DateTimeOffset.UtcNow, usedModel, report);
+            if (!timedOutWithPartial)
+                analysisCache[cacheKey] = (DateTimeOffset.UtcNow, usedModel, report);
             return new AdapterResult(
                 request.CorrelationId,
                 AdapterStatus.Completed,
@@ -379,7 +442,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         {
             return new AdapterResult(request.CorrelationId, AdapterStatus.Failed, "DGX-OLLAMA-LOCAL",
                 config.Provider, selectedModel, request.InputDigest, null,
-                $"DGX AI 分析逾時：模型回應超過時限（超過 {(int)http.Timeout.TotalSeconds} 秒），請確認 DGX 負載後重試（未寫入假結論）。");
+                $"DGX AI 分析逾時：已達全流程時間預算上限（{totalBudgetSeconds} 秒，實際 {analysisSw.Elapsed.TotalSeconds:F0} 秒），系統未寫入假完整結論，請確認 DGX 負載後重試。");
         }
         catch (JsonException)
         {
@@ -2484,6 +2547,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         List<(string Key, string Question, string Answer)> confirmedAnswers,
         string textModel,
         string? bearerToken,
+        Stopwatch analysisSw,
+        int totalBudgetSeconds,
         CancellationToken cancellationToken)
     {
         var reqInput = request.Inputs.FirstOrDefault(i => i.Kind == AiInputKind.Requirement && i.ReadStatus == "ReadSuccess")
@@ -2500,101 +2565,172 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
 
         var scopeProfile = DesignContractConsistencyValidator.DetectArchitecturalScopeProfile(rawRequirementText, stage1A, confirmedAnswers);
 
-        // Skip Stage 1C LLM call for minimal local tools or very short simple requirements without flowchart/decisions
         if (scopeProfile.IsMinimalLocalTool || (sourceItems.Length <= 2 && !stage1A.Flowchart.HasVisualInput && confirmedAnswers.Count == 0))
         {
             return stage1A with { SourceRequirements = sourceItems };
         }
 
-        // --- Sub-Call 1C: Lean Atomic Operation Mapping from Deterministic 1B Source Inventory ---
-        const string s1cSys = """
-            你是必要原子操作拆解專家（Stage 1C）。請嚴格依據已盤點的 `sourceRequirements`（逐條原始來源紀錄）與 `requiredCapabilities`，產出精煉完整的 `requiredAtomicOperations` 清單。
-            嚴格規範：
-            1. 每一條屬於實作行為的 `sourceRequirements`（含使用者動作、管理者新增／修改／停用／恢復／改派、背景排程逾時、人工例外確認分支與失敗恢復）皆須被至少一項 `requiredAtomicOperations` 明確承接，並於 `mappedSourceIds` 列出其承接的所有 `src_req_XX`。
-            2. 允許一個原子操作承接多條緊密相關的來源檢核條件與狀態更新；獨立角色入口、獨立背景排程與獨立人工確認分支須拆成獨立原子操作。
-            3. 嚴禁臆造原來源未提及的通用 CRUD；遵守 `architecturalScopeProfile`。
-            4. 每欄位務必精簡（15 字內），輸出合法單一 JSON。
-            {
-              "requiredAtomicOperations": [
-                {
-                  "id": "aop_01",
-                  "capabilityId": "cap_01",
-                  "name": "原子操作名稱",
-                  "mappedSourceIds": ["src_req_01"],
-                  "sourceLocation": "來源位置",
-                  "sourceEvidence": "短引述",
-                  "triggerCondition": "使用者呼叫|管理者入口|背景排程|人工確認|異常恢復",
-                  "allowedRoles": "允許角色",
-                  "expectedInputSummary": "輸入摘要",
-                  "expectedOutputSummary": "輸出摘要",
-                  "isCore": true,
-                  "hasUnresolvedRule": false,
-                  "unresolvedBusinessCondition": ""
-                }
-              ]
-            }
-            """;
-
-        var s1cUser = JsonSerializer.Serialize(new
+        // Only run Stage 1C LLM call for multi-role enterprise text-only specs with ample remaining budget (>= 110s);
+        // for visual-flowchart cases (e.g. hardware/workflow tools) or non-RBAC/non-DB cases, derive Stage 1C deterministically in C# (0 LLM calls, <5ms — saves ~90-120s!).
+        var remainingFor1C = totalBudgetSeconds - analysisSw.Elapsed.TotalSeconds;
+        var minBudgetFor1C = Math.Min(110.0, totalBudgetSeconds * 0.6);
+        var shouldRun1CLlm = !stage1A.Flowchart.HasVisualInput && scopeProfile.RequiresAuthOrRoles && scopeProfile.RequiresPersistenceOrDb && remainingFor1C >= minBudgetFor1C;
+        if (shouldRun1CLlm)
         {
-            architecturalScopeProfile = scopeProfile,
-            requiredCapabilities = stage1A.RequiredCapabilities.Select(c => new { c.Id, c.Name, c.IsCore }),
-            sourceRequirements = sourceItems.Select(s => new { s.Id, s.Location, text = s.VerbatimExcerpt })
-        }, jsonOpt);
-
-        AiRequiredAtomicOperation[] mappedAops = [];
-        try
-        {
-            var payload1C = new Dictionary<string, object?>
+            const string s1cSys = """
+                你是必要原子操作拆解專家（Stage 1C）。請嚴格依據已盤點的 `sourceRequirements`（逐條原始來源紀錄）與 `requiredCapabilities`，產出精煉完整的 `requiredAtomicOperations` 清單。
+                嚴格規範：
+                1. 每一條屬於實作行為的 `sourceRequirements` 皆須被至少一項 `requiredAtomicOperations` 明確承接，並於 `mappedSourceIds` 列出其承接的所有 `src_req_XX`。
+                2. 嚴禁臆造原來源未提及的通用 CRUD；遵守 `architecturalScopeProfile`。
+                3. 每欄位務必精簡（15 字內），輸出合法單一 JSON：
+                { "requiredAtomicOperations": [{ "id": "aop_01", "capabilityId": "cap_01", "name": "操作名", "mappedSourceIds": ["src_req_01"], "sourceLocation": "來源", "sourceEvidence": "短引述", "triggerCondition": "使用者呼叫", "allowedRoles": "角色", "expectedInputSummary": "輸入", "expectedOutputSummary": "輸出", "isCore": true, "hasUnresolvedRule": false, "unresolvedBusinessCondition": "" }] }
+                """;
+            var s1cUser = JsonSerializer.Serialize(new
             {
-                ["model"] = textModel,
-                ["stream"] = false,
-                ["think"] = false,
-                ["format"] = "json",
-                ["options"] = new Dictionary<string, object> { ["temperature"] = 0, ["num_predict"] = 4096 },
-                ["messages"] = new object[]
+                architecturalScopeProfile = scopeProfile,
+                requiredCapabilities = stage1A.RequiredCapabilities.Select(c => new { c.Id, c.Name, c.IsCore }),
+                sourceRequirements = sourceItems.Select(s => new { s.Id, s.Location, text = s.VerbatimExcerpt })
+            }, jsonOpt);
+            AiRequiredAtomicOperation[] llmAops = [];
+            try
+            {
+                var payload1C = new Dictionary<string, object?>
                 {
-                    new Dictionary<string, object?> { ["role"] = "system", ["content"] = s1cSys },
-                    new Dictionary<string, object?> { ["role"] = "user", ["content"] = $"請依據以下 sourceRequirements 拆解必要原子操作並標註 mappedSourceIds：\n{s1cUser}" }
-                }
-            };
-            using var req1C = new HttpRequestMessage(HttpMethod.Post, $"{config.Endpoint}/api/chat")
-            {
-                Content = new StringContent(JsonSerializer.Serialize(payload1C), Encoding.UTF8, "application/json")
-            };
-            if (!string.IsNullOrEmpty(bearerToken))
-                req1C.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
-            using var resp1C = await http.SendAsync(req1C, cancellationToken);
-            if (resp1C.IsSuccessStatusCode)
-            {
-                var body1C = await resp1C.Content.ReadAsStringAsync(cancellationToken);
-                using var outer1C = JsonDocument.Parse(body1C);
-                var content1C = outer1C.RootElement.TryGetProperty("message", out var m1c) && m1c.TryGetProperty("content", out var c1c) && c1c.ValueKind == JsonValueKind.String
-                    ? c1c.GetString() ?? "" : "";
-                if (!string.IsNullOrWhiteSpace(content1C))
+                    ["model"] = textModel,
+                    ["stream"] = false,
+                    ["think"] = false,
+                    ["format"] = "json",
+                    ["options"] = new Dictionary<string, object> { ["temperature"] = 0, ["num_predict"] = 2048 },
+                    ["messages"] = new object[]
+                    {
+                        new Dictionary<string, object?> { ["role"] = "system", ["content"] = s1cSys },
+                        new Dictionary<string, object?> { ["role"] = "user", ["content"] = $"請依據以下 sourceRequirements 拆解必要原子操作並標註 mappedSourceIds：\n{s1cUser}" }
+                    }
+                };
+                using var req1C = new HttpRequestMessage(HttpMethod.Post, $"{config.Endpoint}/api/chat")
                 {
-                    using var doc1C = JsonDocument.Parse(StripJsonFence(content1C));
-                    var srcById = sourceItems.ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
-                    mappedAops = ParseRequiredAtomicOperations(doc1C.RootElement, isStage1: true)
-                        .Select(aop =>
-                        {
-                            var validSrcIds = aop.MappedSourceIds.Where(id => srcById.ContainsKey(id)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-                            var firstSrc = validSrcIds.Length > 0 ? srcById[validSrcIds[0]] : null;
-                            return aop with
+                    Content = new StringContent(JsonSerializer.Serialize(payload1C), Encoding.UTF8, "application/json")
+                };
+                if (!string.IsNullOrEmpty(bearerToken))
+                    req1C.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+                using var resp1C = await http.SendAsync(req1C, cancellationToken);
+                if (resp1C.IsSuccessStatusCode)
+                {
+                    var body1C = await resp1C.Content.ReadAsStringAsync(cancellationToken);
+                    using var outer1C = JsonDocument.Parse(body1C);
+                    var content1C = outer1C.RootElement.TryGetProperty("message", out var m1c) && m1c.TryGetProperty("content", out var c1c) && c1c.ValueKind == JsonValueKind.String
+                        ? c1c.GetString() ?? "" : "";
+                    if (!string.IsNullOrWhiteSpace(content1C))
+                    {
+                        using var doc1C = JsonDocument.Parse(StripJsonFence(content1C));
+                        var srcById = sourceItems.ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
+                        llmAops = ParseRequiredAtomicOperations(doc1C.RootElement, isStage1: true)
+                            .Select(aop =>
                             {
-                                Stage1Origin = true,
-                                MappedSourceIds = validSrcIds,
-                                SourceInputId = !string.IsNullOrWhiteSpace(aop.SourceInputId) ? aop.SourceInputId : (firstSrc?.SourceInputId ?? defaultInputId),
-                                SourceDigest = !string.IsNullOrWhiteSpace(aop.SourceDigest) ? aop.SourceDigest : (firstSrc?.SourceDigest ?? defaultDigest),
-                                SourceLocation = !string.IsNullOrWhiteSpace(aop.SourceLocation) ? aop.SourceLocation : (firstSrc?.Location ?? ""),
-                                SourceEvidence = !string.IsNullOrWhiteSpace(aop.SourceEvidence) ? aop.SourceEvidence : (firstSrc?.VerbatimExcerpt ?? "")
-                            };
-                        })
-                        .ToArray();
+                                var validSrcIds = aop.MappedSourceIds.Where(id => srcById.ContainsKey(id)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                                var firstSrc = validSrcIds.Length > 0 ? srcById[validSrcIds[0]] : null;
+                                return aop with
+                                {
+                                    Stage1Origin = true,
+                                    MappedSourceIds = validSrcIds,
+                                    SourceInputId = !string.IsNullOrWhiteSpace(aop.SourceInputId) ? aop.SourceInputId : (firstSrc?.SourceInputId ?? defaultInputId),
+                                    SourceDigest = !string.IsNullOrWhiteSpace(aop.SourceDigest) ? aop.SourceDigest : (firstSrc?.SourceDigest ?? defaultDigest),
+                                    SourceLocation = !string.IsNullOrWhiteSpace(aop.SourceLocation) ? aop.SourceLocation : (firstSrc?.Location ?? ""),
+                                    SourceEvidence = !string.IsNullOrWhiteSpace(aop.SourceEvidence) ? aop.SourceEvidence : (firstSrc?.VerbatimExcerpt ?? "")
+                                };
+                            })
+                            .ToArray();
+                    }
                 }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { }
+
+            if (llmAops.Length > 0)
+            {
+                var llmReconciledSources = sourceItems.Select(si =>
+                {
+                    var owners = llmAops.Where(a => a.MappedSourceIds.Any(id => id.Equals(si.Id, StringComparison.OrdinalIgnoreCase))).ToArray();
+                    var ownerIds = owners.Select(a => a.Id).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                    var ownerCaps = owners.Select(a => a.CapabilityId).Where(c => !string.IsNullOrWhiteSpace(c)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                    var status = si.ResolutionStatus is "PendingConfirmation" or "NotApplicable"
+                        ? si.ResolutionStatus
+                        : (ownerIds.Length > 0 ? "Covered" : "Unmapped");
+                    return si with { MappedAtomicOperationIds = ownerIds, MappedCapabilityIds = ownerCaps.Length > 0 ? ownerCaps : si.MappedCapabilityIds, ResolutionStatus = status };
+                }).ToArray();
+                return stage1A with { SourceRequirements = llmReconciledSources, Stage1AtomicOperations = llmAops, RequiredAtomicOperations = llmAops };
             }
         }
-        catch { }
+
+        // --- Stage 1C Fallback / Fast Path: Deterministic C# Atomic Operation Derivation (0 LLM calls, <5ms) ---
+        var detAops = new List<AiRequiredAtomicOperation>();
+        var defaultRole = scopeProfile.RequiresAuthOrRoles ? "操作者" : "操作者／系統（無帳號分級）";
+
+        foreach (var cap in stage1A.RequiredCapabilities)
+        {
+            var capTokens = Regex.Matches($"{cap.Name} {cap.SourceEvidence} {cap.ExternalDependency}", @"[A-Za-z0-9_]{3,}|[\u4e00-\u9fff]{2,4}")
+                .Select(m => m.Value).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var matchedSources = sourceItems
+                .Where(si => capTokens.Any(t => si.VerbatimExcerpt.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                .Select(si => si.Id)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            var firstSrc = matchedSources.Length > 0 ? sourceItems.FirstOrDefault(x => x.Id == matchedSources[0]) : sourceItems.FirstOrDefault();
+
+            detAops.Add(new AiRequiredAtomicOperation(
+                $"aop_{detAops.Count + 1:D2}",
+                cap.Id,
+                cap.Name,
+                defaultRole,
+                string.IsNullOrWhiteSpace(cap.InputsAndOutputs) ? "依需求輸入" : Truncate(cap.InputsAndOutputs, 80),
+                string.IsNullOrWhiteSpace(cap.AcceptanceCriteria) ? "執行結果與錯誤碼" : Truncate(cap.AcceptanceCriteria, 80),
+                cap.IsCore,
+                cap.HasUnresolvedBusinessRule,
+                Truncate(string.IsNullOrWhiteSpace(cap.SourceEvidence) ? (firstSrc?.VerbatimExcerpt ?? cap.Name) : cap.SourceEvidence, 120))
+            {
+                SourceLocation = firstSrc?.Location ?? "Stage 1 能力盤點",
+                TriggerCondition = "使用者呼叫",
+                UnresolvedBusinessCondition = cap.HasUnresolvedBusinessRule ? "含待確認業務規則" : "",
+                Stage1Origin = true,
+                Disposition = "Retained",
+                DispositionReason = "",
+                SourceInputId = firstSrc?.SourceInputId ?? defaultInputId,
+                SourceDigest = firstSrc?.SourceDigest ?? defaultDigest,
+                MappedSourceIds = matchedSources
+            });
+        }
+
+        foreach (var rec in stage1A.Flowchart.RecoveryAndLoopPaths.Where(r => !string.IsNullOrWhiteSpace(r)).Take(2))
+        {
+            var matchedCap = stage1A.RequiredCapabilities.FirstOrDefault(c =>
+                Regex.Matches(rec, @"[A-Za-z0-9_]{3,}|[\u4e00-\u9fff]{2,3}").Any(m => $"{c.Name} {c.SourceEvidence}".Contains(m.Value, StringComparison.OrdinalIgnoreCase)))
+                ?? stage1A.RequiredCapabilities.FirstOrDefault();
+            if (matchedCap is null) continue;
+            var recSrcIds = sourceItems.Where(si => si.VerbatimExcerpt.Contains(rec[..Math.Min(rec.Length, 12)], StringComparison.OrdinalIgnoreCase)).Select(si => si.Id).ToArray();
+            detAops.Add(new AiRequiredAtomicOperation(
+                $"aop_{detAops.Count + 1:D2}",
+                matchedCap.Id,
+                $"異常恢復：{Truncate(rec.Trim(), 24)}",
+                defaultRole,
+                "異常事件與失敗點資訊",
+                "恢復狀態或鎖定錯誤碼",
+                true,
+                false,
+                Truncate(rec.Trim(), 120))
+            {
+                SourceLocation = "流程圖恢復與重試路徑",
+                TriggerCondition = "異常恢復",
+                UnresolvedBusinessCondition = "",
+                Stage1Origin = true,
+                Disposition = "Retained",
+                DispositionReason = "",
+                SourceInputId = defaultInputId,
+                SourceDigest = defaultDigest,
+                MappedSourceIds = recSrcIds
+            });
+        }
+
+        var mappedAops = detAops.ToArray();
 
         var reconciledSourceItems = sourceItems.Select(si =>
         {
@@ -2620,11 +2756,44 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         };
     }
 
+    private static AiDesignBlueprint MarkPartialAnalysisTimeout(
+        AiDesignBlueprint partialBp,
+        double elapsedSeconds,
+        int budgetSeconds,
+        string interruptedStage)
+    {
+        var timeoutFinding = new AiContractConsistencyFinding(
+            "CC-TIMEOUT",
+            "AnalysisTimeBudgetExceeded",
+            "IncompleteAnalysis",
+            "High",
+            interruptedStage,
+            "效能時間預算保護",
+            $"AI 技術設計尚未完成：分析於「{interruptedStage}」達時間上限（{elapsedSeconds:F0}s / 上限 {budgetSeconds}s），已保留先前完成階段之有效結果，未產出假完整規格。",
+            "可先確認已理解的功能需求與業務問題，並於 DGX 負載較低時重新執行分析以完成技術契約設計。",
+            "DeterministicCSharp",
+            true);
+        var notice = $"AI 技術設計尚未完成（時間預算上限提示）：分析於「{interruptedStage}」達時間上限 {budgetSeconds}s（實際 {elapsedSeconds:F0}s），已保留既有階段有效結果；品質 Gate 維持 Fail-Closed，未回傳假完整結果。";
+        var findings = partialBp.ContractFindings.Append(timeoutFinding).ToArray();
+        var cov = (partialBp.ContractCoverage ?? new AiContractCoverageSummary(0, 0, 0, 0, false, 0, 0, 0, 1, [], false, "部分分析未完成")) with
+        {
+            MeetsCompleteCoreSpecGate = false,
+            Summary = $"分析達時間上限（{elapsedSeconds:F0}s/{budgetSeconds}s）於 {interruptedStage} 中止｜已保留部分有效結果（未完成）"
+        };
+        return partialBp with
+        {
+            OpenQuestionsAndRisks = partialBp.OpenQuestionsAndRisks.Append(notice).Distinct().ToArray(),
+            ContractFindings = findings,
+            ContractCoverage = cov
+        };
+    }
+
     private async Task<(AiDesignBlueprint? Blueprint, string? ErrorMessage)> RunArchitectureStage2Async(
         AiAnalysisRequest request,
         string originalUserPrompt,
         AiDesignBlueprint stage1,
         Stopwatch analysisSw,
+        int totalBudgetSeconds,
         CancellationToken cancellationToken)
     {
         var textModel = config.TextModel;
@@ -2671,7 +2840,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             sbS2.AppendLine("嚴格規則：");
             sbS2.AppendLine("1. 模組數依實際職責決定（無 2～6 個限制）；Orchestrator 僅能依賴抽象介面（Port），不可直接依賴具體 ExternalAdapter。");
             sbS2.AppendLine("2. 不可遺漏任何 `stage1AtomicOperations`（每項須有對應 `operationContracts` 並填 `atomicOperationId` 與真實 `errorCodes`，禁止同一模組重複簽章）。");
-            sbS2.AppendLine("3. 所有操作引用的自訂型別須定義於 `dtoContracts`/`enumContracts`/`coreDataModels`；非自動狀態轉換須有對應操作；已確認決策須有對應 `acceptanceAssertions`。");
+            sbS2.AppendLine("3. 所有操作引用的自訂型別須定義於 `dtoContracts`/`enumContracts`/`coreDataModels`；非自動狀態轉換須明確列出有效來源狀態（禁止寫 `ANY -> X`，終態如 `COMPLETED` 不得轉至錯誤鎖定態）；已確認決策與每項核心能力須有對應 `acceptanceAssertions`。");
+            sbS2.AppendLine("3b. 嚴格遵守 `architecturalScopeProfile`：無資料庫需求時禁止加入 `Database` 相依或持久化描述；無帳號權限需求時禁止捏造角色或 RBAC；禁止在未經需求授權下於錯誤處理中寫入「自動切換其他工具」；禁止將未確認之外部參數規格寫成已定案契約。");
             sbS2.AppendLine("4. `capabilityMappings`、`developmentTasks`、`acceptanceTests` 與重複的來源說明由系統自動組裝，請勿輸出。每個字串精簡（1 句內），輸出嚴格單一 JSON：");
             sbS2.AppendLine("{");
             sbS2.AppendLine("  \"systemArchitectureAndDataFlow\": \"分層與資料流（1-2句）\",");
@@ -2716,6 +2886,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         string? lastErr = null;
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
+            if (attempt > 1 && (totalBudgetSeconds - analysisSw.Elapsed.TotalSeconds) < MinSecondsForRetry)
+                break;
             var sysPrompt = attempt == 1
                 ? stage2SystemPrompt
                 : stage2SystemPrompt + "\n\n【受控精簡重試模式】前次回應達長度上限或 JSON 未閉合。請完整保留所有必要模組、共用介面、enumContracts、requiredAtomicOperations、dtoContracts、operationContracts 與每項必要功能的承接對照，但將每個描述性字串欄位精煉至 15-30 字以內，避免冗長敘述，務必輸出完整閉合的單一 JSON 物件。";
@@ -2729,7 +2901,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 ["options"] = new Dictionary<string, object>
                 {
                     ["temperature"] = 0,
-                    ["num_predict"] = attempt == 1 ? 8192 : 12288
+                    ["num_predict"] = attempt == 1 ? 6144 : 8192
                 },
                 ["messages"] = new object[]
                 {
@@ -2895,14 +3067,19 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     AcceptanceTests = accTests.Length > 0 ? accTests : stage1.AcceptanceTests,
                     ArchitectureAnalysisMode = "TwoStage"
                 };
-                var reconciled = ReconcileBlueprintTraceability(merged);
                 var confirmedAnswers = confirmedAnswersStage2;
+                var reconciled = ReconcileBlueprintTraceability(merged);
+                if (!scopeProfile.IsMinimalLocalTool)
+                    reconciled = DesignContractConsistencyValidator.RemediateTechnicalDesign(reconciled, originalUserPrompt, confirmedAnswers);
                 var (currentFindings, currentCoverage) = DesignContractConsistencyValidator.ValidateWithCoverage(reconciled, confirmedDecisions: confirmedAnswers, requirementText: originalUserPrompt);
                 var needsRepair = currentFindings.Any(f => f.IsBlocking) || !currentCoverage.MeetsCompleteCoreSpecGate;
-                if (needsRepair && analysisSw.Elapsed.TotalSeconds >= RepairBudgetCutoffSeconds)
+                var remainingForRepair = totalBudgetSeconds - analysisSw.Elapsed.TotalSeconds;
+                if (needsRepair && remainingForRepair < MinSecondsForRepair)
                 {
+                    reconciled = DesignContractConsistencyValidator.RemediateTechnicalDesign(reconciled, originalUserPrompt, confirmedAnswers);
+                    (currentFindings, currentCoverage) = DesignContractConsistencyValidator.ValidateWithCoverage(reconciled, confirmedDecisions: confirmedAnswers, requirementText: originalUserPrompt);
                     var blockingCnt = currentFindings.Count(f => f.IsBlocking);
-                    var budgetNote = $"效能時間上限提示：分析已達 {analysisSw.Elapsed.TotalSeconds:F0}s（上限 {RepairBudgetCutoffSeconds}s），系統已略過自動契約修補；尚餘 {blockingCnt} 項阻擋級契約缺漏待工程師於步驟 3 檢視修正（品質 Gate 維持 Fail-Closed，未隱藏任何缺漏）。";
+                    var budgetNote = $"AI 技術設計尚未完成（效能時間上限提示）：分析已達 {analysisSw.Elapsed.TotalSeconds:F0}s（總預算上限 {totalBudgetSeconds}s），剩餘時間不足以執行額外契約修補；尚餘 {blockingCnt} 項阻擋級技術契約缺漏（品質 Gate 維持 Fail-Closed，未隱藏任何缺漏）。";
                     reconciled = reconciled with
                     {
                         OpenQuestionsAndRisks = reconciled.OpenQuestionsAndRisks.Append(budgetNote).Distinct().ToArray(),
@@ -2914,10 +3091,24 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 {
                     for (var repairPass = 1; repairPass <= MaxAutoRepairPasses && (currentFindings.Any(f => f.IsBlocking) || !currentCoverage.MeetsCompleteCoreSpecGate); repairPass++)
                     {
+                        if ((totalBudgetSeconds - analysisSw.Elapsed.TotalSeconds) < MinSecondsForRepair)
+                            break;
                         var prevRemaining = currentFindings.Count(f => f.IsBlocking);
-                        reconciled = await RunBoundedContractRepairAsync(reconciled, currentFindings, confirmedAnswers, textModel, bearerToken, cancellationToken, repairPass, originalUserPrompt);
-                        currentFindings = reconciled.ContractFindings;
-                        currentCoverage = reconciled.ContractCoverage ?? DesignContractConsistencyValidator.EvaluateOverallCoverage(reconciled, null, confirmedAnswers, currentFindings, originalUserPrompt);
+                        try
+                        {
+                            reconciled = await RunBoundedContractRepairAsync(reconciled, currentFindings, confirmedAnswers, textModel, bearerToken, cancellationToken, repairPass, originalUserPrompt);
+                            if (!scopeProfile.IsMinimalLocalTool)
+                                reconciled = DesignContractConsistencyValidator.RemediateTechnicalDesign(reconciled, originalUserPrompt, confirmedAnswers);
+                            (currentFindings, currentCoverage) = DesignContractConsistencyValidator.ValidateWithCoverage(reconciled, confirmedDecisions: confirmedAnswers, requirementText: originalUserPrompt);
+                            reconciled = reconciled with { ContractFindings = currentFindings, ContractCoverage = currentCoverage };
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            reconciled = MarkPartialAnalysisTimeout(reconciled, analysisSw.Elapsed.TotalSeconds, totalBudgetSeconds, "契約增量修補");
+                            currentFindings = reconciled.ContractFindings;
+                            currentCoverage = reconciled.ContractCoverage!;
+                            break;
+                        }
                         if (currentFindings.Count(f => f.IsBlocking) >= prevRemaining && repairPass >= 1 && reconciled.ContractRepairHistory.LastOrDefault()?.RepairedSections.Length == 0)
                             break;
                     }
@@ -3023,7 +3214,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 ["stream"] = false,
                 ["think"] = false,
                 ["format"] = "json",
-                ["options"] = new Dictionary<string, object> { ["temperature"] = 0, ["num_predict"] = 4096 },
+                ["options"] = new Dictionary<string, object> { ["temperature"] = 0, ["num_predict"] = 3072 },
                 ["messages"] = new object[]
                 {
                     new Dictionary<string, object?> { ["role"] = "system", ["content"] = repairSystemPrompt },

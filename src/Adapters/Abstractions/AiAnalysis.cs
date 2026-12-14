@@ -876,6 +876,7 @@ public sealed record AiAnalysisReport(string SchemaVersion,string InputDigest,st
     public AiDesignBlueprint? DesignBlueprint {get;init;}
     public AiDesignQualityReport? QualityGate {get;init;}
     public string[]? InputDigests {get;init;}
+    public string? StageTimingSummary {get;init;}
 }
 public sealed class AiAnalysisOutput
 {
@@ -980,6 +981,16 @@ public static class AiReadySpecBuilder
 
     public static string[] ExtractCompositeSubItems(AiRequiredCapability cap)
     {
+        return ExtractCompositeToolSubItems(cap);
+    }
+
+    /// <summary>
+    /// Extracts distinct composite external tool / protocol / engine sub-items that require independent coverage,
+    /// explicitly excluding physical hardware devices and connection endpoints (e.g., DUT, Control PC, STA PC, 轉接器, DUT WIFI)
+    /// so connection topology nouns are never mistaken for independent software modules.
+    /// </summary>
+    public static string[] ExtractCompositeToolSubItems(AiRequiredCapability cap)
+    {
         var items = new List<string>();
         static void AddSplit(List<string> target, string? raw)
         {
@@ -994,6 +1005,8 @@ public static class AiReadySpecBuilder
                 var p = part.Trim().Trim('「', '」', '『', '』', '"', '\'', '(', ')', '（', '）');
                 if (p.Length < 2) continue;
                 if (p.Equals("無", StringComparison.OrdinalIgnoreCase) || p.Equals("None", StringComparison.OrdinalIgnoreCase) || p.Equals("N/A", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (DesignContractConsistencyValidator.IsPhysicalHardwareOrEndpoint(p))
                     continue;
                 if (!target.Contains(p, StringComparer.OrdinalIgnoreCase))
                     target.Add(p);
@@ -1024,7 +1037,9 @@ public static class AiReadySpecBuilder
         string[] MissingSubItems,
         string[] MissingAtomicOps,
         bool IsComplete,
-        string StatusLabel);
+        string StatusLabel,
+        string ModuleAssignmentLabel = "",
+        string SpecCompletenessLabel = "");
 
     public sealed record InterfaceClosureRow(
         string InterfaceName,
@@ -1097,34 +1112,51 @@ public static class AiReadySpecBuilder
                         respSet.Add(col.Trim());
             }
             foreach (var sm in bp?.SuggestedModules ?? [])
-                if (activeModNames.Contains(sm.Name.Trim()) && sm.CoveredCapabilities.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)))
+                if (activeModNames.Contains(sm.Name.Trim()) && sm.CoveredCapabilities.Any(cid =>
+                    cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase) || cid.Equals(cap.Name, StringComparison.OrdinalIgnoreCase)))
                     respSet.Add(sm.Name.Trim());
             foreach (var op in activeOps)
                 if (op.CapabilityIds.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)))
                     respSet.Add(op.OwnerModule.Trim());
 
-            // Also include adopted concrete adapters of any shared interface implemented by those modules when capability covers them
+            // Expand via SharedInterface data flow: if an orchestrator depends on a SharedInterface whose active adapters match composite tools
+            var expandedSet = new HashSet<string>(respSet, StringComparer.OrdinalIgnoreCase);
+            foreach (var rn in respSet.ToArray())
+            {
+                if (!aiModByName.TryGetValue(rn, out var sm)) continue;
+                var isOrch = sm.ModuleRole.Equals("Orchestrator", StringComparison.OrdinalIgnoreCase) || rn.Contains("Orchestrator", StringComparison.OrdinalIgnoreCase);
+                if (!isOrch) continue;
+                foreach (var si in bp?.SharedInterfaces ?? [])
+                {
+                    if (!string.IsNullOrWhiteSpace(si.InterfaceName) && (sm.Dependencies ?? "").Contains(si.InterfaceName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        foreach (var ad in si.ConcreteAdapters)
+                            if (!string.IsNullOrWhiteSpace(ad) && activeModNames.Contains(ad.Trim()))
+                                expandedSet.Add(ad.Trim());
+                    }
+                }
+            }
+
             var respList = respSet.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray();
             var capOpIds = activeOps
-                .Where(o => o.CapabilityIds.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)) || respSet.Contains(o.OwnerModule.Trim()))
-                .Where(o => o.CapabilityIds.Length == 0 || o.CapabilityIds.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)))
+                .Where(o => o.CapabilityIds.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)))
                 .Select(o => o.Id)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
 
-            var subItems = ExtractCompositeSubItems(cap);
+            var subItems = ExtractCompositeToolSubItems(cap);
             var missingSubs = new List<string>();
             if (subItems.Length >= 2)
             {
                 foreach (var sub in subItems)
                 {
-                    var matched = respList.Any(rName =>
+                    var matched = expandedSet.Any(rName =>
                     {
                         aiModByName.TryGetValue(rName, out var sm);
                         var modRec = input.AdoptedModules.FirstOrDefault(am => am.Name.Equals(rName, StringComparison.OrdinalIgnoreCase));
                         var modOpsText = string.Join(" ", activeOps.Where(o => o.OwnerModule.Equals(rName, StringComparison.OrdinalIgnoreCase)).Select(o => o.Name));
                         var hay = $"{rName} {sm?.Responsibility} {sm?.InterfaceContract} {sm?.ExternalTechnology} {modRec?.InterfaceContract} {modRec?.ChangeReason} {modOpsText}";
-                        return hay.Contains(sub, StringComparison.OrdinalIgnoreCase);
+                        return DesignContractConsistencyValidator.MatchesExternalToolSubItem(hay, sub);
                     });
                     if (!matched) missingSubs.Add(sub);
                 }
@@ -1138,26 +1170,57 @@ public static class AiReadySpecBuilder
                 .Select(a => $"{a.Id} {a.Name}")
                 .ToArray();
 
+            // Strictly distinguish "已有負責模組" vs "設計規格已完整" — NEVER mark a capability lacking operation contracts as complete!
+            var hasExplicitOpContract = capOpIds.Length > 0;
             var mappingMarkedMissing = capMapById.TryGetValue(cap.Id, out var cm2)
                 && !string.Equals(cm2.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase);
             var isComplete = respList.Length > 0
+                && hasExplicitOpContract
                 && missingSubs.Count == 0
                 && missingAtomics.Length == 0
                 && !mappingMarkedMissing;
 
+            var modAssignLabel = respList.Length > 0 ? "已有負責模組" : "未指派負責模組";
+            string specCompLabel;
             string statusLabel;
             if (respList.Length == 0)
+            {
+                specCompLabel = "設計規格缺口（無負責模組，阻擋）";
                 statusLabel = "未承接（無採納模組，阻擋）";
+            }
             else if (missingSubs.Count > 0)
-                statusLabel = $"未完整承接（缺少子項目：{string.Join("、", missingSubs)}，阻擋）";
+            {
+                var extraOpGap = !hasExplicitOpContract ? "；且缺少操作契約" : "";
+                specCompLabel = $"未完整承接（缺少子項目：{string.Join("、", missingSubs)}，阻擋）{extraOpGap}";
+                statusLabel = specCompLabel;
+            }
             else if (missingAtomics.Length > 0)
-                statusLabel = $"未完整承接（缺少子操作契約：{string.Join("、", missingAtomics)}，阻擋）";
+            {
+                specCompLabel = $"未完整承接（缺少子操作契約：{string.Join("、", missingAtomics)}，阻擋）";
+                statusLabel = specCompLabel;
+            }
+            else if (!hasExplicitOpContract)
+            {
+                specCompLabel = "AI 技術設計尚未完成（已有負責模組，但缺少操作契約，不可標示已完整承接）";
+                statusLabel = specCompLabel;
+            }
             else if (mappingMarkedMissing)
-                statusLabel = $"未完整承接（{cm2!.CoverageStatus}，阻擋）";
+            {
+                specCompLabel = $"未完整承接（{cm2!.CoverageStatus}，阻擋）";
+                statusLabel = specCompLabel;
+            }
+            else if (cap.HasUnresolvedBusinessRule)
+            {
+                specCompLabel = "設計規格已具內部契約（含待確認業務規則，限模擬驗證）";
+                statusLabel = "已完整承接（Covered｜含待確認業務規則）";
+            }
             else
+            {
+                specCompLabel = "設計規格已完整｜已完整承接（Covered）";
                 statusLabel = "已完整承接（Covered）";
+            }
 
-            capRows.Add(new(cap, respList, capOpIds, missingSubs.ToArray(), missingAtomics, isComplete, statusLabel));
+            capRows.Add(new(cap, respList, capOpIds, missingSubs.ToArray(), missingAtomics, isComplete, statusLabel, modAssignLabel, specCompLabel));
         }
 
         // C. Interface dependency closure & contract audit
@@ -1372,9 +1435,10 @@ public static class AiReadySpecBuilder
 
         if (capRows.Count > 0)
         {
-            sb.AppendLine("### 原始必要功能 → 完整負責模組與操作契約 → 承接狀態");
-            sb.AppendLine("| 功能識別 | 必要功能名稱 | 性質 | 負責採納模組（完整） | 對應操作契約 | 承接狀態 | 外部依賴 | 來源證據 |");
-            sb.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- |");
+            sb.AppendLine("### 原始必要功能 → 負責模組與設計規格完整性對照");
+            sb.AppendLine("> 說明：嚴格區分「已有負責模組」與「設計規格已完整」；缺少操作契約或必要子項目者，絕不標示為已完整承接。");
+            sb.AppendLine("| 功能識別 | 必要功能名稱 | 性質 | 負責採納模組 | 負責模組狀態 | 對應操作契約 | 設計規格完整性 | 外部依賴 | 來源證據 |");
+            sb.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
             foreach (var cr in capRows)
             {
                 var modsDisp = cr.ResponsibleAdoptedModules.Length > 0
@@ -1383,7 +1447,9 @@ public static class AiReadySpecBuilder
                 var opsDisp = cr.MappedOperationIds.Length > 0
                     ? string.Join("、", cr.MappedOperationIds.Select(id => $"`{id}`"))
                     : "缺口：無操作契約";
-                sb.AppendLine($"| `{cr.Capability.Id}` | {cr.Capability.Name} | {(cr.Capability.IsCore ? "核心" : "選用")} | {modsDisp} | {opsDisp} | {cr.StatusLabel} | {cr.Capability.ExternalDependency} | {cr.Capability.SourceEvidence} |");
+                var modState = string.IsNullOrWhiteSpace(cr.ModuleAssignmentLabel) ? (cr.ResponsibleAdoptedModules.Length > 0 ? "已有負責模組" : "未指派負責模組") : cr.ModuleAssignmentLabel;
+                var specState = string.IsNullOrWhiteSpace(cr.SpecCompletenessLabel) ? cr.StatusLabel : cr.SpecCompletenessLabel;
+                sb.AppendLine($"| `{cr.Capability.Id}` | {cr.Capability.Name} | {(cr.Capability.IsCore ? "核心" : "選用")} | {modsDisp} | {modState} | {opsDisp} | {specState} | {cr.Capability.ExternalDependency} | {cr.Capability.SourceEvidence} |");
             }
             sb.AppendLine();
         }

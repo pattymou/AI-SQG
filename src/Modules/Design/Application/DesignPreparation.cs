@@ -55,36 +55,27 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
             }).ToArray();
             saved=saved with{Documents=reconciled};
         }
-        var questions=(saved.ReadCompleted && !saved.AiAnalysisCurrent)?Questions(d.Text,saved.Documents,saved.Answers):[];
-        var documentReady=saved.Documents.All(x=>x.Status=="ReadSuccess" || !string.IsNullOrWhiteSpace(x.HumanSummary)&&x.ConfirmedBy is not null);
-        var pendingList=new List<string>();
-        if(!saved.AiAnalysisCurrent) {
-            pendingList.AddRange(Questions(d.Text,saved.Documents,saved.Answers).Select(q=>QuestionLabel(q.Id)+"：尚未提供，待確認。"));
-        } else if(saved.ActiveAiQuestionIds is {Length:>0}) {
-            foreach(var qid in saved.ActiveAiQuestionIds) {
-                if(saved.Answers.TryGetValue(qid,out var ans) && !string.IsNullOrWhiteSpace(ans)) continue;
-                if(saved.QuestionCatalog.TryGetValue(qid,out var qm) && !string.IsNullOrWhiteSpace(qm.QuestionText)) {
-                    var extra=new List<string>();
-                    if(!string.IsNullOrWhiteSpace(qm.WhyNeeded)) extra.Add("原因："+qm.WhyNeeded);
-                    if(!string.IsNullOrWhiteSpace(qm.AiSuggestedOption)) extra.Add("AI 建議："+qm.AiSuggestedOption);
-                    if(!string.IsNullOrWhiteSpace(qm.ImpactSummary)) extra.Add("影響："+qm.ImpactSummary);
-                    pendingList.Add(extra.Count>0 ? $"{qm.QuestionText}（{string.Join("；",extra)}）" : qm.QuestionText+"（待決定）。");
+        // Lazily auto-resolve legacy pure-technical CandidatePending dispositions (e.g. SharedKernel) on read without mutating DB history
+        if(saved.ModuleDispositions is {Length:>0}) {
+            var adoptedSetRead=saved.ProposalIds.ToHashSet();
+            var adoptedTextRead=string.Join(" ",d.Proposals.Where(x=>adoptedSetRead.Contains(x.ProposalId)).Select(x=>$"{x.Responsibility} {x.InterfaceContract} {x.ChangeReason}"));
+            var normalizedDisps=saved.ModuleDispositions.Select(md=>{
+                if(md.Status=="CandidatePending" && !adoptedSetRead.Contains(md.ProposalId)) {
+                    var pr=d.Proposals.FirstOrDefault(x=>x.ProposalId==md.ProposalId);
+                    if(DesignContractConsistencyValidator.IsPureTechnicalArchitectureModule(md.ModuleName,pr?.InterfaceContract,pr?.ChangeReason) &&
+                       !adoptedTextRead.Contains(md.ModuleName,StringComparison.OrdinalIgnoreCase)) {
+                        return md with{
+                            Status="Superseded",
+                            Action="AutoResolvedTechnical",
+                            Reason="屬純技術架構元件（如 SharedKernel／DTO／共用底層），目前採納之有效模組與介面契約已自足且無相依需求，由系統自動整併移除（歷史紀錄保留供稽核，無須一般工程師手動勾選）。"
+                        };
+                    }
                 }
-            }
+                return md;
+            }).ToArray();
+            saved=saved with{ModuleDispositions=normalizedDisps};
         }
-        foreach(var a in saved.Answers.Where(a=>IsUncertain(a.Value))) {
-            var qLabel=saved.QuestionCatalog.TryGetValue(a.Key,out var qm)&&!string.IsNullOrWhiteSpace(qm.QuestionText)?qm.QuestionText:QuestionLabel(a.Key);
-            var hint=saved.QuestionCatalog.TryGetValue(a.Key,out var qm2)&&!string.IsNullOrWhiteSpace(qm2.AiSuggestedOption)?$"；AI 建議：{qm2.AiSuggestedOption}":"";
-            pendingList.Add($"{qLabel}：{a.Value}（待確認，不會重複追問{hint}）。");
-        }
-        foreach(var x in saved.Documents.Where(x=>!x.IsSystemGenerated && x.Status!="ReadSuccess" && (string.IsNullOrWhiteSpace(x.HumanSummary)||x.ConfirmedBy is null||IsUncertain(x.HumanSummary)))) {
-            if(saved.AiAnalysisCurrent && saved.HasVisualFlowchart && IsRasterName(x.FileName))
-                continue;
-            var msg=x.Status=="Uploaded"?"尚未讀取":x.Status=="ReadFailed"?"讀取失敗":"圖片或流程語意尚未經視覺 AI 判讀，需人工補充確認";
-            pendingList.Add($"{x.FileName}：{msg}。");
-        }
-        var pending=pendingList.Distinct(StringComparer.Ordinal).ToArray();
-        var blockers=(!saved.ReadCompleted?new[]{"尚未完成文件讀取；可先看初稿，正式送審前需讀取並核對結果。"}:Array.Empty<string>()).Concat(pending).ToArray();
+        var (questions,pending,blockers,documentReady)=ComputeDerivedQuestionsAndPending(d,saved);
         var actualDigest=ProposalDigest(d,saved.ProposalIds);
         var complete=saved.ReadCompleted && documentReady && blockers.Length==0 && saved.ProposalIds.Length>0 && actualDigest==saved.ProposalDigest && saved.DesignText.Length>=30;
         var returned=s.Query("SELECT max(a.decided_at)::text FROM governance.approval a JOIN design.design_version v ON (v.project_id,v.id)=(a.project_id,a.design_version_id) WHERE v.project_id=$1::uuid AND v.intake_id=$2::uuid AND a.purpose='DesignBaseline' AND a.decision='ChangesRequested'",p.ToString(),i.ToString())[0][0];
@@ -349,7 +340,8 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                 state=state with{Confirmed=true,ConfirmedBy=actor.Subject};break;
             default:throw new ArgumentException("未知的設計準備操作。");
         }
-        Save(s,p,i,state with{RecordedAt=DateTimeOffset.UtcNow});
+        var (recompQ,recompPending,recompBlockers,_)=ComputeDerivedQuestionsAndPending(d,state);
+        Save(s,p,i,state with{Questions=recompQ,PendingItems=recompPending,ApprovalBlockers=recompBlockers,RecordedAt=DateTimeOffset.UtcNow});
     }
     public void RequireReady(IDataSession s,Guid p,Guid i,Guid[] proposals) {
         var state=Read(s,p,i);
@@ -496,6 +488,27 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                 continue;
             }
 
+            // Pure technical architecture modules (e.g. SharedKernel, CommonDtos, BaseRepository) are resolved automatically by AI/system rules
+            // rather than pushing technical architecture checkboxes onto non-coder engineers (full history preserved for audit).
+            if(DesignContractConsistencyValidator.IsPureTechnicalArchitectureModule(prev.Responsibility,prev.InterfaceContract,prev.ChangeReason))
+            {
+                var adoptedDepsJoined=string.Join(" ",finalAdoptedProps.Select(x=>$"{x.InterfaceContract} {x.ChangeReason}"));
+                var prevImpls=ExtractImplementedInterfaces(prev);
+                var isReferencedByActive=adoptedDepsJoined.Contains(prev.Responsibility,StringComparison.OrdinalIgnoreCase)
+                    || prevImpls.Any(pi=>adoptedDepsJoined.Contains(pi,StringComparison.OrdinalIgnoreCase));
+                if(isReferencedByActive)
+                {
+                    adoptedSet.Add(prev.ProposalId);
+                    adoptedList.Add(prev.ProposalId);
+                    disps.Add(new(prev.ProposalId,prev.Responsibility,"Adopted","DependencyRequired",[],"因已採納模組相依於此技術基礎元件，由系統自動納入以維持相依閉環",nowUtc));
+                }
+                else
+                {
+                    disps.Add(new(prev.ProposalId,prev.Responsibility,"Superseded","AutoResolvedTechnical",[],"屬純技術架構元件（如 SharedKernel／DTO／共用底層），目前採納之有效模組與介面契約已自足且無相依需求，系統自動移除以簡化架構（歷史紀錄保留供稽核，不要求業務工程師手動決策）",nowUtc));
+                }
+                continue;
+            }
+
             var handoff=DesignContractConsistencyValidator.MatchEvidenceBackedSuccessors(
                 new DesignContractConsistencyValidator.ModuleHandoffCandidate(prev.Responsibility,prev.InterfaceContract,prev.ChangeReason),
                 activeCandidates);
@@ -509,7 +522,42 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
             }
         }
 
-        return (finalIds,disps);
+        return (adoptedList.Distinct().ToArray(),disps);
+    }
+
+    private static (PreparationQuestion[] Questions,string[] Pending,string[] Blockers,bool DocumentReady) ComputeDerivedQuestionsAndPending(IntakeDetails d,PreparationState saved)
+    {
+        var questions=(saved.ReadCompleted && !saved.AiAnalysisCurrent)?Questions(d.Text,saved.Documents,saved.Answers):[];
+        var documentReady=saved.Documents.All(x=>x.Status=="ReadSuccess" || !string.IsNullOrWhiteSpace(x.HumanSummary)&&x.ConfirmedBy is not null || (saved.AiAnalysisCurrent && saved.HasVisualFlowchart && IsRasterName(x.FileName)));
+        var pendingList=new List<string>();
+        if(!saved.AiAnalysisCurrent) {
+            pendingList.AddRange(Questions(d.Text,saved.Documents,saved.Answers).Select(q=>QuestionLabel(q.Id)+"：尚未提供，待確認。"));
+        } else if(saved.ActiveAiQuestionIds is {Length:>0}) {
+            foreach(var qid in saved.ActiveAiQuestionIds) {
+                if(saved.Answers.TryGetValue(qid,out var ans) && !string.IsNullOrWhiteSpace(ans)) continue;
+                if(saved.QuestionCatalog.TryGetValue(qid,out var qm) && !string.IsNullOrWhiteSpace(qm.QuestionText)) {
+                    var extra=new List<string>();
+                    if(!string.IsNullOrWhiteSpace(qm.WhyNeeded)) extra.Add("原因："+qm.WhyNeeded);
+                    if(!string.IsNullOrWhiteSpace(qm.AiSuggestedOption)) extra.Add("AI 建議："+qm.AiSuggestedOption);
+                    if(!string.IsNullOrWhiteSpace(qm.ImpactSummary)) extra.Add("影響："+qm.ImpactSummary);
+                    pendingList.Add(extra.Count>0 ? $"{qm.QuestionText}（{string.Join("；",extra)}）" : qm.QuestionText+"（待決定）。");
+                }
+            }
+        }
+        foreach(var a in saved.Answers.Where(a=>IsUncertain(a.Value))) {
+            var qLabel=saved.QuestionCatalog.TryGetValue(a.Key,out var qm)&&!string.IsNullOrWhiteSpace(qm.QuestionText)?qm.QuestionText:QuestionLabel(a.Key);
+            var hint=saved.QuestionCatalog.TryGetValue(a.Key,out var qm2)&&!string.IsNullOrWhiteSpace(qm2.AiSuggestedOption)?$"；AI 建議：{qm2.AiSuggestedOption}":"";
+            pendingList.Add($"{qLabel}：{a.Value}（待確認，不會重複追問{hint}）。");
+        }
+        foreach(var x in saved.Documents.Where(x=>!x.IsSystemGenerated && x.Status!="ReadSuccess" && (string.IsNullOrWhiteSpace(x.HumanSummary)||x.ConfirmedBy is null||IsUncertain(x.HumanSummary)))) {
+            if(saved.AiAnalysisCurrent && saved.HasVisualFlowchart && IsRasterName(x.FileName))
+                continue;
+            var msg=x.Status=="Uploaded"?"尚未讀取":x.Status=="ReadFailed"?"讀取失敗":"圖片或流程語意尚未經視覺 AI 判讀，需人工補充確認";
+            pendingList.Add($"{x.FileName}：{msg}。");
+        }
+        var pending=pendingList.Distinct(StringComparer.Ordinal).ToArray();
+        var blockers=(!saved.ReadCompleted?new[]{"尚未完成文件讀取；可先看初稿，正式送審前需讀取並核對結果。"}:Array.Empty<string>()).Concat(pending).ToArray();
+        return (questions,pending,blockers,documentReady);
     }
 
     private static Dictionary<string,SavedQuestionMetadata> MergeQuestionCatalog(Dictionary<string,SavedQuestionMetadata>? existing,Dictionary<string,SavedQuestionMetadata>? updates) {

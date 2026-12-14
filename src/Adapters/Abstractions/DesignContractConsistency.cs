@@ -283,20 +283,25 @@ public static class DesignContractConsistencyValidator
         var negState = ExplicitNeg(@"(?:無狀態機|不需狀態機|無狀態流轉|no\s+state\s*machine)");
         var negExt = ExplicitNeg(@"(?:無外部系統|無網路|不連網|純離線|無第三方|no\s+network|no\s+external)");
 
-        var hasAuthPos = Positive(@"(?:權限|角色|登入|帳號|管理者|管理員|審核者|操作員|一般員工|租戶|RBAC|OIDC|SSO|JWT|authorization|permission|role|admin|tenant|multi[- ]user)") ||
-            (bp?.RequiredAtomicOperations.Any(a => !string.IsNullOrWhiteSpace(a.AllowedRoles) &&
-                !a.AllowedRoles.Equals("None", StringComparison.OrdinalIgnoreCase) &&
-                !a.AllowedRoles.Equals("無", StringComparison.OrdinalIgnoreCase) &&
-                !a.AllowedRoles.Equals("Any", StringComparison.OrdinalIgnoreCase) &&
-                !a.AllowedRoles.Equals("LocalUser", StringComparison.OrdinalIgnoreCase)) ?? false);
+        // Evidence-driven scope detection: strictly check requirement text, confirmed decisions, and Stage 1 source evidence
+        // (NEVER let AI-hallucinated CoreDataModels or invented AllowedRoles self-justify Database or Auth/RBAC!)
+        var sourceOnlyRaw = string.Join("\n", new[]
+        {
+            requirementText ?? "",
+            bp?.RequirementSummary ?? "",
+            string.Join("\n", (bp?.SourceRequirements ?? []).Select(s => s.VerbatimExcerpt)),
+            string.Join("\n", (confirmedDecisions ?? []).Select(d => $"{d.QuestionText} {d.Answer}"))
+        }.Where(s => !string.IsNullOrWhiteSpace(s)));
+        bool SourcePositive(string pattern) => Regex.IsMatch(sourceOnlyRaw, pattern, RegexOptions.IgnoreCase);
 
-        var hasDbPos = Positive(@"(?:資料庫|資料表|儲存|歷史紀錄|歷程|查詢紀錄|主檔|累計|SQL|PostgreSQL|MySQL|Mongo|database|persist|repository|audit\s*log|table)") ||
-            (bp?.CoreDataModels.Length > 0);
+        var hasAuthPos = SourcePositive(@"(?:權限|角色|登入|帳號|管理者|管理員|審核者|審批|簽核|主管|一般員工|租戶|多使用者|權限分級|RBAC|OIDC|SSO|JWT|authorization|permission|role|admin|tenant|multi[- ]user)");
 
-        var hasStatePos = Positive(@"(?:狀態機|狀態轉換|生命週期|簽核|審核|核准|駁回|鎖定|停用|維修中|取消|逾時|重試|state\s*machine|lifecycle|status\s*transition|workflow)") ||
+        var hasDbPos = SourcePositive(@"(?:資料庫|資料表|持久化|歷史紀錄|歷史查詢|歷程|查詢紀錄|主檔|累計|SQL|PostgreSQL|MySQL|Mongo|SQLite|database|persist|repository|audit\s*log|table|工單|預約|訂單|報修|資產|庫存|借用|簽核|審核|派工|排班|帳務)");
+
+        var hasStatePos = Positive(@"(?:狀態機|狀態轉換|生命週期|簽核|審核|核准|駁回|鎖定|停用|維修中|取消|逾時|重試|異常恢復|恢復流程|state\s*machine|lifecycle|status\s*transition|workflow)") ||
             (bp?.StateLifecycles.Length > 0);
 
-        var hasExtPos = Positive(@"(?:外部系統|外部\s*API|閘道|第三方|硬體|設備|儀器|通訊協定|串接|Email|Teams|SMTP|Webhook|REST\s*API|HTTP|gateway|device|controller|adapter|sensor|ITSM)") ||
+        var hasExtPos = Positive(@"(?:外部系統|外部\s*API|閘道|第三方|硬體|設備|儀器|通訊協定|串接|Email|Teams|SMTP|Webhook|REST\s*API|HTTP|gateway|device|controller|adapter|sensor|ITSM|chariot|iperf|ping|serial|com\s*port)") ||
             (bp?.SharedInterfaces.Length > 0) ||
             (bp?.RequiredCapabilities.Any(c => !string.IsNullOrWhiteSpace(c.ExternalDependency) &&
                 !c.ExternalDependency.Contains("無", StringComparison.Ordinal) &&
@@ -309,9 +314,11 @@ public static class DesignContractConsistencyValidator
         var isMinimal = (negAuth && negDb && negState && negExt) ||
                         (explicitLocalTool && !hasAuthPos && !hasDbPos && !hasStatePos && !hasExtPos && !hasMultiImpl);
 
-        // Only forbid a layer when explicitly negated in source OR verified as a minimal local tool!
-        var hasAuth = !negAuth && (!isMinimal || hasAuthPos);
-        var hasDb = !negDb && (!isMinimal || hasDbPos);
+        // Require positive source evidence for Auth/RBAC and Database persistence when source requirement text is supplied;
+        // if requirementText is completely empty (legacy unit fixtures passing only bp), fall back cleanly to bp signals.
+        var hasSourceText = !string.IsNullOrWhiteSpace(sourceOnlyRaw);
+        var hasAuth = !negAuth && (hasSourceText ? hasAuthPos : (!isMinimal || hasAuthPos));
+        var hasDb = !negDb && (hasSourceText ? hasDbPos : (!isMinimal || (bp?.CoreDataModels.Length > 0)));
         var hasState = !negState && (!isMinimal || hasStatePos);
         var hasExt = !negExt && (!isMinimal || hasExtPos);
         var summary = $"Auth/RBAC={(hasAuth ? "是" : "否")}｜DB={(hasDb ? "是" : "否")}｜StateMachine={(hasState ? "是" : "否")}｜External={(hasExt ? "是" : "否")}｜Replaceable={(hasMultiImpl ? "是" : "否")}｜MinimalTool={(isMinimal ? "是" : "否")}";
@@ -1129,16 +1136,38 @@ public static class DesignContractConsistencyValidator
                 isBlocking: true);
         }
 
-        // CHECK 1D: Composite Capability Sub-Item Coverage — multi-tool / multi-sub-item core capabilities MUST cover every sub-item!
+        // CHECK 1D: Composite Capability Sub-Item Coverage — distinguish external tools/protocols vs physical devices/endpoints,
+        // and evaluate coverage via actual operation contracts, data flow, and shared-interface concrete adapters (NOT raw name matching on hardware!)
         var capMapLookup = bp.CapabilityMappings
             .GroupBy(m => m.CapabilityId, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
         var bpModLookup1d = bp.SuggestedModules
             .GroupBy(m => m.Name.Trim(), StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var sifImplsByName1d = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var si in bp.SharedInterfaces)
+        {
+            if (string.IsNullOrWhiteSpace(si.InterfaceName)) continue;
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var ad in si.ConcreteAdapters)
+                if (!string.IsNullOrWhiteSpace(ad) && moduleNames.Contains(ad.Trim()))
+                    set.Add(ad.Trim());
+            sifImplsByName1d[si.InterfaceName.Trim()] = set;
+        }
+        foreach (var sm in bp.SuggestedModules)
+        {
+            if (!moduleNames.Contains(sm.Name.Trim()) || string.IsNullOrWhiteSpace(sm.SharedInterface)) continue;
+            foreach (var tok in ParseDependencyTokens(sm.SharedInterface))
+            {
+                if (!sifImplsByName1d.TryGetValue(tok, out var set))
+                    sifImplsByName1d[tok] = set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                set.Add(sm.Name.Trim());
+            }
+        }
+
         foreach (var cap in bp.RequiredCapabilities.Where(c => c.IsCore))
         {
-            var subItems = AiReadySpecBuilder.ExtractCompositeSubItems(cap);
+            var subItems = AiReadySpecBuilder.ExtractCompositeToolSubItems(cap);
             if (subItems.Length < 2) continue;
             var responsibleNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (capMapLookup.TryGetValue(cap.Id, out var cm))
@@ -1150,21 +1179,50 @@ public static class DesignContractConsistencyValidator
                         responsibleNames.Add(col.Trim());
             }
             foreach (var sm in bp.SuggestedModules)
-                if (moduleNames.Contains(sm.Name.Trim()) && sm.CoveredCapabilities.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)))
+                if (moduleNames.Contains(sm.Name.Trim()) && sm.CoveredCapabilities.Any(cid =>
+                    cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase) || cid.Equals(cap.Name, StringComparison.OrdinalIgnoreCase)))
                     responsibleNames.Add(sm.Name.Trim());
             foreach (var op in bp.OperationContracts)
                 if (moduleNames.Contains(op.OwnerModule.Trim()) && op.CapabilityIds.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)))
                     responsibleNames.Add(op.OwnerModule.Trim());
 
+            // Expand via data flow: if an orchestrator/coordinator responsible for this capability injects a SharedInterface,
+            // include active concrete adapters implementing that port when checking tool/protocol coverage.
+            var expandedNames = new HashSet<string>(responsibleNames, StringComparer.OrdinalIgnoreCase);
+            foreach (var rName in responsibleNames.ToArray())
+            {
+                if (!bpModLookup1d.TryGetValue(rName, out var rMod)) continue;
+                var isOrch = rMod.ModuleRole.Equals("Orchestrator", StringComparison.OrdinalIgnoreCase)
+                    || rName.Contains("Orchestrator", StringComparison.OrdinalIgnoreCase)
+                    || rName.Contains("Coordinator", StringComparison.OrdinalIgnoreCase);
+                if (!isOrch) continue;
+                foreach (var depTok in ParseDependencyTokens(rMod.Dependencies))
+                {
+                    if (sifImplsByName1d.TryGetValue(depTok, out var impls))
+                    {
+                        foreach (var impl in impls)
+                            expandedNames.Add(impl);
+                    }
+                }
+            }
+
+            // Also verify whether the capability actually has at least one operation contract on active modules
+            var capOps = bp.OperationContracts
+                .Where(o => moduleNames.Contains(o.OwnerModule.Trim()) &&
+                    (o.CapabilityIds.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)) ||
+                     expandedNames.Contains(o.OwnerModule.Trim())))
+                .ToArray();
+
             var missingSubs = new List<string>();
             foreach (var sub in subItems)
             {
-                var covered = responsibleNames.Any(rName =>
+                var covered = expandedNames.Any(rName =>
                 {
                     bpModLookup1d.TryGetValue(rName, out var sm);
-                    var modOps = string.Join(" ", bp.OperationContracts.Where(o => o.OwnerModule.Equals(rName, StringComparison.OrdinalIgnoreCase)).Select(o => $"{o.Name} {string.Join(" ", o.Parameters.Select(p => p.Name + " " + p.Type))}"));
+                    var modOps = string.Join(" ", capOps.Where(o => o.OwnerModule.Equals(rName, StringComparison.OrdinalIgnoreCase))
+                        .Select(o => $"{o.Name} {string.Join(" ", o.Parameters.Select(p => p.Name + " " + p.Type))} {o.ReturnType}"));
                     var hay = $"{rName} {sm?.Responsibility} {sm?.InterfaceContract} {sm?.ExternalTechnology} {modOps}";
-                    return hay.Contains(sub, StringComparison.OrdinalIgnoreCase);
+                    return MatchesExternalToolSubItem(hay, sub);
                 });
                 if (!covered) missingSubs.Add(sub);
             }
@@ -1173,8 +1231,8 @@ public static class DesignContractConsistencyValidator
                 Add("IncompleteCompositeCapabilityCoverage", "DesignContradiction", "High",
                     $"Capability:{cap.Id}",
                     cap.SourceEvidence,
-                    $"複合必要功能「{cap.Id} {cap.Name}」包含多項子項目（{string.Join("、", subItems)}），但目前採納之負責模組未完整承接：{string.Join("、", missingSubs)}；不得僅憑部分承接即標示 Covered。",
-                    $"為缺少之子項目（{string.Join("、", missingSubs)}）補齊對應之獨立採納模組與操作契約。",
+                    $"複合必要功能「{cap.Id} {cap.Name}」包含多項獨立工具／協定子項目（{string.Join("、", subItems)}），但目前採納之負責模組與操作契約未完整承接：{string.Join("、", missingSubs)}；不得僅憑部分承接即標示 Covered。",
+                    $"為缺少之工具／協定子項目（{string.Join("、", missingSubs)}）補齊對應之獨立採納模組與操作契約。",
                     isBlocking: true);
             }
         }
@@ -1766,13 +1824,18 @@ public static class DesignContractConsistencyValidator
                 }
             }
         }
+        var bareMethodVerbPrefixRx = new Regex(@"^(Get|Set|Create|Update|Delete|Remove|Add|Run|Execute|Start|Stop|Generate|Export|Import|Save|Load|Read|Write|Send|Publish|Notify|Check|Verify|Validate|Scan|Ping|Connect|Disconnect|Rotate|Configure|Initialize|Recover|Handle|Query|List|Find|Search|Fetch|Parse|Build|Render|Compute|Calculate|Process|Submit|Approve|Reject|Cancel|Close|Lock|Unlock|Reset)[A-Z]", RegexOptions.Compiled);
         foreach (var m in modules)
         {
             if (string.IsNullOrWhiteSpace(m.InterfaceContract)) continue;
-            // Only flag explicit *Dto / *Request / *Response / *Result types referenced in active module prose if not covered by authoritative ops
+            // Skip bare comma-separated method name lists (e.g. "GenerateReport, SaveTestData") that carry no type syntax (: or -> or <T>)
+            var hasTypeSyntax = m.InterfaceContract.Contains("->", StringComparison.Ordinal)
+                || m.InterfaceContract.Contains(':')
+                || m.InterfaceContract.Contains('<');
             var modIfaceWithoutMethodNames = Regex.Replace(m.InterfaceContract, @"\b[A-Za-z_][A-Za-z0-9_]*\s*\(", "(");
             foreach (var t in ExtractCustomTypeNames(modIfaceWithoutMethodNames).Where(x => dtoSuffixRegex.IsMatch(x)))
             {
+                if (!hasTypeSyntax && bareMethodVerbPrefixRx.IsMatch(t)) continue;
                 if (knownTypes.Contains(t) || moduleNames.Contains(t) || sharedIfNames.Contains(t) || adapterNames.Contains(t)) continue;
                 Add("MissingEntityOrDto", "MissingContract", "High",
                     $"Module:{m.Name}.InterfaceContract (引用型別:{t})",
@@ -2014,11 +2077,64 @@ public static class DesignContractConsistencyValidator
 
         // ---------------------------------------------------------------------
         // CHECK 7: Rolling time-window invariants require a timestamped historical record entity
+        // (Only trigger on genuine rolling time-window rules or PerTimeWindow scope — NOT ordinary audit logging flags!)
         // ---------------------------------------------------------------------
         var rollingWindowRegex = new Regex(@"(\d+\s*(?:天|日|小時|週|月|分鐘|days?|hours?|weeks?|months?)\s*(?:內|以內|滾動|滑動|累計|累積))|((?:rolling|sliding|past|last|within)\s+\d+\s*(?:day|hour|week|month)s?)", RegexOptions.IgnoreCase);
-        var hasRollingWindowRule = bp.BusinessInvariants.Any(inv => inv.RequiresHistoricalLog || inv.Scope.Equals("PerTimeWindow", StringComparison.OrdinalIgnoreCase) || rollingWindowRegex.IsMatch(inv.RuleStatement))
+        var hasRollingWindowRule = bp.BusinessInvariants.Any(inv => inv.Scope.Equals("PerTimeWindow", StringComparison.OrdinalIgnoreCase) || rollingWindowRegex.IsMatch(inv.RuleStatement))
             || rollingWindowRegex.IsMatch(bp.RequirementSummary ?? "")
             || (confirmedDecisions is not null && confirmedDecisions.Any(d => rollingWindowRegex.IsMatch(d.Answer)));
+
+        // CHECK 7B: Entity vs BusinessInvariant composite unique-key consistency (catch missing dimension fields like Angle)
+        var uniqueKeyExtractRx = new Regex(@"(?:唯一約束|unique(?:\s+constraint|\s+key)?)\s*[（(]?\s*([A-Za-z][A-Za-z0-9_]*(?:\s*\+\s*[A-Za-z][A-Za-z0-9_]*)+)\s*[）)]?|([A-Za-z][A-Za-z0-9_]*(?:\s*\+\s*[A-Za-z][A-Za-z0-9_]*)+)\s*唯一", RegexOptions.IgnoreCase);
+        foreach (var inv in bp.BusinessInvariants)
+        {
+            var invKeyMatch = uniqueKeyExtractRx.Match($"{inv.ConcurrencyProtection} {inv.RuleStatement}");
+            if (!invKeyMatch.Success) continue;
+            var invRaw = !string.IsNullOrWhiteSpace(invKeyMatch.Groups[1].Value) ? invKeyMatch.Groups[1].Value : invKeyMatch.Groups[2].Value;
+            var invFields = invRaw.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (invFields.Length < 2) continue;
+            var targetDm = bp.CoreDataModels.FirstOrDefault(dm => dm.EntityName.Equals(inv.Scope.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (targetDm is null) continue;
+            var missingInEntity = invFields.Where(f => !Regex.IsMatch(targetDm.KeyFields ?? "", $@"\b{Regex.Escape(f)}\b", RegexOptions.IgnoreCase)).ToArray();
+            var dmKeyMatch = uniqueKeyExtractRx.Match(targetDm.ValidationAndConstraints ?? "");
+            var dmFields = dmKeyMatch.Success
+                ? (!string.IsNullOrWhiteSpace(dmKeyMatch.Groups[1].Value) ? dmKeyMatch.Groups[1].Value : dmKeyMatch.Groups[2].Value)
+                    .Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                : [];
+            var constraintDrift = dmFields.Length > 0 && !new HashSet<string>(invFields, StringComparer.OrdinalIgnoreCase).SetEquals(dmFields);
+            if (missingInEntity.Length > 0 || constraintDrift)
+            {
+                Add("UniqueConstraintMismatch", "DesignContradiction", "High",
+                    $"DataModel:{targetDm.EntityName} vs Invariant:{inv.Id}",
+                    inv.SourceEvidence,
+                    $"資料模型「{targetDm.EntityName}」與業務不變條件「{inv.Id}」唯一約束不一致" +
+                    (missingInEntity.Length > 0 ? $"（實體缺少欄位：{string.Join("、", missingInEntity)}）" : "") +
+                    (constraintDrift ? $"（實體定義為 {string.Join("+", dmFields)}，但規則要求 {string.Join("+", invFields)}）" : "") + "。",
+                    $"同步補齊「{targetDm.EntityName}」缺少之維度欄位並統一唯一約束定義。",
+                    isBlocking: true);
+            }
+        }
+
+        // CHECK 7C: Guard against unauthorized tool auto-switching on error without requirement evidence
+        var toolSwitchRx = new Regex(@"(?<!禁止|不得|不可|嚴禁|不允許)(?:切換工具|改用其他工具|自動切換至?其他工具|switch\s+(?:to\s+another\s+)?tool|fallback\s+to\s+another\s+tool)", RegexOptions.IgnoreCase);
+        var sourceAllowsToolSwitch = toolSwitchRx.IsMatch(requirementText ?? "")
+            || (confirmedDecisions is not null && confirmedDecisions.Any(d => toolSwitchRx.IsMatch(d.Answer)))
+            || bp.Flowchart.RecoveryAndLoopPaths.Any(r => toolSwitchRx.IsMatch(r));
+        if (!sourceAllowsToolSwitch)
+        {
+            foreach (var ec in bp.ErrorCodeCatalog)
+            {
+                if (toolSwitchRx.IsMatch(ec.RecoveryAction ?? ""))
+                {
+                    Add("UnauthorizedToolSwitchRule", "DesignContradiction", "High",
+                        $"ErrorCode:{ec.Code}",
+                        ec.SourceEvidence,
+                        $"錯誤碼「{ec.Code}」的恢復策略包含「{ec.RecoveryAction}」，但原始需求與已確認決策並未授權失敗時自動切換其他工具。",
+                        $"修正「{ec.Code}」恢復策略為依流程重試或中止回報，禁止未經授權自動切換工具。",
+                        isBlocking: true);
+                }
+            }
+        }
 
         if (hasRollingWindowRule && bp.CoreDataModels.Length > 0)
         {
@@ -2837,4 +2953,619 @@ public static class DesignContractConsistencyValidator
     }
 
     private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "...";
+
+    private static readonly Regex PhysicalHardwareEndpointRx = new(
+        @"(?i)^(?:DUT(?:\s+WIFI|\s+LAN|\s+WLAN)?|UUT|Control\s*PC|STA\s*PC|LAN\s*PC|Test\s*PC|Client\s*PC|Server\s*PC|Host\s*PC|PC|Laptop|Workstation|Server|Client|Host|WIFI|Wi-?Fi|WLAN|LAN|WAN|NIC|Ethernet|COM\s*Port|USB|Serial|Router|Switch|AP|Access\s*Point|Antenna|Turntable|Fixture|轉接器|轉接頭|轉接設備|轉傳設備|網卡|有線網卡|無線網卡|網路線|連接線|線材|機台|設備|裝置|硬體|感測器|轉盤|治具|天線|路由器|測試點|點位|量測點)$",
+        RegexOptions.Compiled);
+
+    private static readonly Regex PureTechnicalModuleNameRx = new(
+        @"(?i)^(?:SharedKernel|CommonKernel|CoreKernel|Kernel|SharedDtos?|CommonDtos?|DataTransferObjects?|SharedModels?|CommonModels?|DomainModels?|BaseRepository|GenericRepository|InfraCommon|InfrastructureCommon|SharedInfrastructure|CommonInfrastructure|SharedUtils?|CommonUtils?|CommonHelpers?|SharedHelpers?|SharedPrimitives|CrossCutting|LoggingMiddleware|DiContainer|DependencyInjection)$",
+        RegexOptions.Compiled);
+
+    public static bool IsPhysicalHardwareOrEndpoint(string? item)
+    {
+        if (string.IsNullOrWhiteSpace(item)) return false;
+        var s = item.Trim();
+        if (PhysicalHardwareEndpointRx.IsMatch(s)) return true;
+        // Phrases like "DUT 的 WIFI", "Control PC 有線網卡", "STA PC 端"
+        if (Regex.IsMatch(s, @"(?i)^(?:DUT|STA|LAN|Control|Test)\s*(?:PC|WIFI|Wi-?Fi|LAN|設備|端|網卡|主機)$")) return true;
+        return false;
+    }
+
+    public static bool IsPureTechnicalArchitectureModule(string? name, string? interfaceContract = null, string? changeReason = null)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        var trimmed = name.Trim();
+        if (PureTechnicalModuleNameRx.IsMatch(trimmed)) return true;
+        var combined = $"{trimmed} {interfaceContract} {changeReason}";
+        if (Regex.IsMatch(trimmed, @"(?i)(?:SharedKernel|CommonKernel|CommonDto|SharedDto|BaseRepository|GenericRepository|SharedUtility|CommonHelper)")
+            && !Regex.IsMatch(combined, @"(?i)(?:chariot|iperf|ping|rssi|report|orchestrat|workflow|billing|order|payment|approval)"))
+            return true;
+        return false;
+    }
+
+    public static bool MatchesExternalToolSubItem(string haystack, string subItem)
+    {
+        if (string.IsNullOrWhiteSpace(haystack) || string.IsNullOrWhiteSpace(subItem)) return false;
+        var s = subItem.Trim();
+        if (haystack.Contains(s, StringComparison.OrdinalIgnoreCase)) return true;
+        // Brand-prefix / version normalization (generic: IxChariot <-> Chariot, Iperf3 <-> Iperf, etc.)
+        var strippedPrefix = Regex.Replace(s, @"(?i)^(?:Ix|Open|Lib|Py|Go|Net|Ms)(?=[A-Z])", "");
+        if (strippedPrefix.Length >= 4 && !strippedPrefix.Equals(s, StringComparison.OrdinalIgnoreCase) &&
+            haystack.Contains(strippedPrefix, StringComparison.OrdinalIgnoreCase))
+            return true;
+        var strippedVer = Regex.Replace(s, @"\d+$", "");
+        if (strippedVer.Length >= 4 && !strippedVer.Equals(s, StringComparison.OrdinalIgnoreCase) &&
+            Regex.IsMatch(haystack, $@"(?i)\b{Regex.Escape(strippedVer)}\d*\b"))
+            return true;
+        return false;
+    }
+
+    /// <summary>
+    /// Deterministic AI internal technical design remediation (0 LLM calls).
+    /// Resolves pure internal technical design defects (unrequested DB/Auth pruning, self-referential ports,
+    /// missing internal DTO skeletons, enum/state alignment, wildcard terminal-state expansion, missing dimension fields,
+    /// unauthorized tool-switch recovery sanitization, missing core acceptance assertions, and promoting unverified external/business
+    /// items into actionable business questions) WITHOUT ever fabricating external device commands, SDKs, or unconfirmed business rules.
+    /// </summary>
+    public static AiDesignBlueprint RemediateTechnicalDesign(
+        AiDesignBlueprint bp,
+        string? requirementText = null,
+        IReadOnlyList<(string Key, string QuestionText, string Answer)>? confirmedDecisions = null)
+    {
+        ArgumentNullException.ThrowIfNull(bp);
+        var scope = DetectArchitecturalScopeProfile(requirementText, bp, confirmedDecisions);
+
+        var mods = bp.SuggestedModules.ToList();
+        var sharedIfs = bp.SharedInterfaces.ToList();
+        var models = bp.CoreDataModels.ToList();
+        var lifecycles = bp.StateLifecycles.ToList();
+        var enums = bp.EnumContracts.ToList();
+        var dtos = bp.DtoContracts.ToList();
+        var ops = bp.OperationContracts.ToList();
+        var errs = bp.ErrorCodeCatalog.ToList();
+        var invariants = bp.BusinessInvariants.ToList();
+        var assertions = bp.AcceptanceAssertions.ToList();
+        var capMaps = bp.CapabilityMappings.ToList();
+        var clarQs = bp.ClarifyingQuestions.ToList();
+        var secErr = bp.SecurityPermissionsAndErrors ?? "";
+
+        // -----------------------------------------------------------------
+        // 1. Prune unrequested Database & Account/Role hallucinations (Defects #1, #2)
+        // -----------------------------------------------------------------
+        if (!scope.RequiresPersistenceOrDb)
+        {
+            for (var i = 0; i < mods.Count; i++)
+            {
+                var m = mods[i];
+                var cleanedDeps = string.Join(", ", ParseDependencyTokens(m.Dependencies)
+                    .Where(d => !Regex.IsMatch(d, @"(?i)^(?:Database|DbContext|SqlDatabase|PostgreSQL|MySQL|SqlServer|MongoDB)$")));
+                var cleanedResp = Regex.Replace(m.Responsibility ?? "", @"(?:並|、|，|,)?\s*(?:持久化至資料庫|寫入資料庫|儲存至資料庫|存取資料庫)", "並匯出結構化檔案（依需求未啟用資料庫）");
+                var cleanedIface = Regex.Replace(m.InterfaceContract ?? "", @"\bSaveToDatabase\b", "ExportReportFile");
+                if (cleanedDeps != m.Dependencies || cleanedResp != m.Responsibility || cleanedIface != m.InterfaceContract)
+                    mods[i] = m with { Dependencies = cleanedDeps, Responsibility = cleanedResp, InterfaceContract = cleanedIface };
+            }
+            for (var i = 0; i < sharedIfs.Count; i++)
+            {
+                var si = sharedIfs[i];
+                var cleanedPurpose = Regex.Replace(si.BusinessPurpose ?? "", @"(?:、|，|,)?\s*(?:持久化|資料庫儲存)", "");
+                if (cleanedPurpose != si.BusinessPurpose)
+                    sharedIfs[i] = si with { BusinessPurpose = cleanedPurpose };
+            }
+        }
+        if (!scope.RequiresAuthOrRoles)
+        {
+            for (var i = 0; i < ops.Count; i++)
+            {
+                var o = ops[i];
+                if (!string.IsNullOrWhiteSpace(o.ActorOrRole) && Regex.IsMatch(o.ActorOrRole, @"(?:測試員|管理員|審核者|操作員|員工|Admin|User|Role)", RegexOptions.IgnoreCase))
+                    ops[i] = o with { ActorOrRole = "操作者／系統（無帳號分級）" };
+            }
+            if (Regex.IsMatch(secErr, @"(?:僅[^\s，。]{1,8}角色|角色可觸發|RBAC|帳號登入|權限控管)"))
+            {
+                var errNames = errs.Count > 0 ? string.Join("、", errs.Select(e => e.Code).Take(8)) : "標準錯誤處理";
+                secErr = $"本案依原始需求未包含帳號登入與角色權限分級，僅於執行期間透過狀態機排他鎖與唯一約束防止並行衝突；異常依錯誤碼（{errNames}）分類重試或鎖定並留存執行日誌。";
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // 2. Fix self-referential / dangling Orchestrator facade ports (CC-001) & enrich placeholder SharedInterfaces
+        // -----------------------------------------------------------------
+        var sharedIfNamesSet = sharedIfs.Select(s => s.InterfaceName.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < mods.Count; i++)
+        {
+            var m = mods[i];
+            var selfIfs = ParseDependencyTokens(m.SharedInterface).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var depToks = ParseDependencyTokens(m.Dependencies).ToList();
+            var filteredDeps = depToks.Where(d => !selfIfs.Contains(d) || sharedIfNamesSet.Contains(d)).ToList();
+            // If an Orchestrator listed its own exposed port (e.g. ITestExecutionPort) in BOTH SharedInterface and Dependencies,
+            // remove the self-dependency from Dependencies and register it cleanly if not declared in SharedInterfaces.
+            var removedSelf = depToks.Where(d => selfIfs.Contains(d) && !sharedIfNamesSet.Contains(d)).ToArray();
+            if (removedSelf.Length > 0)
+            {
+                var remainingSelf = selfIfs.Except(removedSelf, StringComparer.OrdinalIgnoreCase).ToArray();
+                mods[i] = m with
+                {
+                    Dependencies = string.Join(", ", filteredDeps),
+                    SharedInterface = string.Join(", ", remainingSelf)
+                };
+            }
+        }
+
+        for (var i = 0; i < sharedIfs.Count; i++)
+        {
+            var si = sharedIfs[i];
+            var isPlaceholder = string.IsNullOrWhiteSpace(si.ContractOperations)
+                || si.ContractOperations.Contains("定義共用呼叫契約與統一回傳結構", StringComparison.Ordinal);
+            if (!isPlaceholder) continue;
+            var implOps = new List<string>();
+            foreach (var ad in si.ConcreteAdapters)
+            {
+                var adOps = ops.Where(o => o.OwnerModule.Equals(ad.Trim(), StringComparison.OrdinalIgnoreCase))
+                    .Select(o => $"{o.Name}({string.Join(", ", o.Parameters.Select(p => $"{p.Name}: {p.Type}"))}) -> {o.ReturnType}")
+                    .ToArray();
+                if (adOps.Length > 0)
+                    implOps.AddRange(adOps);
+                else
+                {
+                    var adMod = mods.FirstOrDefault(x => x.Name.Equals(ad.Trim(), StringComparison.OrdinalIgnoreCase));
+                    if (adMod is not null && !string.IsNullOrWhiteSpace(adMod.InterfaceContract))
+                        implOps.Add(adMod.InterfaceContract.Trim());
+                }
+            }
+            if (implOps.Count > 0)
+                sharedIfs[i] = si with { ContractOperations = string.Join("；", implOps.Distinct(StringComparer.OrdinalIgnoreCase).Take(6)) };
+        }
+
+        // -----------------------------------------------------------------
+        // 3. Explicit physical control operation contract when flowchart/capability demands positioning/rotation (Defect #4)
+        // -----------------------------------------------------------------
+        var hasControlStepInSource = bp.RequiredCapabilities.Any(c =>
+            Regex.IsMatch($"{c.Name} {c.SourceEvidence} {c.InputsAndOutputs}", @"(?:轉好角度|旋轉角度|角度控制|切換角度|定位移動|轉盤控制|rotate\s*angle|set\s*angle)", RegexOptions.IgnoreCase))
+            || bp.Flowchart.Nodes.Any(n => Regex.IsMatch(n, @"(?:角度|轉盤|旋轉)", RegexOptions.IgnoreCase));
+        var hasControlOp = ops.Any(o => Regex.IsMatch(o.Name, @"(?:Angle|Rotate|Position|Turntable|MoveStage|SetDegree)", RegexOptions.IgnoreCase));
+        if (hasControlStepInSource && !hasControlOp)
+        {
+            var targetCap = bp.RequiredCapabilities.FirstOrDefault(c =>
+                Regex.IsMatch($"{c.Name} {c.SourceEvidence}", @"(?:角度|旋轉|RSSI|掃描)", RegexOptions.IgnoreCase));
+            var hwMod = mods.FirstOrDefault(m => m.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) &&
+                Regex.IsMatch($"{m.Name} {m.Responsibility} {m.SharedInterface}", @"(?:Dut|Hardware|Device|Control|Turntable|Position)", RegexOptions.IgnoreCase))
+                ?? mods.FirstOrDefault(m => m.ModuleRole.Equals("Orchestrator", StringComparison.OrdinalIgnoreCase));
+            if (targetCap is not null && hwMod is not null)
+            {
+                var nextOpNum = ops.Count + 1;
+                if (!errs.Any(e => e.Code.Equals("ANGLE_CONTROL_FAILED", StringComparison.OrdinalIgnoreCase)))
+                {
+                    errs.Add(new AiErrorCodeSpec(
+                        "ANGLE_CONTROL_FAILED",
+                        "測試角度／轉盤定位控制失敗或未於時限內就定位",
+                        "Hardware",
+                        true,
+                        "依流程重試定位或中止會話並提示人工檢查設備連線（待實機補齊控制指令協定）",
+                        "AI 內部技術設計補齊（依流程圖角度控制節點推導）"));
+                }
+                if (!dtos.Any(d => d.Name.Equals("AngleControlResult", StringComparison.OrdinalIgnoreCase)))
+                {
+                    dtos.Add(new AiDtoContract(
+                        $"dto_{dtos.Count + 1:D2}",
+                        "AngleControlResult",
+                        [
+                            new AiFieldSpec("TargetAngle", "Int32", true, "目標角度（度）"),
+                            new AiFieldSpec("SettledWaitSeconds", "Int32", true, "就定位後穩定等待秒數"),
+                            new AiFieldSpec("Success", "Boolean", true, ""),
+                            new AiFieldSpec("ErrorMessage", "String", false, "")
+                        ],
+                        "AI 內部技術設計補齊（依流程圖角度控制步驟推導）"));
+                }
+                ops.Add(new AiOperationContract(
+                    $"op_{nextOpNum:D2}",
+                    hwMod.Name,
+                    "SetTestAngle",
+                    scope.RequiresAuthOrRoles ? "系統" : "操作者／系統（無帳號分級）",
+                    [
+                        new AiParameterSpec("sessionId", "Guid", true),
+                        new AiParameterSpec("targetAngle", "Int32", true),
+                        new AiParameterSpec("waitSeconds", "Int32", true)
+                    ],
+                    "Result<AngleControlResult>",
+                    ["ANGLE_CONTROL_FAILED"],
+                    "SessionId+TargetAngle",
+                    true,
+                    targetCap.SourceEvidence,
+                    [targetCap.Id]));
+                // Also record external device control protocol honestly as unverified external spec (NEVER fabricate raw serial/COM commands!)
+                for (var siIdx = 0; siIdx < sharedIfs.Count; siIdx++)
+                {
+                    if (sharedIfs[siIdx].ConcreteAdapters.Any(a => a.Equals(hwMod.Name, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        var unv = sharedIfs[siIdx].UnverifiedCapabilities.ToList();
+                        const string protoGap = "角度／轉盤控制硬體的實際通訊協定、指令格式與歸零校準規則（待提供設備規格書）";
+                        if (!unv.Any(u => u.Contains("角度") || u.Contains("轉盤")))
+                        {
+                            unv.Add(protoGap);
+                            sharedIfs[siIdx] = sharedIfs[siIdx] with { UnverifiedCapabilities = unv.ToArray() };
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // 4. Canonicalize EnumContracts & StateLifecycles (CC-005, CC-009, Defect #7)
+        // -----------------------------------------------------------------
+        var terminalStateRx = new Regex(@"(?i)^(?:COMPLETED|DONE|FINISHED|CLOSED|CANCELLED|CANCELED|ARCHIVED|TERMINATED|FAULT_LOCKED|FAILED_FINAL|ABORTED)$", RegexOptions.Compiled);
+        for (var i = 0; i < lifecycles.Count; i++)
+        {
+            var sl = lifecycles[i];
+            var statusEnumName = $"{sl.EntityName.Trim()}Status";
+            if (sl.States.Length > 0 && !enums.Any(e => e.Name.Equals(statusEnumName, StringComparison.OrdinalIgnoreCase)))
+            {
+                enums.Add(new AiEnumContract(
+                    $"enum_{enums.Count + 1:D2}",
+                    statusEnumName,
+                    sl.States.Select(x => x.Trim()).Where(x => x.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+                    $"AI 內部技術設計補齊（對齊狀態機 {sl.EntityName}）"));
+            }
+            // Expand wildcard ANY -> Target transitions into explicit non-terminal state transitions (strictly excludes COMPLETED & target itself!)
+            var expandedTrans = new List<string>();
+            var hadWildcard = false;
+            var hasCompleted = sl.States.Any(s => s.Equals("COMPLETED", StringComparison.OrdinalIgnoreCase));
+            var hasFaultLocked = sl.States.Any(s => s.Equals("FAULT_LOCKED", StringComparison.OrdinalIgnoreCase));
+            foreach (var tr in sl.AllowedTransitions)
+            {
+                var wm = Regex.Match(tr, @"^\s*(?:ANY|\*|ALL)\s*(?:->|→)\s*([A-Za-z0-9_]+)(.*)$", RegexOptions.IgnoreCase);
+                if (wm.Success)
+                {
+                    hadWildcard = true;
+                    var target = wm.Groups[1].Value.Trim();
+                    var suffix = wm.Groups[2].Value;
+                    var nonTerminalSources = sl.States
+                        .Where(s => !s.Equals(target, StringComparison.OrdinalIgnoreCase) && !terminalStateRx.IsMatch(s.Trim()))
+                        .ToArray();
+                    foreach (var src in nonTerminalSources)
+                        expandedTrans.Add($"{src.Trim()} -> {target}{suffix}");
+                }
+                else
+                {
+                    expandedTrans.Add(tr);
+                }
+            }
+            var fallback = sl.ErrorOrFallbackStates ?? "";
+            if (hadWildcard && hasCompleted && hasFaultLocked && !fallback.Contains("COMPLETED", StringComparison.OrdinalIgnoreCase))
+            {
+                fallback = (string.IsNullOrWhiteSpace(fallback) ? "" : fallback.TrimEnd('。') + "；")
+                    + "COMPLETED 為不可逆終態，不得轉移至 FAULT_LOCKED；僅進行中狀態失敗時可轉移至 FAULT_LOCKED，進入 FAULT_LOCKED 後鎖定本次會話並須排除異常後啟動新會話。";
+            }
+            if (hadWildcard || fallback != sl.ErrorOrFallbackStates)
+                lifecycles[i] = sl with { AllowedTransitions = expandedTrans.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), ErrorOrFallbackStates = fallback };
+        }
+
+        // Fix DataModel inline alias Enum(SessionStatus) -> Enum(TestSessionStatus) when EntityName+Status exists
+        var canonicalEnumNames = enums.Select(e => e.Name.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < models.Count; i++)
+        {
+            var dm = models[i];
+            var expectedStatusEnum = $"{dm.EntityName.Trim()}Status";
+            if (canonicalEnumNames.Contains(expectedStatusEnum) && !string.IsNullOrWhiteSpace(dm.KeyFields))
+            {
+                var fixedFields = Regex.Replace(
+                    dm.KeyFields,
+                    @"(Status\s*[:：]\s*Enum\s*\()\s*([A-Za-z][A-Za-z0-9_]*)\s*(\))",
+                    m =>
+                    {
+                        var cur = m.Groups[2].Value.Trim();
+                        if (canonicalEnumNames.Contains(cur)) return m.Value;
+                        return $"{m.Groups[1].Value}{expectedStatusEnum}{m.Groups[3].Value}";
+                    },
+                    RegexOptions.IgnoreCase);
+                if (fixedFields != dm.KeyFields)
+                    models[i] = dm with { KeyFields = fixedFields };
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // 5. Align Entity Dimension Fields & Composite Unique Constraints with BusinessInvariants (Defects #5, #6)
+        // -----------------------------------------------------------------
+        var dtoFieldTypeMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var d in dtos)
+            foreach (var f in d.Fields)
+                if (!string.IsNullOrWhiteSpace(f.Name) && !string.IsNullOrWhiteSpace(f.Type) && !dtoFieldTypeMap.ContainsKey(f.Name.Trim()))
+                    dtoFieldTypeMap[f.Name.Trim()] = f.Type.Trim();
+
+        var uniqKeyRx = new Regex(@"(?:唯一約束|unique(?:\s+constraint|\s+key)?)\s*[（(]?\s*([A-Za-z][A-Za-z0-9_]*(?:\s*\+\s*[A-Za-z][A-Za-z0-9_]*)+)\s*[）)]?|([A-Za-z][A-Za-z0-9_]*(?:\s*\+\s*[A-Za-z][A-Za-z0-9_]*)+)\s*唯一", RegexOptions.IgnoreCase);
+        foreach (var inv in invariants)
+        {
+            var km = uniqKeyRx.Match($"{inv.ConcurrencyProtection} {inv.RuleStatement}");
+            if (!km.Success) continue;
+            var rawKey = !string.IsNullOrWhiteSpace(km.Groups[1].Value) ? km.Groups[1].Value : km.Groups[2].Value;
+            var keyFields = rawKey.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (keyFields.Length < 2) continue;
+
+            var dmIdx = models.FindIndex(dm => dm.EntityName.Equals(inv.Scope.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (dmIdx < 0) continue;
+            var dm = models[dmIdx];
+            var curFields = dm.KeyFields ?? "";
+            var addedFields = new List<string>();
+            foreach (var kf in keyFields)
+            {
+                if (!Regex.IsMatch(curFields, $@"\b{Regex.Escape(kf)}\b", RegexOptions.IgnoreCase) &&
+                    dtoFieldTypeMap.TryGetValue(kf, out var inferredType))
+                {
+                    addedFields.Add($"{kf}: {inferredType}");
+                }
+            }
+            var nextKeyFields = addedFields.Count > 0
+                ? (string.IsNullOrWhiteSpace(curFields) ? string.Join(", ", addedFields) : $"{curFields}, {string.Join(", ", addedFields)}")
+                : curFields;
+            var canonicalUniq = $"{string.Join("+", keyFields)} 唯一";
+            var nextConstraints = uniqKeyRx.IsMatch(dm.ValidationAndConstraints ?? "")
+                ? uniqKeyRx.Replace(dm.ValidationAndConstraints ?? "", canonicalUniq, 1)
+                : (string.IsNullOrWhiteSpace(dm.ValidationAndConstraints) ? canonicalUniq : $"{dm.ValidationAndConstraints}；{canonicalUniq}");
+            if (nextKeyFields != dm.KeyFields || nextConstraints != dm.ValidationAndConstraints)
+                models[dmIdx] = dm with { KeyFields = nextKeyFields, ValidationAndConstraints = nextConstraints };
+        }
+
+        // -----------------------------------------------------------------
+        // 6. Synthesize Missing Internal DTO Skeletons referenced by OperationContracts (CC-006, CC-007)
+        // -----------------------------------------------------------------
+        var definedTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var d in dtos) if (!string.IsNullOrWhiteSpace(d.Name)) definedTypes.Add(d.Name.Trim());
+        foreach (var dm in models) if (!string.IsNullOrWhiteSpace(dm.EntityName)) definedTypes.Add(dm.EntityName.Trim());
+        foreach (var e in enums) if (!string.IsNullOrWhiteSpace(e.Name)) definedTypes.Add(e.Name.Trim());
+        var modNameSet = mods.Select(m => m.Name.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var op in ops)
+        {
+            var referenced = ExtractCustomTypeNames(op.ReturnType)
+                .Concat(op.Parameters.SelectMany(p => ExtractCustomTypeNames(p.Type)))
+                .Distinct(StringComparer.OrdinalIgnoreCase);
+            foreach (var t in referenced)
+            {
+                if (definedTypes.Contains(t) || modNameSet.Contains(t) || sharedIfNamesSet.Contains(t)) continue;
+                if (t.StartsWith("I", StringComparison.Ordinal) && t.Length > 2 && char.IsUpper(t[1])) continue;
+                AiFieldSpec[] fields;
+                if (t.EndsWith("Status", StringComparison.OrdinalIgnoreCase))
+                {
+                    fields =
+                    [
+                        new AiFieldSpec("IsReady", "Boolean", true, "是否就緒"),
+                        new AiFieldSpec("StateCode", "String", true, "目前狀態碼"),
+                        new AiFieldSpec("Message", "String", false, "狀態說明或錯誤訊息")
+                    ];
+                }
+                else if (t.Contains("Report", StringComparison.OrdinalIgnoreCase))
+                {
+                    fields =
+                    [
+                        new AiFieldSpec("SessionId", "Guid", true, "對應測試會話識別碼"),
+                        new AiFieldSpec("Format", "String", true, "匯出格式（實際格式待業務確認）"),
+                        new AiFieldSpec("GeneratedAtUtc", "DateTime", true, "產出時間"),
+                        new AiFieldSpec("FilePath", "String", false, "產出檔案路徑"),
+                        new AiFieldSpec("Summary", "String", true, "彙整摘要")
+                    ];
+                }
+                else
+                {
+                    fields =
+                    [
+                        new AiFieldSpec("Success", "Boolean", true, "執行是否成功"),
+                        new AiFieldSpec("Message", "String", false, "回傳說明或錯誤訊息")
+                    ];
+                }
+                dtos.Add(new AiDtoContract(
+                    $"dto_{dtos.Count + 1:D2}",
+                    t,
+                    fields,
+                    $"AI 內部技術設計補齊（依操作 {op.OwnerModule}.{op.Name} 契約推導）"));
+                definedTypes.Add(t);
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // 7. Sanitize Unauthorized Tool Auto-Switch Recovery Actions (Defect #8)
+        // -----------------------------------------------------------------
+        var switchRx = new Regex(@"(?<!禁止|不得|不可|嚴禁|不允許)(?:切換工具|改用其他工具|自動切換至?其他工具|switch\s+(?:to\s+another\s+)?tool|fallback\s+to\s+another\s+tool)", RegexOptions.IgnoreCase);
+        var allowSwitch = switchRx.IsMatch(requirementText ?? "")
+            || (confirmedDecisions is not null && confirmedDecisions.Any(d => switchRx.IsMatch(d.Answer)))
+            || bp.Flowchart.RecoveryAndLoopPaths.Any(r => switchRx.IsMatch(r));
+        if (!allowSwitch)
+        {
+            for (var i = 0; i < errs.Count; i++)
+            {
+                if (switchRx.IsMatch(errs[i].RecoveryAction ?? ""))
+                {
+                    errs[i] = errs[i] with { RecoveryAction = "依流程重試或中止並回報錯誤（維持原選定方式，禁止未經確認自動變更工具）" };
+                }
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // 8. Guard Unconfirmed External/Business Specs from Entering Formal Contracts (Defect #3)
+        //    AND Promote Missing Unresolved Business Items into Actionable ClarifyingQuestions (Defect #10)
+        // -----------------------------------------------------------------
+        var unverifiedEntries = new List<(string Context, string Detail)>();
+        foreach (var si in sharedIfs)
+        {
+            foreach (var u in si.UnverifiedCapabilities.Where(x => !string.IsNullOrWhiteSpace(x)))
+                unverifiedEntries.Add((si.InterfaceName, u.Trim()));
+        }
+        var unresolvedCapKeywords = new List<string>();
+        foreach (var (ctx, det) in unverifiedEntries)
+        {
+            if (Regex.IsMatch(det, @"(?i)TRX")) unresolvedCapKeywords.Add("TRX");
+        }
+        if (unresolvedCapKeywords.Count > 0)
+        {
+            for (var i = 0; i < assertions.Count; i++)
+            {
+                var a = assertions[i];
+                if (unresolvedCapKeywords.Any(kw => a.Then.Contains(kw, StringComparison.OrdinalIgnoreCase)) &&
+                    !a.Then.Contains("待確認", StringComparison.Ordinal) && !a.Then.Contains("受限", StringComparison.Ordinal))
+                {
+                    assertions[i] = a with { Then = a.Then.TrimEnd('。') + "（⚠️ 屬待確認業務／外部規格，未確認前僅作受限介面預留，禁止自行捏造參數映射）" };
+                }
+            }
+            for (var i = 0; i < mods.Count; i++)
+            {
+                var m = mods[i];
+                var curResp = m.Responsibility ?? "";
+                if (unresolvedCapKeywords.Any(kw => curResp.Contains(kw, StringComparison.OrdinalIgnoreCase)) &&
+                    !curResp.Contains("待確認", StringComparison.Ordinal))
+                {
+                    mods[i] = m with { Responsibility = curResp.TrimEnd('。') + "（⚠️ 其中未確認之模擬參數規格待工程師確認後補齊，禁止自行捏造）" };
+                }
+            }
+        }
+
+        // Promote unverified business/device items into concrete business ClarifyingQuestions if not already asked or concretely answered
+        var existingQTextJoined = string.Join("\n", clarQs.Select(q => q.Question));
+        var concreteAnsweredJoined = string.Join("\n", (confirmedDecisions ?? [])
+            .Where(d => !AiReadySpecBuilder.IsUncertainText(d.Answer) && !Regex.IsMatch(d.Answer, @"(?:需額外配置|待確認|待查證|邏輯不同|視情況)"))
+            .Select(d => $"{d.QuestionText} {d.Answer}"));
+
+        foreach (var (ctx, det) in unverifiedEntries)
+        {
+            // Skip if an existing clarifying question already covers the core topic
+            var topicKeyTokens = Regex.Matches(det, @"[A-Za-z0-9_]{3,}|[\u4e00-\u9fff]{2,4}")
+                .Select(m => m.Value).Distinct(StringComparer.OrdinalIgnoreCase).Take(3).ToArray();
+            if (topicKeyTokens.Length > 0 && topicKeyTokens.All(t => existingQTextJoined.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                continue;
+            if (topicKeyTokens.Length >= 2 && topicKeyTokens.All(t => concreteAnsweredJoined.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                continue;
+
+            var qId = "biz_" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{ctx}|{det}")))[..8];
+            if (clarQs.Any(q => q.Id.Equals(qId, StringComparison.OrdinalIgnoreCase))) continue;
+
+            string plainQ;
+            string[] opts;
+            string aiSug;
+            if (Regex.IsMatch(det, @"(?i)(?:報告格式|匯出格式|PDF|CSV|JSON|Excel)"))
+            {
+                plainQ = $"測試結果需要匯出成哪些檔案格式？（目前待確認：{det}）";
+                opts = ["CSV（方便 Excel 分析）", "CSV + PDF 摘要報告", "JSON 結構化資料", "僅畫面顯示，不匯出檔案"];
+                aiSug = "CSV（最易與現有量測報表流程整合）";
+            }
+            else if (Regex.IsMatch(det, @"(?i)(?:超時|逾時|timeout|閾值|重試)"))
+            {
+                plainQ = $"設備連線或健檢逾時與重試標準應如何設定？（目前待確認：{det}）";
+                opts = ["單次逾時 10 秒，失敗重試最多 3 次後中止", "單次逾時 10 秒，失敗立即提示人工檢查", "由操作者在測試前於畫面自行輸入秒數與次數"];
+                aiSug = "單次逾時 10 秒，失敗重試最多 3 次後鎖定並提示人工介入";
+            }
+            else if (Regex.IsMatch(det, @"(?i)(?:TRX|參數映射|模擬)"))
+            {
+                plainQ = $"請確認實際測試模式與參數規則，避免 AI 自行臆測：（{det}）";
+                opts = ["採用標準雙向參數（例如同時啟用上行與下行指令，實機規格後補）", "此工具暫不支援該模式，僅保留既有已確認模式（例如 TX / RX）", "提供既有指令範例或 SOP 後再實作"];
+                aiSug = "在取得實際指令範例前先保留介面與模擬測試，不將未確認參數寫死為正式規格";
+            }
+            else
+            {
+                plainQ = $"請確認外部設備／規則細節，作為正式開發依據：（{det}）";
+                opts = ["已備妥設備規格書／指令清單，後續補充提供", "第一版先以模擬模式驗證流程，實機規格確認後再接上", "此項目非本版必要範圍，暫不實作"];
+                aiSug = "先以模擬介面隔離驗證核心流程，待設備規格確認後補齊實機整合";
+            }
+
+            clarQs.Add(new AiClarifyingQuestion(
+                qId,
+                plainQ,
+                $"涉及外部規格或業務規則（{ctx}），屬於必須由工程師確認之業務／設備決策，AI 不可自行捏造。",
+                ctx)
+            {
+                Category = "UserDecisionRequired",
+                Options = opts,
+                AiSuggestedOption = aiSug,
+                BlocksConfirmation = true
+            });
+            existingQTextJoined += "\n" + plainQ;
+        }
+
+        // -----------------------------------------------------------------
+        // 9. Complete Traceable Acceptance Assertions for ALL Core Capabilities (Defect #9)
+        // -----------------------------------------------------------------
+        foreach (var cap in bp.RequiredCapabilities.Where(c => c.IsCore))
+        {
+            var hasAssert = assertions.Any(a =>
+                a.CapabilityOrDecisionRef.Contains(cap.Id, StringComparison.OrdinalIgnoreCase) ||
+                a.CapabilityOrDecisionRef.Contains(cap.Name, StringComparison.OrdinalIgnoreCase));
+            if (hasAssert) continue;
+            var capOp = ops.FirstOrDefault(o => o.CapabilityIds.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)));
+            var whenText = capOp is not null ? $"執行 {capOp.OwnerModule}.{capOp.Name}" : $"觸發「{cap.Name}」流程";
+            var thenText = !string.IsNullOrWhiteSpace(cap.AcceptanceCriteria)
+                ? cap.AcceptanceCriteria.Trim()
+                : (!string.IsNullOrWhiteSpace(cap.InputsAndOutputs) ? $"依契約輸出：{cap.InputsAndOutputs.Trim()}" : $"完成「{cap.Name}」且無未處理異常");
+            if (cap.HasUnresolvedBusinessRule && !thenText.Contains("待確認", StringComparison.Ordinal))
+                thenText += "（⚠️ 含待確認業務規則，確認前限模擬驗證）";
+            var expErr = capOp?.ErrorCodes.FirstOrDefault() ?? "";
+            assertions.Add(new AiAcceptanceAssertionSpec(
+                $"ac_{assertions.Count + 1:D2}",
+                cap.Id,
+                $"已完成前置步驟且輸入符合「{cap.Name}」規格",
+                whenText,
+                thenText,
+                expErr,
+                $"AI 內部技術設計補齊（來源：{cap.Id} {cap.SourceEvidence}）"));
+        }
+
+        // Also enrich CapabilityMappings collaborating modules when an orchestrator depends on tool adapters for a tool-selection capability
+        for (var i = 0; i < capMaps.Count; i++)
+        {
+            var cm = capMaps[i];
+            var cap = bp.RequiredCapabilities.FirstOrDefault(c => c.Id.Equals(cm.CapabilityId, StringComparison.OrdinalIgnoreCase));
+            if (cap is null) continue;
+            var toolSubs = AiReadySpecBuilder.ExtractCompositeToolSubItems(cap);
+            if (toolSubs.Length >= 2)
+            {
+                var collabs = new HashSet<string>(cm.CollaboratingModules, StringComparer.OrdinalIgnoreCase);
+                foreach (var sub in toolSubs)
+                {
+                    var matchingAdapter = mods.FirstOrDefault(m =>
+                        !m.Name.Equals(cm.PrimaryModule, StringComparison.OrdinalIgnoreCase) &&
+                        MatchesExternalToolSubItem($"{m.Name} {m.Responsibility} {m.ExternalTechnology}", sub));
+                    if (matchingAdapter is not null)
+                        collabs.Add(matchingAdapter.Name);
+                }
+                var capHasOp = ops.Any(o => o.CapabilityIds.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase)));
+                var allSubsCovered = toolSubs.All(sub =>
+                    collabs.Append(cm.PrimaryModule).Any(mn =>
+                    {
+                        var mm = mods.FirstOrDefault(x => x.Name.Equals(mn, StringComparison.OrdinalIgnoreCase));
+                        return mm is not null && MatchesExternalToolSubItem($"{mm.Name} {mm.Responsibility} {mm.ExternalTechnology}", sub);
+                    }));
+                var nextStatus = (allSubsCovered && capHasOp) ? "Covered" : cm.CoverageStatus;
+                var nextRem = nextStatus == "Covered" ? "" : cm.RemediationProposal;
+                if (collabs.Count != cm.CollaboratingModules.Length || nextStatus != cm.CoverageStatus)
+                {
+                    capMaps[i] = cm with
+                    {
+                        CollaboratingModules = collabs.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray(),
+                        CoverageStatus = nextStatus,
+                        RemediationProposal = nextRem
+                    };
+                }
+            }
+        }
+
+        var rebuiltTests = assertions.Select(a =>
+            $"{a.Id}（{a.CapabilityOrDecisionRef}）：Given {a.Given} When {a.When} Then {a.Then}" +
+            (string.IsNullOrWhiteSpace(a.ExpectedErrorCode) ? "" : $"（預期錯誤碼：{a.ExpectedErrorCode}）")).ToArray();
+
+        return bp with
+        {
+            SuggestedModules = mods.ToArray(),
+            SharedInterfaces = sharedIfs.ToArray(),
+            CoreDataModels = models.ToArray(),
+            StateLifecycles = lifecycles.ToArray(),
+            EnumContracts = enums.ToArray(),
+            DtoContracts = dtos.ToArray(),
+            OperationContracts = ops.ToArray(),
+            ErrorCodeCatalog = errs.ToArray(),
+            BusinessInvariants = invariants.ToArray(),
+            AcceptanceAssertions = assertions.ToArray(),
+            AcceptanceTests = rebuiltTests.Length > 0 ? rebuiltTests : bp.AcceptanceTests,
+            CapabilityMappings = capMaps.ToArray(),
+            ClarifyingQuestions = clarQs.ToArray(),
+            SecurityPermissionsAndErrors = secErr
+        };
+    }
+
 }

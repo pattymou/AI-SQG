@@ -1240,7 +1240,10 @@
                     foreach (var m in unselectedAll)
                     {
                         dispMap.TryGetValue(m.ProposalId, out var dRec);
-                        var effectiveStatus = dRec?.Status ?? (activeNames.Contains(m.Responsibility) ? "Superseded" : "CandidatePending");
+                        var isPureTech = DesignContractConsistencyValidator.IsPureTechnicalArchitectureModule(m.Responsibility, m.InterfaceContract, m.ChangeReason);
+                        var effectiveStatus = dRec?.Status ?? ((activeNames.Contains(m.Responsibility) || isPureTech) ? "Superseded" : "CandidatePending");
+                        if (isPureTech && effectiveStatus == "CandidatePending")
+                            effectiveStatus = "Superseded";
                         if (effectiveStatus == "Rejected")
                             rejectedModules.Add((m, dRec));
                         else if (effectiveStatus == "Superseded")
@@ -1248,226 +1251,274 @@
                         else
                             candidatePendingModules.Add((m, dRec));
                     }
+
+                    var s3ConfirmedAnswers = State.Answers
+                        .Where(kv => !string.IsNullOrWhiteSpace(kv.Value) && !AiReadySpecBuilder.IsUncertainText(kv.Value))
+                        .Select(kv => (kv.Key, State.QuestionCatalog.TryGetValue(kv.Key, out var qm) ? qm.QuestionText : kv.Key, kv.Value))
+                        .ToArray();
+                    var s3bp = AiReport?.Report.DesignBlueprint is { } rawS3Bp
+                        ? DesignContractConsistencyValidator.RemediateTechnicalDesign(rawS3Bp, View.Draft.Text, s3ConfirmedAnswers)
+                        : null;
+                    var s3ActiveModChecks = activeModules.Select(m => {
+                        var sm = s3bp?.SuggestedModules.FirstOrDefault(x => x.Name.Equals(m.Responsibility, StringComparison.OrdinalIgnoreCase));
+                        return new ContractModuleRef(
+                            m.Responsibility,
+                            sm?.ModuleRole ?? "",
+                            sm?.SharedInterface ?? "",
+                            sm?.Dependencies ?? m.ChangeReason,
+                            sm?.InterfaceContract ?? m.InterfaceContract);
+                    }).ToArray();
+                    var s3TechBlockingFindings = s3bp is null
+                        ? []
+                        : DesignContractConsistencyValidator.Validate(s3bp, s3ActiveModChecks, s3ConfirmedAnswers, View.Draft.Text)
+                            .Where(f => f.IsBlocking)
+                            .ToArray();
                 }
 
-                <section class="card">
+                <section class="card" id="step3-capability-readiness">
                     <div class="card-head">
                         <div>
-                            <span class="step-kicker">@($"目前採納有效模組 {activeModules.Length} 項" + (candidatePendingModules.Count > 0 ? $" · 待核對候選 {candidatePendingModules.Count} 項" : "") + "（歷史建議已保存於資料庫供稽核，不干擾主操作畫面）")</span>
-                            <h2>原始必要功能承接與本次開發模組</h2>
-                            <p class="m-0">下方直接列出您需求的每一項必要功能由哪個模組負責；系統已自動過濾歷史已取代提案，僅將有效模組寫入最終 AI 開發規格書。</p>
+                            <span class="step-kicker">AI 理解的功能需求與設計規格準備狀態（純技術架構由 AI 負責，一般工程師無需手動挑選技術元件）</span>
+                            <h2>1. AI 理解的功能需求與規格準備狀態</h2>
+                            <p class="m-0">下方區分「已有負責模組」與「設計規格已完整」，並將業務待確認問題與 AI 技術設計缺口分開呈現，確保您只需專注在功能與業務決策。</p>
                         </div>
                     </div>
 
-                    @if (State.OriginalAiModuleSnapshot.Length > 0 || State.ModuleDispositions.Any(x => x.Status is "Superseded" or "CandidatePending" or "Rejected"))
+                    @if (s3TechBlockingFindings.Length > 0)
                     {
-                        <div class="banner info mb-14">
-                            <strong>AI 原始建議與目前採納差異對照</strong>
-                            @if (State.OriginalAiModuleSnapshot.Length > 0)
-                            {
-                                <p class="mt-6 mb-0"><strong>AI 原始建議：</strong>@string.Join("、", State.OriginalAiModuleSnapshot)</p>
-                            }
-                            <p class="mt-6 mb-0"><strong>目前採納有效模組（@activeModules.Length 項）：</strong>@string.Join("、", activeModules.Select(m => m.Responsibility))</p>
-                            @if (candidatePendingModules.Count > 0)
-                            {
-                                <p class="mt-6 mb-0"><strong>尚有 @candidatePendingModules.Count 項候選待決模組未勾選：</strong>@string.Join("、", candidatePendingModules.Select(x => x.Mod.Responsibility))（請確認其核心能力是否已由採納模組實作，或直接勾選恢復）。</p>
-                            }
+                        <div class="banner warning mb-12" id="ai-tech-design-status">
+                            <strong>AI 技術設計尚未完成（尚有 @s3TechBlockingFindings.Length 項技術契約缺口，無需工程師手寫程式規格）</strong>
+                            <p class="mt-4 mb-6">以下屬於系統內部架構／契約技術項目（非業務工程師操作門檻），已保留阻擋狀態以避免產出不完整的開發規格；可先回答下方業務問題或重新執行 AI 分析以補齊技術設計：</p>
+                            <ul class="bullet-list m-0">
+                                @foreach (var tf in s3TechBlockingFindings.Take(6))
+                                {
+                                    <li><strong>[@tf.Category]</strong> @tf.Description</li>
+                                }
+                            </ul>
+                        </div>
+                    }
+                    else if (s3bp is not null)
+                    {
+                        <div class="banner success mb-12" id="ai-tech-design-status">
+                            <strong>AI 內部技術設計已就緒（模組、介面、資料模型與操作契約一致）</strong>
+                            <p class="m-0">純技術架構元件已由系統自動整併與檢核，請專注確認下方業務問題與開發範圍即可。</p>
                         </div>
                     }
 
-                    @if (AiReport?.Report.DesignBlueprint is { } s3bp)
+                    @if (s3bp is not null && s3bp.RequiredCapabilities.Length > 0)
                     {
-                        @if (s3bp.SharedInterfaces.Length > 0)
-                        {
-                            <details class="drawer mb-12">
-                                <summary>共用抽象介面與可替換 Adapter 邊界（共 @s3bp.SharedInterfaces.Length 組）</summary>
-                                @foreach (var sif in s3bp.SharedInterfaces)
-                                {
-                                    <article class="finding-card info mt-8">
-                                        <div class="finding-head">
-                                            <h4><code>@sif.InterfaceName</code> → @string.Join(" / ", sif.ConcreteAdapters)</h4>
-                                            <span class="badge info">共用介面／可替換邊界</span>
-                                        </div>
-                                        <div class="finding-grid">
-                                            <p class="m-0"><strong>業務目的：</strong>@sif.BusinessPurpose</p>
-                                            <p class="m-0"><strong>介面契約：</strong>@sif.ContractOperations</p>
-                                            <p class="m-0"><strong>可替換性：</strong>@sif.ReplaceabilityBoundary</p>
-                                            @if (sif.UnverifiedCapabilities.Length > 0)
-                                            {
-                                                <span class="finding-loc">待查證外部能力：@string.Join("；", sif.UnverifiedCapabilities)</span>
-                                            }
-                                        </div>
-                                    </article>
-                                }
-                            </details>
-                        }
-                        @if (s3bp.CapabilityMappings.Length > 0)
-                        {
-                            var reqCapById = s3bp.RequiredCapabilities.GroupBy(c => c.Id, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
-                            var capRows = s3bp.CapabilityMappings.Select(cm => {
-                                var respSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        var capMapById = s3bp.CapabilityMappings.GroupBy(c => c.CapabilityId, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+                        var activeOpsS3 = s3bp.OperationContracts.Where(o => activeNames.Count == 0 || activeNames.Contains(o.OwnerModule.Trim())).ToArray();
+                        var capRows = s3bp.RequiredCapabilities.Select(rCap => {
+                            capMapById.TryGetValue(rCap.Id, out var cm);
+                            var respSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            if (cm is not null)
+                            {
                                 if (!string.IsNullOrWhiteSpace(cm.PrimaryModule) && activeNames.Contains(cm.PrimaryModule.Trim())) respSet.Add(cm.PrimaryModule.Trim());
                                 foreach (var col in cm.CollaboratingModules) if (!string.IsNullOrWhiteSpace(col) && activeNames.Contains(col.Trim())) respSet.Add(col.Trim());
-                                foreach (var sm in s3bp.SuggestedModules) if (activeNames.Contains(sm.Name.Trim()) && sm.CoveredCapabilities.Any(cid => cid.Equals(cm.CapabilityId, StringComparison.OrdinalIgnoreCase))) respSet.Add(sm.Name.Trim());
-                                var respMods = respSet.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray();
-                                var missingSubs = new List<string>();
-                                if (reqCapById.TryGetValue(cm.CapabilityId, out var rCap))
+                            }
+                            foreach (var sm in s3bp.SuggestedModules)
+                                if (activeNames.Contains(sm.Name.Trim()) && sm.CoveredCapabilities.Any(cid => cid.Equals(rCap.Id, StringComparison.OrdinalIgnoreCase) || cid.Equals(rCap.Name, StringComparison.OrdinalIgnoreCase)))
+                                    respSet.Add(sm.Name.Trim());
+                            foreach (var op in activeOpsS3)
+                                if (op.CapabilityIds.Any(cid => cid.Equals(rCap.Id, StringComparison.OrdinalIgnoreCase)))
+                                    respSet.Add(op.OwnerModule.Trim());
+
+                            var expandedSet = new HashSet<string>(respSet, StringComparer.OrdinalIgnoreCase);
+                            foreach (var rn in respSet.ToArray())
+                            {
+                                var sm = s3bp.SuggestedModules.FirstOrDefault(x => x.Name.Equals(rn, StringComparison.OrdinalIgnoreCase));
+                                if (sm is null) continue;
+                                foreach (var si in s3bp.SharedInterfaces)
+                                    if (!string.IsNullOrWhiteSpace(si.InterfaceName) && (sm.Dependencies ?? "").Contains(si.InterfaceName, StringComparison.OrdinalIgnoreCase))
+                                        foreach (var ad in si.ConcreteAdapters)
+                                            if (!string.IsNullOrWhiteSpace(ad) && activeNames.Contains(ad.Trim()))
+                                                expandedSet.Add(ad.Trim());
+                            }
+
+                            var respMods = respSet.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray();
+                            var capOps = activeOpsS3.Where(o => o.CapabilityIds.Any(cid => cid.Equals(rCap.Id, StringComparison.OrdinalIgnoreCase))).ToArray();
+                            var missingSubs = new List<string>();
+                            var subs = AiReadySpecBuilder.ExtractCompositeToolSubItems(rCap);
+                            if (subs.Length >= 2)
+                            {
+                                foreach (var sub in subs)
                                 {
-                                    var subs = AiReadySpecBuilder.ExtractCompositeSubItems(rCap);
-                                    if (subs.Length >= 2)
-                                    {
-                                        foreach (var sub in subs)
+                                    var subHit = expandedSet.Any(rn => {
+                                        var sm = s3bp.SuggestedModules.FirstOrDefault(x => x.Name.Equals(rn, StringComparison.OrdinalIgnoreCase));
+                                        return DesignContractConsistencyValidator.MatchesExternalToolSubItem($"{rn} {sm?.Responsibility} {sm?.InterfaceContract} {sm?.ExternalTechnology}", sub);
+                                    });
+                                    if (!subHit) missingSubs.Add(sub);
+                                }
+                            }
+                            var owner = respMods.Length > 0 ? string.Join("、", respMods) : (cm?.PrimaryModule?.Trim() ?? "");
+                            var hasModule = respMods.Length > 0;
+                            var hasOpContract = capOps.Length > 0;
+                            var isSpecComplete = hasModule && hasOpContract && missingSubs.Count == 0 && (cm is null || string.Equals(cm.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase));
+                            var modStatusText = hasModule ? "已有負責模組" : "未指派負責模組";
+                            var specStatusText = !hasModule
+                                ? "AI 技術設計尚未完成（無負責模組）"
+                                : !hasOpContract
+                                    ? "AI 技術設計尚未完成（缺少操作契約）"
+                                    : missingSubs.Count > 0
+                                        ? $"AI 技術設計尚未完成（缺工具／協定：{string.Join("、", missingSubs)}）"
+                                        : (cm is not null && !string.Equals(cm.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase))
+                                            ? $"設計規格待補齊（{cm.CoverageStatus}）"
+                                            : rCap.HasUnresolvedBusinessRule
+                                                ? "內部契約完備（含待確認業務規則）"
+                                                : "設計規格已完整";
+                            return (rCap, owner, hasModule, isSpecComplete, modStatusText, specStatusText);
+                        }).ToArray();
+                        var incompleteCount = capRows.Count(r => !r.isSpecComplete);
+                        <div class="cap-table-card" id="capability-handoff-matrix">
+                            <div class="flex-between mb-6">
+                                <h3 class="m-0">功能需求 → 負責模組 → 設計規格完整性</h3>
+                                <span class="badge @(incompleteCount == 0 ? "success" : "amber")">@(incompleteCount == 0 ? $"全數 {capRows.Length} 項必要功能規格已完備" : $"尚有 {incompleteCount} 項功能之 AI 技術設計或業務規則待補齊")</span>
+                            </div>
+                            <div class="md-table-wrap">
+                                <table class="md-table">
+                                    <thead>
+                                        <tr>
+                                            <th>功能需求</th>
+                                            <th>負責模組</th>
+                                            <th>模組指派</th>
+                                            <th>設計規格狀態</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        @foreach (var row in capRows)
                                         {
-                                            var subHit = respMods.Any(rn => {
-                                                var sm = s3bp.SuggestedModules.FirstOrDefault(x => x.Name.Equals(rn, StringComparison.OrdinalIgnoreCase));
-                                                return $"{rn} {sm?.Responsibility} {sm?.InterfaceContract} {sm?.ExternalTechnology}".Contains(sub, StringComparison.OrdinalIgnoreCase);
-                                            });
-                                            if (!subHit) missingSubs.Add(sub);
-                                        }
-                                    }
-                                }
-                                var owner = respMods.Length > 0 ? string.Join("、", respMods) : (cm.PrimaryModule?.Trim() ?? "");
-                                var isCovered = respMods.Length > 0 && missingSubs.Count == 0 && string.Equals(cm.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase);
-                                var statusText = isCovered ? "已完整承接" : (missingSubs.Count > 0 ? $"未完整承接（缺：{string.Join("、", missingSubs)}，阻擋）" : (respMods.Length == 0 ? "未承接（負責模組未採納，阻擋）" : $"未承接（{cm.CoverageStatus}，阻擋）"));
-                                return (cm, owner, isCovered, statusText);
-                            }).ToArray();
-                            var uncoveredCount = capRows.Count(r => !r.isCovered);
-                            <div class="cap-table-card" id="capability-handoff-matrix">
-                                <div class="flex-between mb-6">
-                                    <h3 class="m-0">原始必要功能 → 目前負責模組 → 承接狀態</h3>
-                                    <span class="badge @(uncoveredCount == 0 ? "success" : "danger")">@(uncoveredCount == 0 ? $"全數 {capRows.Length} 項必要功能已承接" : $"發現 {uncoveredCount} 項功能未承接（阻擋封存）")</span>
-                                </div>
-                                @if (uncoveredCount > 0)
-                                {
-                                    <div class="banner danger mb-10">
-                                        <strong>有 @uncoveredCount 項必要功能尚未由目前採納之有效模組承接</strong>
-                                        <p class="m-0">依規定不得靜默遺漏必要功能；請勾選對應模組或補齊模組設計，未承接前無法正式封存。</p>
-                                    </div>
-                                }
-                                <div class="md-table-wrap">
-                                    <table class="md-table">
-                                        <thead>
                                             <tr>
-                                                <th>原始必要功能</th>
-                                                <th>目前負責模組</th>
-                                                <th>承接狀態</th>
+                                                <td><code>@row.rCap.Id</code> <strong>@row.rCap.Name</strong></td>
+                                                <td><strong>@(string.IsNullOrWhiteSpace(row.owner) ? "未指派" : row.owner)</strong></td>
+                                                <td><span class="badge @(row.hasModule ? "success" : "danger")">@row.modStatusText</span></td>
+                                                <td><span class="badge @(row.isSpecComplete ? (row.rCap.HasUnresolvedBusinessRule ? "amber" : "success") : "danger")">@row.specStatusText</span></td>
                                             </tr>
-                                        </thead>
-                                        <tbody>
-                                            @foreach (var row in capRows)
-                                            {
-                                                <tr>
-                                                    <td><code>@row.cm.CapabilityId</code> <strong>@row.cm.CapabilityName</strong></td>
-                                                    <td>
-                                                        <strong>@(string.IsNullOrWhiteSpace(row.owner) ? "未指派" : row.owner)</strong>
-                                                        @if (row.cm.CollaboratingModules.Length > 0)
-                                                        {
-                                                            <small>（協作：@string.Join("、", row.cm.CollaboratingModules)）</small>
-                                                        }
-                                                    </td>
-                                                    <td><span class="badge @(row.isCovered ? "success" : "danger")">@row.statusText</span></td>
-                                                </tr>
-                                            }
-                                        </tbody>
-                                    </table>
-                                </div>
+                                        }
+                                    </tbody>
+                                </table>
                             </div>
-                        }
+                        </div>
                     }
 
-                    <h3 class="mt-10">目前採納之有效模組（@activeModules.Length 項 · 會寫入最終開發設計文件）</h3>
-                    <div class="module-list">
-                        @foreach (var m in activeModules)
+                    <details class="drawer mt-12" id="advanced-tech-architecture-drawer">
+                        <summary>進階技術架構檢視與人工調整（一般工程師免操作 · 目前採納模組 @activeModules.Length 項 · 共用介面 @(s3bp?.SharedInterfaces.Length ?? 0) 組 · 歷史稽核 @(supersededModules.Count + candidatePendingModules.Count + rejectedModules.Count) 項）</summary>
+                        <p class="mt-8 mb-10"><small>純技術模組（如 SharedKernel、DTO、Repository 等）已由 AI／系統自動整併與管理，一般業務工程師無需展開或修改；以下保留完整架構細節與進階人工覆寫能力。</small></p>
+
+                        @if (s3bp is not null && s3bp.SharedInterfaces.Length > 0)
                         {
-                            dispMap.TryGetValue(m.ProposalId, out var aDisp);
-                            <div class="module-card">
-                                <div class="module-card-head">
-                                    <label class="check-row plain-check">
-                                        <input type="checkbox" name="selected" value="@m.ProposalId" checked="true" disabled="@(!Mutable)" />
-                                        <strong>@m.Responsibility</strong>
-                                    </label>
-                                    <div class="finding-badges">
-                                        <span class="badge success">目前採納</span>
-                                        <span class="badge @(m.ProposedClassification == ModuleClassification.SharedCandidate ? "info" : "")">
-                                            @(m.ProposedClassification == ModuleClassification.SharedCandidate ? "共用候選" : "本案專用")
-                                        </span>
+                            <h4 class="mt-8 mb-6">共用抽象介面與可替換 Adapter 邊界（@s3bp.SharedInterfaces.Length 組）</h4>
+                            @foreach (var sif in s3bp.SharedInterfaces)
+                            {
+                                <article class="finding-card info mt-8">
+                                    <div class="finding-head">
+                                        <h4><code>@sif.InterfaceName</code> → @string.Join(" / ", sif.ConcreteAdapters)</h4>
+                                        <span class="badge info">共用介面／可替換邊界</span>
                                     </div>
+                                    <div class="finding-grid">
+                                        <p class="m-0"><strong>業務目的：</strong>@sif.BusinessPurpose</p>
+                                        <p class="m-0"><strong>介面契約：</strong>@sif.ContractOperations</p>
+                                        <p class="m-0"><strong>可替換性：</strong>@sif.ReplaceabilityBoundary</p>
+                                        @if (sif.UnverifiedCapabilities.Length > 0)
+                                        {
+                                            <span class="finding-loc">待查證外部能力：@string.Join("；", sif.UnverifiedCapabilities)</span>
+                                        }
+                                    </div>
+                                </article>
+                            }
+                        }
+
+                        <h4 class="mt-12 mb-6">目前採納之有效模組（@activeModules.Length 項 · 會寫入最終開發設計文件）</h4>
+                        <div class="module-list">
+                            @foreach (var m in activeModules)
+                            {
+                                dispMap.TryGetValue(m.ProposalId, out var aDisp);
+                                <div class="module-card">
+                                    <div class="module-card-head">
+                                        <label class="check-row plain-check">
+                                            <input type="checkbox" name="selected" value="@m.ProposalId" checked="true" disabled="@(!Mutable)" />
+                                            <strong>@m.Responsibility</strong>
+                                        </label>
+                                        <div class="finding-badges">
+                                            <span class="badge success">目前採納</span>
+                                            <span class="badge @(m.ProposedClassification == ModuleClassification.SharedCandidate ? "info" : "")">
+                                                @(m.ProposedClassification == ModuleClassification.SharedCandidate ? "共用候選" : "本案專用")
+                                            </span>
+                                        </div>
+                                    </div>
+                                    <dl>
+                                        <div><dt>輸入／輸出與介面契約：</dt><dd>@m.InterfaceContract</dd></div>
+                                        <div><dt>職責與相依關係：</dt><dd>@m.ChangeReason</dd></div>
+                                        <div><dt>重用評估：</dt><dd>@m.ReusePotential</dd></div>
+                                        <div><dt>拆分與不拆分理由：</dt><dd>@m.NoSplitRationale</dd></div>
+                                        @if (aDisp is not null && !string.IsNullOrWhiteSpace(aDisp.Reason))
+                                        {
+                                            <div><dt>採納紀錄：</dt><dd>@aDisp.Reason</dd></div>
+                                        }
+                                    </dl>
                                 </div>
-                                <dl>
-                                    <div><dt>輸入／輸出與介面契約：</dt><dd>@m.InterfaceContract</dd></div>
-                                    <div><dt>職責與相依關係：</dt><dd>@m.ChangeReason</dd></div>
-                                    <div><dt>重用評估：</dt><dd>@m.ReusePotential</dd></div>
-                                    <div><dt>拆分與不拆分理由：</dt><dd>@m.NoSplitRationale</dd></div>
-                                    @if (aDisp is not null && !string.IsNullOrWhiteSpace(aDisp.Reason))
-                                    {
-                                        <div><dt>採納紀錄：</dt><dd>@aDisp.Reason</dd></div>
-                                    }
-                                </dl>
+                            }
+                        </div>
+
+                        @if (candidatePendingModules.Count > 0)
+                        {
+                            <h4 class="mt-12 mb-6">進階待核對業務模組候選（@candidatePendingModules.Count 項 · 僅進階架構師需要時調整）</h4>
+                            <div class="module-list">
+                                @foreach (var item in candidatePendingModules)
+                                {
+                                    var m = item.Mod;
+                                    var dRec = item.Disp;
+                                    <div class="module-card">
+                                        <div class="module-card-head">
+                                            <label class="check-row plain-check">
+                                                <input type="checkbox" name="selected" value="@m.ProposalId" disabled="@(!Mutable)" />
+                                                <strong>@m.Responsibility</strong>
+                                            </label>
+                                            <span class="badge amber">進階候選</span>
+                                        </div>
+                                        <dl>
+                                            <div><dt>輸入／輸出與介面契約：</dt><dd>@m.InterfaceContract</dd></div>
+                                            <div><dt>職責與相依關係：</dt><dd>@m.ChangeReason</dd></div>
+                                            <div><dt>狀態說明：</dt><dd>@(dRec?.Reason ?? "尚未確認承接之歷史模組，可由架構師視需要勾選恢復。")</dd></div>
+                                        </dl>
+                                    </div>
+                                }
                             </div>
                         }
-                    </div>
 
-                    @if (candidatePendingModules.Count > 0)
-                    {
-                        <h3 class="mt-16">候選待決模組（@candidatePendingModules.Count 項 · 直接顯示，勾選即可恢復採納）</h3>
-                        <p class="m-0 mb-10">以下候選模組尚未確認由其他已採納模組承接，為避免核心能力（如前置檢查、特定工具執行或資料處理）默默遺失而直接列出；請核對後視需要勾選恢復（不會自動全數勾回以避免職責重複）。</p>
-                        <div class="module-list">
-                            @foreach (var item in candidatePendingModules)
-                            {
-                                var m = item.Mod;
-                                var dRec = item.Disp;
-                                <div class="module-card">
-                                    <div class="module-card-head">
-                                        <label class="check-row plain-check">
-                                            <input type="checkbox" name="selected" value="@m.ProposalId" disabled="@(!Mutable)" />
-                                            <strong>@m.Responsibility</strong>
-                                        </label>
-                                        <span class="badge amber">候選待決</span>
+                        @if (rejectedModules.Count > 0)
+                        {
+                            <h4 class="mt-12 mb-6">人工取消之模組（@rejectedModules.Count 項 · 不寫入文件）</h4>
+                            <div class="module-list">
+                                @foreach (var item in rejectedModules)
+                                {
+                                    var m = item.Mod;
+                                    var dRec = item.Disp;
+                                    <div class="module-card">
+                                        <div class="module-card-head">
+                                            <label class="check-row plain-check">
+                                                <input type="checkbox" name="selected" value="@m.ProposalId" disabled="@(!Mutable)" />
+                                                <strong>@m.Responsibility</strong>
+                                            </label>
+                                            <span class="badge">已取消</span>
+                                        </div>
+                                        <dl>
+                                            <div><dt>拒絕紀錄：</dt><dd>@(dRec?.Reason ?? "人工明確取消勾選。")</dd></div>
+                                        </dl>
                                     </div>
-                                    <dl>
-                                        <div><dt>輸入／輸出與介面契約：</dt><dd>@m.InterfaceContract</dd></div>
-                                        <div><dt>職責與相依關係：</dt><dd>@m.ChangeReason</dd></div>
-                                        <div><dt>狀態說明：</dt><dd>@(dRec?.Reason ?? "此候選模組尚未確認由其他已採納模組承接，請工程師核對功能覆蓋後決定是否勾選恢復。")</dd></div>
-                                    </dl>
-                                </div>
-                            }
-                        </div>
-                    }
+                                }
+                            </div>
+                        }
 
-                    @if (rejectedModules.Count > 0)
-                    {
-                        <h3 class="mt-16">工程師明確拒絕之模組（@rejectedModules.Count 項 · 不寫入文件，可重新勾選恢復）</h3>
-                        <div class="module-list">
-                            @foreach (var item in rejectedModules)
-                            {
-                                var m = item.Mod;
-                                var dRec = item.Disp;
-                                <div class="module-card">
-                                    <div class="module-card-head">
-                                        <label class="check-row plain-check">
-                                            <input type="checkbox" name="selected" value="@m.ProposalId" disabled="@(!Mutable)" />
-                                            <strong>@m.Responsibility</strong>
-                                        </label>
-                                        <span class="badge">明確拒絕</span>
-                                    </div>
-                                    <dl>
-                                        <div><dt>輸入／輸出與介面契約：</dt><dd>@m.InterfaceContract</dd></div>
-                                        <div><dt>職責與相依關係：</dt><dd>@m.ChangeReason</dd></div>
-                                        <div><dt>拒絕紀錄：</dt><dd>@(dRec?.Reason ?? "工程師明確取消勾選。")</dd></div>
-                                    </dl>
-                                </div>
-                            }
-                        </div>
-                    }
-
-                    @if (supersededModules.Count > 0)
-                    {
-                        <p class="mt-12 mb-0"><small>備註：先前版本共有 @supersededModules.Count 項歷史模組建議已依介面與契約整併並保存於稽核紀錄中，不會混入正式開發規格書。</small></p>
-                    }
+                        @if (supersededModules.Count > 0)
+                        {
+                            <p class="mt-10 mb-0"><small>歷史稽核：先前版本共有 @supersededModules.Count 項歷史／純技術模組建議已自動整併或排除，完整保存於資料庫稽核紀錄中，絕不混入正式開發規格書。</small></p>
+                        }
+                    </details>
                 </section>
 
                 @{
-                    var s3AllAiQs = AiReport?.Report.DesignBlueprint?.ClarifyingQuestions ?? [];
+                    var s3AllAiQs = s3bp?.ClarifyingQuestions ?? AiReport?.Report.DesignBlueprint?.ClarifyingQuestions ?? [];
                     var s3PendingAiQs = s3AllAiQs.Where(q => {
                         var k = "ai:" + q.Id;
                         return !State.Answers.TryGetValue(k, out var ans) || string.IsNullOrWhiteSpace(ans) || AiReadySpecBuilder.IsUncertainText(ans);
@@ -1486,7 +1537,7 @@
                         <div class="card-head">
                             <div>
                                 <span class="step-kicker">同一項問題僅顯示一次 · 回答後直接寫入開發規格，不重跑 AI</span>
-                                <h2>尚待確認事項（@s3TotalPending 項）</h2>
+                                <h2>2. 必須由工程師回答的業務問題（@s3TotalPending 項）</h2>
                                 <p class="m-0">AI 建議僅供參考，不會自動視為您已確認的答案；請直接選擇或輸入您的決定，未定案項目可先選「尚未確認」。</p>
                             </div>
                         </div>
