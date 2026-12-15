@@ -3814,7 +3814,10 @@ checks.Add(("Non-Coder UX 4/5: AiReadySpecBuilder produces 14-section AI-Ready M
             new AiSharedInterfaceContract("IThroughputToolPort", "網路量測工具抽象", "ExecuteMetricAsync(ToolSpec)", ["Iperf3ToolAdapter"], "Chariot/Iperf3/Ping 各自獨立 Adapter", [])
         ],
         CoreDataModels = [new AiDataModelSpec("MeasurementResult", "Angle: int, Tool: string, ThroughputMbps: double, Status: string", "無", "Angle 0..360")],
-        OperationContracts = [new AiOperationContract("op_01", "MeasurementOrchestrator", "RunBatchAsync", "Operator", [new AiParameterSpec("plan", "TestPlan", true)], "BatchReport", ["TOOL_TIMEOUT"], "None", true, "需求第 1 段", ["cap_01"])],
+        OperationContracts = [
+            new AiOperationContract("op_01", "MeasurementOrchestrator", "RunBatchAsync", "Operator", [new AiParameterSpec("plan", "TestPlan", true)], "BatchReport", ["TOOL_TIMEOUT"], "None", true, "需求第 1 段", ["cap_01"]),
+            new AiOperationContract("op_02", "TurntableAdapter", "MoveToAngleAsync", "Operator", [new AiParameterSpec("angle", "int", true)], "bool", ["TOOL_TIMEOUT"], "None", true, "需求第 2 段", ["cap_02"])
+        ],
         ErrorCodeCatalog = [new AiErrorCodeSpec("TOOL_TIMEOUT", "外部量測工具逾時", "ExternalTimeout", true, "中止程序、記錄失敗並依策略決定是否繼續", "需求第 3 段")],
         AcceptanceAssertions = [new AiAcceptanceAssertionSpec("ac_01", "cap_01", "設定檔合法且模擬設備就緒", "執行 RunBatchAsync", "依序完成所有角度並輸出 CSV", "", "需求第 1 段")]
     };
@@ -4310,6 +4313,163 @@ checks.Add(("Full-Quality Mode: No fixed 180s/300s abort, preserves non-DB in-me
     try { await cancelAdapter.AnalyzeAsync(reqNormal, userCts.Token); }
     catch (OperationCanceledException) { canceled = true; }
     Assert(canceled, "User-initiated CancellationToken must still cancel cleanly without fabricating output");
+}));
+
+
+checks.Add(("Convergence Fix 1: Semantic Q&A convergence merges overlapping questions, respects confirmed answers, filters pure-tech Qs, and separates live device spec gaps", async () => {
+    await Task.Yield();
+    Assert(DesignContractConsistencyValidator.IsSemanticallyOverlapping(
+        "Iperf3 在 TRX 測試模式下的具體指令參數為何？", "IIperf3Port",
+        "請確認實際測試模式與參數規則，避免 AI 自行臆測：（Iperf3 TRX 具體參數規格待實機確認）", "IIperf3Port"),
+        "Overlapping Iperf3 TRX questions must match semantically");
+    Assert(DesignContractConsistencyValidator.IsSemanticallyOverlapping(
+        "TRX 具體參數", "IChariotPort",
+        "TRX 模擬配置", "IIperf3Port"),
+        "Overlapping TRX parameter/mock config entries must cluster together");
+    Assert(DesignContractConsistencyValidator.IsPureTechnicalQuestionForNonCoder("請問 SharedKernel 與 DTO 命名空間該如何切分？", "架構討論"),
+        "Pure technical architecture question must be filtered from non-coder Q&A");
+
+    var rawBp = new AiDesignBlueprint(
+        "自動化連線量測系統",
+        "操作者一鍵執行多角度網路量測並產出報表",
+        new AiFlowchartAnalysis(true, "Analyzed", ["開始", "轉動角度", "執行吞吐量測", "記錄結果"], ["1. 轉動角度", "2. 執行量測", "3. 記錄結果"], ["連線失敗重試"], ["輸入：設定；輸出：CSV"], ["轉台、量測工具"], ["逾時鎖定"], [], []),
+        "單一畫面執行測試",
+        "分層架構",
+        [
+            new AiSuggestedModule("TestOrchestrator", "核心測試流程編排", "RunAsync(Plan) -> SessionResult", "IChariotPort, IIperf3Port, IRecorderPort", "單一編排職責", "無", "Internal") { ModuleRole = "Orchestrator", CoveredCapabilities = ["cap_01"] },
+            new AiSuggestedModule("ChariotAdapter", "Chariot 量測實作", "RunChariotAsync(Cfg) -> Metric", "無", "獨立工具邊界", "無", "Internal") { ModuleRole = "ExternalAdapter", SharedInterface = "IChariotPort", CoveredCapabilities = ["cap_02"] },
+            new AiSuggestedModule("Iperf3Adapter", "Iperf3 量測實作", "RunIperf3Async(Cfg) -> Metric", "無", "獨立工具邊界", "無", "Internal") { ModuleRole = "ExternalAdapter", SharedInterface = "IIperf3Port", CoveredCapabilities = ["cap_02"] },
+            new AiSuggestedModule("DataRecorder", "量測結果記錄與匯出", "RecordPointAsync(PointResult) -> bool", "無", "獨立記錄邊界", "無", "Internal") { ModuleRole = "Adapter", SharedInterface = "IRecorderPort", CoveredCapabilities = ["cap_03"] }
+        ],
+        "獨立工具邊界",
+        "單機流程無帳號登入",
+        ["建立介面", "實作核心與適配器"],
+        ["正常完成量測"],
+        [])
+    {
+        RequiredCapabilities = [
+            new AiRequiredCapability("cap_01", "核心流程編排", "需求第 1 段", true, "Plan -> SessionResult", "無", "失敗鎖定", "完成所有角度", false),
+            new AiRequiredCapability("cap_02", "雙工具吞吐量測（Chariot / Iperf3）", "需求第 2 段", true, "Cfg -> Metric", "Chariot / Iperf3", "逾時回報", "產出吞吐數據", false),
+            new AiRequiredCapability("cap_03", "量測數據記錄", "需求第 3 段", true, "PointResult -> CSV", "無", "寫入失敗回報", "完整寫入點位與角度", false)
+        ],
+        CapabilityMappings = [
+            new AiCapabilityModuleMapping("cap_01", "核心流程編排", "TestOrchestrator", [], "RunAsync", "完成編排", "Covered"),
+            new AiCapabilityModuleMapping("cap_02", "雙工具吞吐量測（Chariot / Iperf3）", "TestOrchestrator", ["ChariotAdapter", "Iperf3Adapter"], "RunChariotAsync, RunIperf3Async", "雙工具量測", "Covered"),
+            new AiCapabilityModuleMapping("cap_03", "量測數據記錄", "DataRecorder", [], "RecordPointAsync", "記錄數據", "Covered")
+        ],
+        // Intentionally OMIT IRecorderPort from SharedInterfaces (live defect #2!) and include overlapping TRX UnverifiedCapabilities!
+        SharedInterfaces = [
+            new AiSharedInterfaceContract("IChariotPort", "Chariot 抽象介面", "RunChariotAsync(Cfg) -> Metric", ["ChariotAdapter"], "獨立替換", ["TRX 具體參數"]),
+            new AiSharedInterfaceContract("IIperf3Port", "Iperf3 抽象介面", "RunIperf3Async(Cfg) -> Metric", ["Iperf3Adapter"], "獨立替換", ["TRX 模擬配置", "Iperf3 TRX 具體參數規格待實機確認"])
+        ],
+        // Intentionally OMIT Angle from PointResult (live defect #3!)
+        CoreDataModels = [
+            new AiDataModelSpec("PointResult", "PointId: String, Rssi: Double, ThroughputUp: Double, ThroughputDown: Double", "屬於 TestSession", "SessionId+PointId 唯一")
+        ],
+        // Intentionally EMPTY States[] + illegal COMPLETED -> FAILED (live defect #4!)
+        StateLifecycles = [
+            new AiStateLifecycleSpec("TestSession", [], ["IDLE -> RUNNING", "RUNNING -> COMPLETED", "RUNNING -> FAULT_LOCKED", "COMPLETED -> FAILED"], "失敗進入 FAULT_LOCKED")
+        ],
+        OperationContracts = [
+            new AiOperationContract("op_01", "TestOrchestrator", "RunAsync", "Operator", [new AiParameterSpec("plan", "TestPlan", true)], "SessionResult", ["PING_TIMEOUT"], "None", true, "需求第 1 段", ["cap_01"]),
+            new AiOperationContract("op_02", "ChariotAdapter", "RunChariotAsync", "Operator", [new AiParameterSpec("cfg", "ToolCfg", true)], "Metric", ["PING_TIMEOUT"], "None", true, "需求第 2 段", ["cap_02"]),
+            new AiOperationContract("op_03", "Iperf3Adapter", "RunIperf3Async", "Operator", [new AiParameterSpec("cfg", "ToolCfg", true)], "Metric", ["PING_TIMEOUT"], "None", true, "需求第 2 段", ["cap_02"]),
+            new AiOperationContract("op_04", "DataRecorder", "RecordPointAsync", "Operator", [new AiParameterSpec("result", "PointResult", true)], "Boolean", ["RECONNECT_FAILED"], "None", true, "需求第 3 段", ["cap_03"])
+        ],
+        // Intentionally numeric HTTP categories 504 / 500
+        ErrorCodeCatalog = [
+            new AiErrorCodeSpec("PING_TIMEOUT", "連線逾時", "504", true, "重試後中止", "流程圖"),
+            new AiErrorCodeSpec("RECONNECT_FAILED", "寫入失敗", "500", false, "中止並回報", "流程圖")
+        ],
+        ClarifyingQuestions = [
+            new AiClarifyingQuestion("q_dup1", "Iperf3 在 TRX 測試模式下的具體指令參數為何？", "需確認 TRX 行為", "IIperf3Port") { BlocksConfirmation = true, Options = ["採用標準雙向參數（實機規格後補）"] },
+            new AiClarifyingQuestion("q_tech", "請問 SharedKernel 與 DTO 命名空間該如何切分？", "純技術命名", "系統架構") { BlocksConfirmation = true }
+        ]
+    };
+
+    // Round A (before answering): overlapping TRX questions must converge to EXACTLY 1 business question; pure tech Q filtered!
+    var beforeAns = DesignContractConsistencyValidator.RemediateTechnicalDesign(rawBp, "系統需依多角度掃描點位，執行 Chariot 與 Iperf3 量測並記錄結果。");
+    Assert(beforeAns.ClarifyingQuestions.Length == 1, $"Expected 1 converged business question before answering, got {beforeAns.ClarifyingQuestions.Length}");
+    Assert(!beforeAns.ClarifyingQuestions.Any(q => q.Id == "q_tech"), "Pure technical question must be filtered out");
+    Assert(beforeAns.SharedInterfaces.Any(s => s.InterfaceName == "IRecorderPort" && s.ConcreteAdapters.Contains("DataRecorder")), "Missing IRecorderPort must be synthesized from active implementer DataRecorder");
+    var prModel = beforeAns.CoreDataModels.First(m => m.EntityName == "PointResult");
+    Assert(prModel.KeyFields.Contains("Angle: Int32"), $"PointResult must include Angle dimension, got: {prModel.KeyFields}");
+    var sl = beforeAns.StateLifecycles.First(s => s.EntityName == "TestSession");
+    Assert(sl.States.Contains("IDLE") && sl.States.Contains("COMPLETED") && sl.States.Contains("FAULT_LOCKED"), "Empty States[] must be derived from AllowedTransitions");
+    Assert(!sl.AllowedTransitions.Any(t => t.Contains("COMPLETED -> FAILED", StringComparison.OrdinalIgnoreCase)), "Illegal COMPLETED -> FAILED transition must be stripped");
+    Assert(!sl.Transitions.Any(t => t.FromState == "COMPLETED" && t.ToState == "FAILED"), "Illegal structured COMPLETED -> FAILED transition must be stripped");
+    Assert(beforeAns.ErrorCodeCatalog.All(e => e.Category is not ("504" or "500")), "Numeric HTTP error categories must be normalized");
+
+    // Round B (after engineer answers): ZERO semantically duplicate questions may reappear AND MissingDecisionClauseAssertion == 0!
+    var confirmed = new (string Key, string QuestionText, string Answer)[] {
+        ("ai:q_dup1", "Iperf3 在 TRX 測試模式下的具體指令參數為何？", "採用標準雙向參數（例如同時啟用上行與下行指令，實機規格後補）"),
+        ("ai:q_angle", "測試角度間隔為何？", "每 45 度量測一次，共 8 個角度，失敗最多重試 3 次")
+    };
+    var afterAns = DesignContractConsistencyValidator.RemediateTechnicalDesign(rawBp, "系統需依多角度掃描點位，執行 Chariot 與 Iperf3 量測並記錄結果。", confirmed);
+    var activeModRefs = afterAns.SuggestedModules.Select(m => new ContractModuleRef(m.Name, m.ModuleRole, m.SharedInterface, m.Dependencies, m.InterfaceContract)).ToArray();
+    var postFindings = DesignContractConsistencyValidator.Validate(afterAns, activeModRefs, confirmed, "系統需依多角度掃描點位，執行 Chariot 與 Iperf3 量測並記錄結果。");
+    Assert(!postFindings.Any(f => f.Category == "UndefinedDependency" && f.Location.Contains("IRecorderPort")), "IRecorderPort UndefinedDependency must be resolved");
+    Assert(!postFindings.Any(f => f.Category == "MissingDecisionClauseAssertion"), $"Confirmed decisions must have substantive AcceptanceAssertions, got: {string.Join("; ", postFindings.Where(f => f.Category == "MissingDecisionClauseAssertion").Select(f => f.Description))}");
+    var unansweredAfter = afterAns.ClarifyingQuestions.Where(q =>
+        !confirmed.Any(c => c.Key == "ai:" + q.Id || DesignContractConsistencyValidator.IsSemanticallyOverlapping(q.Question, q.SourceReference, $"{c.QuestionText} {c.Answer}", c.Key))).ToArray();
+    Assert(unansweredAfter.Length == 0, $"Zero semantically duplicate questions may remain after answering, got {unansweredAfter.Length}");
+
+    // Verify rendered MD never prints ambiguous COMPLETED → FAILED / COMPLETED → FAULT_LOCKED arrow chaining!
+    var mdRep = new AiAnalysisReport("ai-analysis-report/1.0", "d-conv", "DGX-Ollama", "qwen3.8:27b", AiAnalysisTask.Design, DateTimeOffset.UtcNow, []) { DesignBlueprint = afterAns };
+    var md = AiReadySpecBuilder.Build(new AiReadySpecInput(
+        "ConvCheck", 1, "EngineerConfirmedDEV", Guid.NewGuid().ToString(), Guid.NewGuid().ToString(), new string('a', 64),
+        "eng@test", "2026-12-15T00:00:00Z", "系統需依多角度掃描點位，執行 Chariot 與 Iperf3 量測並記錄結果。", "人工備註",
+        DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, DateTimeOffset.UtcNow,
+        mdRep, new string('b', 64), false, null, null, null,
+        afterAns.SuggestedModules.Select(m => new AdoptedModuleSpec(m.Name, "本案專用（Internal）", m.InterfaceContract, m.Dependencies, m.ReuseAssessment, m.SplitRationale)).ToArray(),
+        confirmed.Select(c => new ConfirmedQaEntry(c.Key, c.QuestionText, c.Answer, "業務確認", false)).ToArray(),
+        [], [new SourceDocumentSpec("flow.png", 1, "ReadSuccess", "DGX-Vision", "1.0", new string('c', 64), "", false)]));
+    Assert(!md.Contains("COMPLETED → FAULT_LOCKED") && !md.Contains("COMPLETED → FAILED"), "MD must NEVER imply COMPLETED transitions to FAILED/FAULT_LOCKED");
+    Assert(md.Contains("宣告狀態 `IDLE`") && md.Contains("允許轉移：`RUNNING` → `COMPLETED`"), "MD must render explicit non-ambiguous state transitions");
+    Assert(md.Contains("`IRecorderPort`") && md.Contains("Angle: Int32"), "MD must include synthesized IRecorderPort and PointResult.Angle");
+}));
+
+checks.Add(("Convergence Fix 2: Capability spec completeness honesty blocks marking capability complete when module has technical contract gaps", async () => {
+    await Task.Yield();
+    var bpWithGap = new AiDesignBlueprint(
+        "介面缺口測試", "操作者執行匯出",
+        new AiFlowchartAnalysis(false, "NotApplicable", ["開始", "匯出"], ["1. 匯出"], [], ["CSV"], [], [], [], []),
+        "一鍵匯出", "分層架構",
+        [
+            new AiSuggestedModule("ExportOrchestrator", "負責資料匯出編排", "RunExportAsync() -> bool", "IMissingExporterPort", "單一職責", "無", "Internal") { ModuleRole = "Orchestrator", CoveredCapabilities = ["cap_01"] }
+        ],
+        "抽象介面", "基本驗證", ["實作匯出"], ["完成匯出"], [])
+    {
+        RequiredCapabilities = [new AiRequiredCapability("cap_01", "匯出資料", "需求第 1 段", true, "Data -> CSV", "無", "寫入失敗回報", "成功輸出 CSV", false)],
+        CapabilityMappings = [new AiCapabilityModuleMapping("cap_01", "匯出資料", "ExportOrchestrator", [], "RunExportAsync", "正常匯出", "Covered")],
+        OperationContracts = [new AiOperationContract("op_01", "ExportOrchestrator", "RunExportAsync", "Operator", [], "Boolean", ["IO_ERR"], "None", true, "需求第 1 段", ["cap_01"])],
+        ErrorCodeCatalog = [new AiErrorCodeSpec("IO_ERR", "輸出失敗", "InternalError", false, "提示重試", "需求第 1 段")],
+        AcceptanceAssertions = [new AiAcceptanceAssertionSpec("ac_01", "cap_01", "有資料", "執行 RunExportAsync", "輸出 CSV", "IO_ERR", "需求第 1 段")]
+    };
+    var rep = new AiAnalysisReport("ai-analysis-report/1.0", "d-gap", "DGX-Ollama", "qwen3.8:27b", AiAnalysisTask.Design, DateTimeOffset.UtcNow, []) { DesignBlueprint = bpWithGap };
+    var md = AiReadySpecBuilder.Build(new AiReadySpecInput(
+        "GapHonesty", 1, "DraftPreview", null, null, null, null, null,
+        "將量測資料匯出成 CSV 檔案。", null, DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, DateTimeOffset.UtcNow,
+        rep, new string('d', 64), false, null, null, null,
+        [new AdoptedModuleSpec("ExportOrchestrator", "本案專用（Internal）", "RunExportAsync() -> bool", "相依關係：IMissingExporterPort", "無", "單一職責")],
+        [], [], []));
+    Assert(!md.Contains("設計規格已完整｜已完整承接（Covered）"), "Capability with dangling IMissingExporterPort MUST NOT claim 設計規格已完整");
+    Assert(md.Contains("AI 技術設計尚未完成") && md.Contains("MissingInterfaceImplementer"), "Capability status must honestly surface technical contract gap");
+}));
+
+checks.Add(("Convergence Fix 3: Workflow lifecycle separation, duplicate module prevention, and Step 3.2 UI removal verified", async () => {
+    await Task.Yield();
+    var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+    var razor = File.ReadAllText(Path.Combine(root, "src", "AI.SQG.Host", "Components", "GuidedDesign.razor"));
+    var gw = File.ReadAllText(Path.Combine(root, "src", "Modules", "Reviews", "Application", "Gate1Workflow.cs"));
+    var prep = File.ReadAllText(Path.Combine(root, "src", "Modules", "Design", "Application", "DesignPreparation.cs"));
+
+    Assert(!razor.Contains("步驟 3.2"), "Standalone Step 3.2 section must be removed from primary UI");
+    Assert(!razor.Contains("action=\"/work-actions/quality-gate\""), "Standalone manual quality-gate button form must be removed from primary UI");
+    Assert(gw.Contains("ComputeRequirementVersionCompatibleDigests"), "Gate1Workflow must separate Version A (Requirement/Attachments) freshness from Version C (Business Answers)");
+    Assert(gw.Contains("EnrichAnswerSyncEdit"), "Saving Step 3 answers must deterministically sync design spec & converged questions without re-running DGX");
+    Assert(prep.Contains("!adoptedNameSet.Contains(x.Responsibility)"), "Dependency rescue loop must NEVER revive historical duplicate copies of already-adopted modules");
+    Assert(prep.Contains("AiAnalysisCurrent=docsChanged?false:state.AiAnalysisCurrent"), "Answering questions must not invalidate AiAnalysisCurrent when documents are unchanged");
 }));
 
 var failed = 0;

@@ -138,9 +138,17 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         var catalogCaps=s.Query("SELECT p.name,c.name,c.version,c.contract_digest FROM catalog.capability c JOIN catalog.project p ON p.id=c.project_id ORDER BY p.name,c.name LIMIT 100")
             .Select(r=>new{project=r[0],name=r[1],version=r[2],contractDigest=r[3]}).ToArray();
 
+        var confirmedForQg=qaRecords
+            .Where(q=>!string.IsNullOrWhiteSpace(q.engineerAnswer) && !IsUncertainAnswer(q.engineerAnswer))
+            .Select(q=>(q.questionKey,q.questionText,q.engineerAnswer))
+            .ToArray();
+        var remediatedQgBp=latestDesignAi?.DesignBlueprint is { } rawQgBp
+            ? DesignContractConsistencyValidator.RemediateTechnicalDesign(rawQgBp,draft.Text,confirmedForQg)
+            : null;
+
         var versionConflicts=DetectCrossSourceVersionConflicts(
             draft.Text,
-            latestDesignAi?.DesignBlueprint?.Flowchart,
+            remediatedQgBp?.Flowchart,
             prep.Documents.Where(d=>!d.IsSystemGenerated).ToArray(),
             qaRecords.Select(q=>(q.questionKey,q.questionText,q.engineerAnswer)).ToArray());
 
@@ -153,26 +161,26 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
                 extractedText=d.Text.Length>12000?d.Text[..12000]:d.Text,
                 humanSummary=d.HumanSummary
             }).ToArray(),
-            flowchartAnalysis=latestDesignAi?.DesignBlueprint?.Flowchart,
-            requiredCapabilities=latestDesignAi?.DesignBlueprint?.RequiredCapabilities ?? [],
-            sharedInterfaces=latestDesignAi?.DesignBlueprint?.SharedInterfaces ?? [],
-            capabilityMappings=latestDesignAi?.DesignBlueprint?.CapabilityMappings ?? [],
-            sourceRequirements=latestDesignAi?.DesignBlueprint?.SourceRequirements ?? [],
-            stage1AtomicOperations=latestDesignAi?.DesignBlueprint?.Stage1AtomicOperations ?? [],
-            requiredAtomicOperations=latestDesignAi?.DesignBlueprint?.RequiredAtomicOperations ?? [],
-            enumContracts=latestDesignAi?.DesignBlueprint?.EnumContracts ?? [],
-            coreDataModels=latestDesignAi?.DesignBlueprint?.CoreDataModels ?? [],
-            stateLifecycles=latestDesignAi?.DesignBlueprint?.StateLifecycles ?? [],
-            dtoContracts=latestDesignAi?.DesignBlueprint?.DtoContracts ?? [],
-            operationContracts=latestDesignAi?.DesignBlueprint?.OperationContracts ?? [],
-            errorCodeCatalog=latestDesignAi?.DesignBlueprint?.ErrorCodeCatalog ?? [],
-            businessInvariants=latestDesignAi?.DesignBlueprint?.BusinessInvariants ?? [],
-            acceptanceAssertions=latestDesignAi?.DesignBlueprint?.AcceptanceAssertions ?? [],
-            acceptanceTests=latestDesignAi?.DesignBlueprint?.AcceptanceTests ?? [],
-            securityPermissionsAndErrors=latestDesignAi?.DesignBlueprint?.SecurityPermissionsAndErrors ?? "",
-            openQuestionsAndRisks=latestDesignAi?.DesignBlueprint?.OpenQuestionsAndRisks ?? [],
-            resolvedTechnicalItems=latestDesignAi?.DesignBlueprint?.ResolvedTechnicalItems ?? [],
-            recommendedDesigns=latestDesignAi?.DesignBlueprint?.RecommendedDesigns ?? [],
+            flowchartAnalysis=remediatedQgBp?.Flowchart,
+            requiredCapabilities=remediatedQgBp?.RequiredCapabilities ?? [],
+            sharedInterfaces=remediatedQgBp?.SharedInterfaces ?? [],
+            capabilityMappings=remediatedQgBp?.CapabilityMappings ?? [],
+            sourceRequirements=remediatedQgBp?.SourceRequirements ?? [],
+            stage1AtomicOperations=remediatedQgBp?.Stage1AtomicOperations ?? [],
+            requiredAtomicOperations=remediatedQgBp?.RequiredAtomicOperations ?? [],
+            enumContracts=remediatedQgBp?.EnumContracts ?? [],
+            coreDataModels=remediatedQgBp?.CoreDataModels ?? [],
+            stateLifecycles=remediatedQgBp?.StateLifecycles ?? [],
+            dtoContracts=remediatedQgBp?.DtoContracts ?? [],
+            operationContracts=remediatedQgBp?.OperationContracts ?? [],
+            errorCodeCatalog=remediatedQgBp?.ErrorCodeCatalog ?? [],
+            businessInvariants=remediatedQgBp?.BusinessInvariants ?? [],
+            acceptanceAssertions=remediatedQgBp?.AcceptanceAssertions ?? [],
+            acceptanceTests=remediatedQgBp?.AcceptanceTests ?? [],
+            securityPermissionsAndErrors=remediatedQgBp?.SecurityPermissionsAndErrors ?? "",
+            openQuestionsAndRisks=remediatedQgBp?.OpenQuestionsAndRisks ?? [],
+            resolvedTechnicalItems=remediatedQgBp?.ResolvedTechnicalItems ?? [],
+            recommendedDesigns=remediatedQgBp?.RecommendedDesigns ?? [],
             latestAiDesignModel=latestDesignAi?.ModelVersion,
             latestAiDesignInputDigest=latestDesignAi?.InputDigest,
             qaRecords,
@@ -576,17 +584,77 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         return new AiAnalysisRequest(i,new(p),AiAnalysisTask.Design,inputs);
     }
 
-    public AiAnalysisSnapshot? ReadAiDesignAnalysis(Guid p,Guid i)
+    private HashSet<string> ComputeRequirementVersionCompatibleDigests(IDataSession s,Guid p,Guid i,AiAnalysisRequest currentReq,PreparationState prep)
     {
-        using var s=sessions.Open(authorization.Require(actor,WorkspaceAction.Read));Case(s,p,i);
-        var currentDigest=BuildDesignAiRequest(s,p,i,persistContext:false).InputDigest;
+        var validDigests=new HashSet<string>(StringComparer.OrdinalIgnoreCase){currentReq.InputDigest};
+        // Lifecycle separation: Version A = active requirement text + active non-superseded human attachments + document human summaries.
+        // Answering business questions (Version C) NEVER invalidates an AI analysis (Version B) whose Version A inputs are bit-for-bit identical!
+        var baseNonContextInputs=currentReq.Inputs
+            .Where(x=>!(x.Kind==AiInputKind.DocumentText && string.Equals(x.MediaType,"application/json",StringComparison.OrdinalIgnoreCase)))
+            .ToArray();
+        var curDocSignature=JsonSerializer.Serialize(
+            prep.Documents.Where(d=>!d.IsSystemGenerated).OrderBy(d=>d.Id).Select(d=>new{
+                id=d.Id,digest=d.Digest,status=d.Status,
+                humanSummary=d.HumanSummary ?? "",
+                unrecognized=d.Unrecognized
+            }).ToArray());
+
+        var ctxRows=s.Query("SELECT id::text,object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",
+            p.ToString(),i.ToString(),DesignAiContextAuthor);
+        foreach(var cr in ctxRows)
+        {
+            try
+            {
+                var rawBytes=files.Read(cr[1]!,cr[2]!);
+                using var jdoc=JsonDocument.Parse(rawBytes);
+                if(!jdoc.RootElement.TryGetProperty("documents",out var docsEl) || docsEl.ValueKind!=JsonValueKind.Array)
+                    continue;
+                var savedDocs=new List<object>();
+                foreach(var dEl in docsEl.EnumerateArray())
+                {
+                    var dId=dEl.TryGetProperty("id",out var idP) && Guid.TryParse(idP.GetString(),out var g) ? g : Guid.Empty;
+                    var dDig=dEl.TryGetProperty("digest",out var digP) ? digP.GetString() ?? "" : "";
+                    var dStat=dEl.TryGetProperty("status",out var stP) ? stP.GetString() ?? "" : "";
+                    var dSum=dEl.TryGetProperty("humanSummary",out var hsP) ? hsP.GetString() ?? "" : "";
+                    var dUnr=dEl.TryGetProperty("unrecognized",out var urP) && urP.ValueKind==JsonValueKind.Array
+                        ? urP.EnumerateArray().Select(x=>x.GetString() ?? "").ToArray()
+                        : Array.Empty<string>();
+                    savedDocs.Add(new{id=dId,digest=dDig,status=dStat,humanSummary=dSum,unrecognized=dUnr});
+                }
+                var savedSig=JsonSerializer.Serialize(savedDocs);
+                if(!string.Equals(savedSig,curDocSignature,StringComparison.Ordinal))
+                    continue;
+
+                var ctxRef=new AiInputReference(new(p),Guid.Parse(cr[0]!),AiInputKind.DocumentText,new("phase1-dev",cr[1]!),cr[2]!,"application/json","ReadSuccess");
+                var candidateReq=new AiAnalysisRequest(i,new(p),AiAnalysisTask.Design,[..baseNonContextInputs,ctxRef]);
+                validDigests.Add(candidateReq.InputDigest);
+            }
+            catch
+            {
+                // Ignore malformed historical context rows
+            }
+        }
+        return validDigests;
+    }
+
+    private AiAnalysisSnapshot? ReadAiDesignAnalysisInSession(IDataSession s,Guid p,Guid i)
+    {
+        var currentReq=BuildDesignAiRequest(s,p,i,persistContext:false);
+        var prep=preparation.Read(s,p,i);
+        var validDigests=ComputeRequirementVersionCompatibleDigests(s,p,i,currentReq,prep);
         var rows=s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),RealDesignAiAuthor);
         if(rows.Count==0)return null;
         return rows.Select(r=>{
             var key=r[0]!;var dig=r[1]!;
             var rep=JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(key,dig))!;
-            return new AiAnalysisSnapshot(rep,key,dig,rep.InputDigest==currentDigest);
+            return new AiAnalysisSnapshot(rep,key,dig,validDigests.Contains(rep.InputDigest));
         }).OrderByDescending(x=>x.Report.CapturedAt).First();
+    }
+
+    public AiAnalysisSnapshot? ReadAiDesignAnalysis(Guid p,Guid i)
+    {
+        using var s=sessions.Open(authorization.Require(actor,WorkspaceAction.Read));Case(s,p,i);
+        return ReadAiDesignAnalysisInSession(s,p,i);
     }
 
     public void EnsureDocumentsRead(Guid p,Guid i)
@@ -670,11 +738,19 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             : BuildFallbackModulesFromObservations(report);
 
         var curPrep=preparation.Read(s,p,i);
+        var curDraft=design.Read(s,p,i);
+        var confirmedForApply=curPrep.Answers
+            .Where(kv=>!string.IsNullOrWhiteSpace(kv.Value) && !IsUncertainAnswer(kv.Value))
+            .Select(kv=>(kv.Key, curPrep.QuestionCatalog.TryGetValue(kv.Key,out var qm)?qm.QuestionText:kv.Key, kv.Value))
+            .ToArray();
+        var remediatedBp=bp is not null
+            ? DesignContractConsistencyValidator.RemediateTechnicalDesign(bp,curDraft.Text,confirmedForApply)
+            : null;
         var qUpdates=new Dictionary<string,SavedQuestionMetadata>(StringComparer.Ordinal);
         var activeQIds=new List<string>();
-        if(bp?.ClarifyingQuestions is {Length:>0})
+        if(remediatedBp?.ClarifyingQuestions is {Length:>0})
         {
-            foreach(var q in bp.ClarifyingQuestions)
+            foreach(var q in remediatedBp.ClarifyingQuestions)
             {
                 var qKey="ai:"+q.Id;
                 var impact=q.BlocksConfirmation
@@ -689,7 +765,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         var hasVisual=(bp?.Flowchart.HasVisualInput ?? false)
             || (hasRasterDoc && (bp?.Flowchart.Nodes.Length > 0 || bp?.Flowchart.ExecutionSequence.Length > 0));
 
-        var draftText=overrideDraftText ?? BuildEditableDesignDraft(report,curPrep);
+        var draftText=overrideDraftText ?? BuildEditableDesignDraft(report,curPrep,curDraft.Text);
         preparation.Edit(s,p,i,new PreparationEdit("apply-ai-draft",DesignText:draftText){
             SeedModules=seedModules,
             AiProvider=report.Provider,
@@ -727,8 +803,8 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         return items.Length>0 ? items : [new ProposedModuleInput("核心功能模組","依需求定義輸入輸出","依 DGX AI 分析結果建立","待人工評估","保持單一職責","Internal")];
     }
 
-    public static string BuildEditableDesignDraft(AiAnalysisReport report,PreparationState? prep=null)=>
-        DesignMaturityGateEvaluator.BuildEditableDesignDraft(report,prep?.DesignScope,prep?.Answers);
+    public static string BuildEditableDesignDraft(AiAnalysisReport report,PreparationState? prep=null,string? requirementText=null)=>
+        DesignMaturityGateEvaluator.BuildEditableDesignDraft(report,prep?.DesignScope,prep?.Answers,requirementText);
 
     private static string BuildLegacyShortDraft(AiAnalysisReport report)
     {
@@ -783,17 +859,103 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         return Preparation(p,i);
     }
 
+    private PreparationEdit EnrichAnswerSyncEdit(IDataSession s,Guid p,Guid i,PreparationEdit edit,PreparationState prevPrep)
+    {
+        var aiSnap=ReadAiDesignAnalysisInSession(s,p,i);
+        if(aiSnap is not {IsCurrent:true, Report.DesignBlueprint: not null}) return edit;
+
+        var mergedAns=new Dictionary<string,string>(prevPrep.Answers,StringComparer.Ordinal);
+        foreach(var kv in edit.Answers ?? [])
+        {
+            if(!string.IsNullOrWhiteSpace(kv.Value)) mergedAns[kv.Key]=kv.Value.Trim();
+            else mergedAns.Remove(kv.Key);
+        }
+        var catalog=ResolveQuestionCatalog(s,p,i,prevPrep);
+        var confirmedTuples=mergedAns
+            .Where(kv=>!string.IsNullOrWhiteSpace(kv.Value) && !IsUncertainAnswer(kv.Value))
+            .Select(kv=>(kv.Key, catalog.TryGetValue(kv.Key,out var qm)?qm.QuestionText:kv.Key, kv.Value))
+            .ToArray();
+        var rawDraft=design.Read(s,p,i);
+        var remediatedBp=DesignContractConsistencyValidator.RemediateTechnicalDesign(aiSnap.Report.DesignBlueprint!,rawDraft.Text,confirmedTuples);
+
+        var qUpdates=new Dictionary<string,SavedQuestionMetadata>(catalog,StringComparer.Ordinal);
+        var activeQIds=new List<string>();
+        foreach(var q in remediatedBp.ClarifyingQuestions)
+        {
+            var qKey="ai:"+q.Id;
+            var impact=q.BlocksConfirmation
+                ? "關鍵業務決策，確認前將影響核心實作與封存判定"
+                : "一般業務確認項，不影響核心架構但建議於開發前對齊";
+            qUpdates[qKey]=new SavedQuestionMetadata(q.Question,q.WhyNeeded,q.SourceReference,aiSnap.Report.ModelVersion,q.AiSuggestedOption,impact);
+            activeQIds.Add(qKey);
+        }
+
+        // Safely sync DesignText with newly confirmed answers while preserving manual engineer additions!
+        string? syncedText=edit.DesignText;
+        var answersChanged=!mergedAns.OrderBy(x=>x.Key).SequenceEqual(prevPrep.Answers.OrderBy(x=>x.Key));
+        if(edit.Action=="answer-pending" || (edit.Action=="save" && answersChanged))
+        {
+            var prevPrepWithAns=prevPrep with{Answers=mergedAns};
+            var prevBaselineDraft=BuildEditableDesignDraft(aiSnap.Report,prevPrep,rawDraft.Text).Trim();
+            var nextDraft=BuildEditableDesignDraft(aiSnap.Report,prevPrepWithAns,rawDraft.Text).Trim();
+            var curText=(string.IsNullOrWhiteSpace(edit.DesignText) ? prevPrep.DesignText : edit.DesignText).Trim();
+            const string manualMarker="## 附錄：先前人工編修保留內容";
+            if(string.IsNullOrWhiteSpace(curText) || string.Equals(curText,prevBaselineDraft,StringComparison.Ordinal))
+            {
+                syncedText=nextDraft;
+            }
+            else if(curText.Contains(manualMarker,StringComparison.Ordinal))
+            {
+                var markerIdx=curText.IndexOf(manualMarker,StringComparison.Ordinal);
+                var preservedManual=curText[markerIdx..];
+                var combined=nextDraft+"\n\n"+preservedManual;
+                syncedText=combined.Length>48000 ? combined[..48000] : combined;
+            }
+            else if(edit.Action=="answer-pending")
+            {
+                // Preserve any manual engineer edit outside the previous auto-generated draft
+                var combined=nextDraft+"\n\n"+manualMarker+"\n"+curText;
+                syncedText=combined.Length>48000 ? combined[..48000] : combined;
+            }
+        }
+
+        return edit with{
+            DesignText=syncedText,
+            QuestionCatalogUpdates=qUpdates,
+            ActiveAiQuestionIdsUpdate=activeQIds.ToArray()
+        };
+    }
+
     public async Task<(PreparationState State,int TargetStep,string? Notice)> SaveStep3AndAdvanceAsync(Guid p,Guid i,long expected,PreparationEdit edit,CancellationToken ct)
     {
-        // Step 1: Persist engineer edits cleanly on Step 3 first (0 AI calls!)
+        // Step 1: Persist engineer edits + posted business answers cleanly on Step 3 & sync spec (0 DGX calls!)
         var savedState=PrepareStep(p,i,expected,edit with{Step=3});
 
-        // Step 2: Check existing Quality Gate snapshot — REUSE if still current (0 DGX calls!)
+        // Step 2: Check unresolved blocking business questions (using remediated blueprint + semantic answer convergence)
+        var aiSnap=ReadAiDesignAnalysis(p,i);
+        if(aiSnap is {IsCurrent:true, Report.DesignBlueprint: not null})
+        {
+            var draftNow=Read(p,i).Draft;
+            var concreteAnswers=savedState.Answers
+                .Where(kv=>!string.IsNullOrWhiteSpace(kv.Value) && !IsUncertainAnswer(kv.Value))
+                .Select(kv=>(kv.Key, savedState.QuestionCatalog.TryGetValue(kv.Key,out var qm)?qm.QuestionText:kv.Key, kv.Value))
+                .ToArray();
+            var remBp=DesignContractConsistencyValidator.RemediateTechnicalDesign(aiSnap.Report.DesignBlueprint!,draftNow.Text,concreteAnswers);
+            var openBlockingBizQs=remBp.ClarifyingQuestions
+                .Where(q=>q.BlocksConfirmation
+                    && (!savedState.Answers.TryGetValue("ai:"+q.Id,out var ans) || string.IsNullOrWhiteSpace(ans) || IsUncertainAnswer(ans))
+                    && !concreteAnswers.Any(ca=>DesignContractConsistencyValidator.IsSemanticallyOverlapping(q.Question,q.SourceReference,$"{ca.Item2} {ca.Value}",ca.Key)))
+                .ToArray();
+            if(openBlockingBizQs.Length>0)
+                return (savedState,3,$"尚有 {openBlockingBizQs.Length} 項關鍵業務問題待確認（{string.Join("；",openBlockingBizQs.Select(q=>q.Question).Take(2))}），請先於下方選擇答案後再按「下一步」。");
+        }
+
+        // Step 3: Check existing Quality Gate snapshot — REUSE if still current (0 duplicate DGX calls!)
         var existingQg=ReadDesignQualityGate(p,i);
         if(existingQg is {IsCurrent:true})
         {
             if(string.Equals(existingQg.Report.QualityGate?.Verdict,"NEEDS_REVISION",StringComparison.OrdinalIgnoreCase))
-                return (savedState,3,"開發設計完整性檢查發現必須修正的問題，請依下方提示修正後再進入下一步。");
+                return (savedState,3,"開發設計完整性檢查發現必須修正的問題（已依業務問題與 AI 技術設計分流顯示），請修正後再進入下一步。");
             if(existingQg.Report.QualityGate?.Verdict is "PASS" or "REVIEW_REQUIRED")
             {
                 var latestCase=Read(p,i);
@@ -802,24 +964,24 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             }
         }
 
-        // Step 3: Fail-Closed checks before auto-running Quality Gate
+        // Step 4: Fail-Closed checks before auto-running Quality Gate
         if(!DesignMaturityGateEvaluator.IsExplicitScope(savedState.DesignScope))
-            return (savedState,3,"請先確認本版開發範圍（可點擊「採用 AI 建議」一鍵套用），系統將自動執行開發設計完整性檢查。");
+            return (savedState,3,"請先確認本版開發範圍（可點擊上方「採用 AI 建議」一鍵套用），系統將於按下一步時自動執行開發設計完整性檢查。");
 
         if(!ai.Availability.Available || !ai.Availability.IsRealModel)
             return (savedState,3,"目前 DGX AI 離線且無符合目前設計的有效完整性檢查報告；依 Fail-Closed 原則無法略過檢查。");
 
-        // Step 4: Auto-run required Quality Gate (1 call, reusing confirmed scope)
+        // Step 5: Auto-run required Quality Gate (1 call, reusing confirmed scope & remediated blueprint)
         var newQg=await RunDesignQualityGateAsync(p,i,ct,savedState.DesignScope);
         if(string.Equals(newQg.Report.QualityGate?.Verdict,"NEEDS_REVISION",StringComparison.OrdinalIgnoreCase))
-            return (Preparation(p,i),3,"已完成開發設計完整性檢查：發現必須修正的問題，請依下方提示修正後再進入下一步。");
+            return (Preparation(p,i),3,"已完成開發設計完整性檢查：發現必須修正的問題（業務問題請工程師確認，技術缺口已列明 AI 補正方案），修正後即可進入下一步。");
 
         if(newQg.Report.QualityGate?.Verdict is "PASS" or "REVIEW_REQUIRED")
         {
             var latestCase=Read(p,i);
             var advanced=PrepareStep(p,i,latestCase.RowVersion,new PreparationEdit("navigate",Step:4));
             var msg=newQg.Report.QualityGate?.Verdict=="PASS"
-                ? "開發設計完整性檢查已通過，請確認設計並下載開發文件。"
+                ? "開發設計完整性檢查已通過，請確認設計並下載 AI-Ready 開發規格書。"
                 : "已完成開發設計完整性檢查（存在可接受之待確認風險），請於步驟 4 檢視並勾選確認。";
             return (advanced,4,msg);
         }
@@ -843,10 +1005,13 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
 
     public PreparationState PrepareStep(Guid p,Guid i,long expected,PreparationEdit edit){
         authorization.Require(actor,WorkspaceAction.AuthorDraft);using var s=sessions.Open(actor.Subject);var c=Mutable(s,p,i,expected);
+        var beforePrep=preparation.Read(s,p,i);
         if(edit.Action=="answers" && edit.QuestionCatalogUpdates is null)
-            edit=edit with{QuestionCatalogUpdates=ResolveQuestionCatalog(s,p,i,preparation.Read(s,p,i))};
+            edit=edit with{QuestionCatalogUpdates=ResolveQuestionCatalog(s,p,i,beforePrep)};
+        if(edit.Action is "answer-pending" or "save")
+            edit=EnrichAnswerSyncEdit(s,p,i,edit,beforePrep);
         if(edit.Action!="navigate")preparation.Edit(s,p,i,edit);
-        var state=preparation.Read(s,p,i);var step=edit.Step??(edit.Action switch{"read" or "answers"=>2,"draft" or "save" or "replace-proposal" or "apply-ai-draft"=>3,"confirm"=>4,_=>int.Parse(c[3]!)});
+        var state=preparation.Read(s,p,i);var step=edit.Step??(edit.Action switch{"read" or "answers"=>2,"draft" or "save" or "answer-pending" or "replace-proposal" or "apply-ai-draft"=>3,"confirm"=>4,_=>int.Parse(c[3]!)});
         if(step is <1 or >4 || step>=3 && state.DesignText.Length==0 || step==4 && !state.ReadCompleted)throw new ArgumentException("Complete the prior input/draft before this step.");
         s.Query("UPDATE reviews.review_case SET wizard_step=$3::int,row_version=row_version+1 WHERE project_id=$1::uuid AND id=$2::uuid",p.ToString(),c[0],step.ToString());Event(s,p,i,"WizardStepSaved",Contract.Hash(step.ToString()));s.Commit();return state with{Step=step,Next=WizardNext(step,c[1]!)};
     }
@@ -938,18 +1103,24 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
 
         // Fail-Closed: unresolved critical business decisions or uncovered core capabilities MUST block formal sealing.
         var curPrepForSeal=preparation.Read(s,p,i);
-        var curAiForSeal=ReadAiDesignAnalysis(p,i);
+        var curAiForSeal=ReadAiDesignAnalysisInSession(s,p,i);
         if(curAiForSeal is {IsCurrent:true, Report.DesignBlueprint: not null} && curPrepForSeal.AiAnalysisCurrent)
         {
-            var sealBp=curAiForSeal.Report.DesignBlueprint!;
+            var sealDraft=design.Read(s,p,i);
+            var sealCatalog=ResolveQuestionCatalog(s,p,i,curPrepForSeal);
+            var sealConcreteAns=curPrepForSeal.Answers
+                .Where(kv=>!string.IsNullOrWhiteSpace(kv.Value) && !IsUncertainAnswer(kv.Value))
+                .Select(kv=>(kv.Key, sealCatalog.TryGetValue(kv.Key,out var qm)?qm.QuestionText:kv.Key, kv.Value))
+                .ToArray();
+            var sealBp=DesignContractConsistencyValidator.RemediateTechnicalDesign(curAiForSeal.Report.DesignBlueprint!,sealDraft.Text,sealConcreteAns);
             var blockingOpenQs=sealBp.ClarifyingQuestions
-                .Where(q=>q.BlocksConfirmation && (!curPrepForSeal.Answers.TryGetValue("ai:"+q.Id,out var ans) || string.IsNullOrWhiteSpace(ans) || IsUncertainAnswer(ans)))
+                .Where(q=>q.BlocksConfirmation
+                    && (!curPrepForSeal.Answers.TryGetValue("ai:"+q.Id,out var ans) || string.IsNullOrWhiteSpace(ans) || IsUncertainAnswer(ans))
+                    && !sealConcreteAns.Any(ca=>DesignContractConsistencyValidator.IsSemanticallyOverlapping(q.Question,q.SourceReference,$"{ca.Item2} {ca.Value}",ca.Key)))
                 .Select(q=>q.Question)
                 .ToArray();
             if(blockingOpenQs.Length>0)
                 throw new ArgumentException($"尚有 {blockingOpenQs.Length} 項關鍵業務決策未確認（{string.Join("；",blockingOpenQs.Take(3))}）；AI 建議與「尚未確認」不得視為已定案，請先確認後再正式封存。");
-
-            var sealDraft=design.Read(s,p,i);
             var activeModNames=sealDraft.Proposals
                 .Where(m=>curPrepForSeal.ProposalIds.Contains(m.ProposalId))
                 .Select(m=>m.Responsibility)

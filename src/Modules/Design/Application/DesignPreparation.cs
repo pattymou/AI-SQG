@@ -113,9 +113,13 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                 var mergedCatalog=MergeQuestionCatalog(state.QuestionCatalog,edit.QuestionCatalogUpdates);
                 var reviewed=state.Documents.Select(doc=>edit.DocumentNotes?.TryGetValue(doc.Id.ToString(),out var note)==true && !string.IsNullOrWhiteSpace(note)
                     ?note.Length>6000?throw new ArgumentException("人工轉述最多6000字，說明實際內容與未辨識部分。") :doc with{HumanSummary=note.Trim(),ConfirmedBy=(edit.ReviewedDocuments is null || edit.ReviewedDocuments.Contains(doc.Id.ToString()))&&!IsUncertain(note)?actor.Subject:null}:doc).ToArray();
-                var changed=!answers.OrderBy(x=>x.Key).SequenceEqual(state.Answers.OrderBy(x=>x.Key)) || !reviewed.SequenceEqual(state.Documents);
+                var docsChanged=!reviewed.SequenceEqual(state.Documents);
+                var answersChanged=!answers.OrderBy(x=>x.Key).SequenceEqual(state.Answers.OrderBy(x=>x.Key));
+                var changed=docsChanged || answersChanged;
+                // Lifecycle separation: answering business questions (Version C) NEVER invalidates original AI requirement/flowchart analysis (Version B);
+                // only attachment/document changes (Version A) invalidate AiAnalysisCurrent.
                 state=changed
-                    ? state with{Answers=answers,Documents=reviewed,QuestionCatalog=mergedCatalog,Confirmed=false,ConfirmedBy=null,AiAnalysisCurrent=false,QualityGateCurrent=false}
+                    ? state with{Answers=answers,Documents=reviewed,QuestionCatalog=mergedCatalog,Confirmed=false,ConfirmedBy=null,AiAnalysisCurrent=docsChanged?false:state.AiAnalysisCurrent,QualityGateCurrent=false}
                     : state with{Answers=answers,Documents=reviewed,QuestionCatalog=mergedCatalog};break;
             case "answer-pending":
                 var pendingAnswers=new Dictionary<string,string>(state.Answers);
@@ -125,9 +129,13 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                 }
                 var pendingCatalog=MergeQuestionCatalog(state.QuestionCatalog,edit.QuestionCatalogUpdates);
                 var pendingChanged=!pendingAnswers.OrderBy(x=>x.Key).SequenceEqual(state.Answers.OrderBy(x=>x.Key));
-                state=pendingChanged
-                    ? state with{Answers=pendingAnswers,QuestionCatalog=pendingCatalog,Confirmed=false,ConfirmedBy=null,QualityGateCurrent=false}
-                    : state with{Answers=pendingAnswers,QuestionCatalog=pendingCatalog};break;
+                var syncedDraftText=!string.IsNullOrWhiteSpace(edit.DesignText) && edit.DesignText.Length is >=30 and <=50000
+                    ? edit.DesignText
+                    : state.DesignText;
+                var syncedActiveQs=edit.ActiveAiQuestionIdsUpdate ?? state.ActiveAiQuestionIds;
+                state=pendingChanged || syncedDraftText!=state.DesignText
+                    ? state with{Answers=pendingAnswers,QuestionCatalog=pendingCatalog,DesignText=syncedDraftText,ActiveAiQuestionIds=syncedActiveQs,Confirmed=false,ConfirmedBy=null,QualityGateCurrent=false}
+                    : state with{Answers=pendingAnswers,QuestionCatalog=pendingCatalog,ActiveAiQuestionIds=syncedActiveQs};break;
             case "apply-ai-draft":
                 Contract.Text(d.Text);
                 if(string.IsNullOrWhiteSpace(edit.DesignText) || edit.DesignText.Length is <30 or >50000)
@@ -292,7 +300,23 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                 }
                 var designChanged=edit.DesignText!=state.DesignText || !selected.Order().SequenceEqual(state.ProposalIds.Order()) || scopeChanged;
                 var saveNow=DateTimeOffset.UtcNow;
+                // Deduplicate selected proposals by module Responsibility (keep latest proposal per module name so duplicate adapters never persist!)
                 var saveDispUpdates=new List<ModuleDispositionRecord>();
+                var dedupSelected=new List<Guid>();
+                var seenSaveNames=new Dictionary<string,Guid>(StringComparer.OrdinalIgnoreCase);
+                foreach(var sid in selected) {
+                    var prop=d.Proposals.FirstOrDefault(x=>x.ProposalId==sid);
+                    if(prop is null) continue;
+                    if(seenSaveNames.TryGetValue(prop.Responsibility,out var olderId)) {
+                        var olderProp=d.Proposals.FirstOrDefault(x=>x.ProposalId==olderId);
+                        if(olderProp is not null)
+                            saveDispUpdates.Add(new(olderProp.ProposalId,olderProp.Responsibility,"Superseded","Replaced",[prop.Responsibility],"同模組重複採納項目已自動收斂為最新版（保留歷史紀錄）",saveNow));
+                        dedupSelected.Remove(olderId);
+                    }
+                    seenSaveNames[prop.Responsibility]=sid;
+                    dedupSelected.Add(sid);
+                }
+                selected=dedupSelected.ToArray();
                 var prevSet=state.ProposalIds.ToHashSet();
                 var nextSet=selected.ToHashSet();
                 foreach(var addedId in selected.Where(id=>!prevSet.Contains(id))) {
@@ -315,7 +339,9 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                     }
                     saveAnswersChanged=!saveAnswers.OrderBy(x=>x.Key).SequenceEqual(state.Answers.OrderBy(x=>x.Key));
                 }
-                state=state with{Answers=saveAnswers,DesignText=edit.DesignText,ProposalIds=selected,ProposalDigest=ProposalDigest(d,selected),Confirmed=false,ConfirmedBy=null,QualityGateCurrent=(designChanged || saveAnswersChanged)?false:state.QualityGateCurrent,ModuleDispositions=saveMergedDisp,DesignScope=nextDesignScope,DesignScopeConfirmedBy=nextScopeBy,DesignScopeConfirmedAt=nextScopeAt};break;
+                var saveCatalog=MergeQuestionCatalog(state.QuestionCatalog,edit.QuestionCatalogUpdates);
+                var saveActiveQs=edit.ActiveAiQuestionIdsUpdate ?? state.ActiveAiQuestionIds;
+                state=state with{Answers=saveAnswers,QuestionCatalog=saveCatalog,ActiveAiQuestionIds=saveActiveQs,DesignText=edit.DesignText,ProposalIds=selected,ProposalDigest=ProposalDigest(d,selected),Confirmed=false,ConfirmedBy=null,QualityGateCurrent=(designChanged || saveAnswersChanged)?false:state.QualityGateCurrent,ModuleDispositions=saveMergedDisp,DesignScope=nextDesignScope,DesignScopeConfirmedBy=nextScopeBy,DesignScopeConfirmedAt=nextScopeAt};break;
             case "set-design-scope":
                 if(!DesignMaturityGateEvaluator.IsExplicitScope(edit.DesignScope))
                     throw new ArgumentException("請明確選擇本版開發範圍：「僅限核心開發，外部系統使用 Mock」或「包含真實外部系統整合」。");
@@ -404,12 +430,25 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
         DateTimeOffset nowUtc,
         bool isFreshAiRun)
     {
-        var adoptedSet=new HashSet<Guid>(initialAdoptedIds);
-        var adoptedList=new List<Guid>(initialAdoptedIds.Distinct());
+        // Deduplicate initialAdoptedIds by module Responsibility (keep latest proposal per module name!)
+        var dedupInitByName=new Dictionary<string,Guid>(StringComparer.OrdinalIgnoreCase);
+        var dedupInitOrder=new List<Guid>();
+        foreach(var id in initialAdoptedIds.Distinct())
+        {
+            var prop=d.Proposals.FirstOrDefault(x=>x.ProposalId==id);
+            if(prop is null) continue;
+            if(dedupInitByName.TryGetValue(prop.Responsibility,out var prevSameId))
+                dedupInitOrder.Remove(prevSameId);
+            dedupInitByName[prop.Responsibility]=id;
+            dedupInitOrder.Add(id);
+        }
+        var adoptedSet=new HashSet<Guid>(dedupInitOrder);
+        var adoptedList=new List<Guid>(dedupInitOrder);
+        var adoptedNameSet=new HashSet<string>(dedupInitByName.Keys,StringComparer.OrdinalIgnoreCase);
         var rescuedReasons=new Dictionary<Guid,string>();
 
         // 1. Dependency rescue loop: if any adopted module depends on an I* interface that NO adopted module implements,
-        //    automatically adopt the most recent matching implementer proposal so zero dangling dependencies remain!
+        //    automatically adopt the most recent matching implementer proposal whose module name is NOT already adopted!
         var maxIter=Math.Max(1,d.Proposals.Count);
         for(var iter=0;iter<maxIter;iter++)
         {
@@ -427,11 +466,16 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
             var rescuedAny=false;
             foreach(var reqIf in dangling)
             {
-                var candidate=d.Proposals.Reverse().FirstOrDefault(x=>!adoptedSet.Contains(x.ProposalId) && ExtractImplementedInterfaces(x).Contains(reqIf));
+                // CRITICAL: Never revive an older historical copy of a module name already adopted in this version (prevents duplicate ChariotAdapter/Iperf3Adapter)!
+                var candidate=d.Proposals.Reverse().FirstOrDefault(x=>
+                    !adoptedSet.Contains(x.ProposalId)
+                    && !adoptedNameSet.Contains(x.Responsibility)
+                    && ExtractImplementedInterfaces(x).Contains(reqIf));
                 if(candidate is not null)
                 {
                     adoptedSet.Add(candidate.ProposalId);
                     adoptedList.Add(candidate.ProposalId);
+                    adoptedNameSet.Add(candidate.Responsibility);
                     rescuedReasons[candidate.ProposalId]=$"因已採納模組相依於「{reqIf}」，系統自動納入此必要實作模組以維持依賴一致";
                     rescuedAny=true;
                 }
@@ -533,9 +577,15 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
         if(!saved.AiAnalysisCurrent) {
             pendingList.AddRange(Questions(d.Text,saved.Documents,saved.Answers).Select(q=>QuestionLabel(q.Id)+"：尚未提供，待確認。"));
         } else if(saved.ActiveAiQuestionIds is {Length:>0}) {
+            var concreteSavedAnswers=saved.Answers
+                .Where(kv=>!string.IsNullOrWhiteSpace(kv.Value) && !IsUncertain(kv.Value))
+                .Select(kv=>(kv.Key, QText:saved.QuestionCatalog.TryGetValue(kv.Key,out var qMeta)?qMeta.QuestionText:kv.Key, Ans:kv.Value))
+                .ToArray();
             foreach(var qid in saved.ActiveAiQuestionIds) {
                 if(saved.Answers.TryGetValue(qid,out var ans) && !string.IsNullOrWhiteSpace(ans)) continue;
                 if(saved.QuestionCatalog.TryGetValue(qid,out var qm) && !string.IsNullOrWhiteSpace(qm.QuestionText)) {
+                    if(concreteSavedAnswers.Any(ca=>DesignContractConsistencyValidator.IsSemanticallyOverlapping(qm.QuestionText,qm.SourceReference,$"{ca.QText} {ca.Ans}",ca.Key)))
+                        continue;
                     var extra=new List<string>();
                     if(!string.IsNullOrWhiteSpace(qm.WhyNeeded)) extra.Add("原因："+qm.WhyNeeded);
                     if(!string.IsNullOrWhiteSpace(qm.AiSuggestedOption)) extra.Add("AI 建議："+qm.AiSuggestedOption);
@@ -574,7 +624,7 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
         a.Kind=="Requirement" && a.Location.ObjectKey.EndsWith(".txt",StringComparison.OrdinalIgnoreCase) && !names.ContainsKey(a.Location.ObjectKey);
     private static bool IsValidAnswerKey(string key)=>
         Keys.Contains(key) || Regex.IsMatch(key,"^ai:[a-zA-Z0-9_-]{1,40}$");
-    private static bool IsRasterName(string name)=>Path.GetExtension(name).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg";
+    private static bool IsRasterName(string name)=>Regex.IsMatch(name??"",@"\.(?:png|jpe?g)(?:[）)])?$",RegexOptions.IgnoreCase);
     private static string ProposalDigest(IntakeDetails d,Guid[] ids)=>Contract.Hash(string.Join('|',d.Proposals.Where(p=>ids.Contains(p.ProposalId)).OrderBy(p=>p.ProposalId).Select(p=>JsonSerializer.Serialize(p))));
     private static string Answer(PreparationState s,string key,string fallback)=>s.Answers.TryGetValue(key,out var value)&&!string.IsNullOrWhiteSpace(value)?IsUncertain(value)?value+"（待確認，僅供初稿假設）":value:Questions(fallback,[],[]).Any(q=>q.Id==key)?QuestionLabel(key)+"尚未提供，待確認；此處只是假設邊界":"依目前文字線索（仍需核對）："+fallback[..Math.Min(180,fallback.Length)];
     private static bool IsUncertain(string value)=>Regex.IsMatch(value,"不知道|不曉得|不晓得|不清楚|不確定|不确定|尚未決定|尚未决定|尚未確認|尚未确认|未定|待定|待確認|待确认|由\\s*AI\\s*建議|採用\\s*AI\\s*建議|請提供建議|请提供建议|請建議|请建議|(?i)\\b(unknown|undecided|not sure|don't know)\\b");

@@ -191,7 +191,7 @@
                             else
                             {
                                 <p class="m-0">
-                                    需求、附件或補充回答已變更，先前的 AI 分析已標示過期。請重新執行 DGX AI 雙階段分析以更新必要功能盤點、架構建議與待確認業務問題。
+                                    原始需求文字或附件已變更，先前的 AI 分析已標示過期。請重新執行 DGX AI 雙階段分析以更新必要功能盤點、架構建議與待確認業務問題。
                                 </p>
                             }
                         }
@@ -268,7 +268,7 @@
                     {
                         <div class="banner amber mb-14">
                             <strong>舊版 AI 分析已過期</strong>
-                            <p>需求文字、附件或補充回答已異動；過期結果不會作為最新設計依據，請重新執行 DGX AI 分析。</p>
+                            <p>原始需求文字或附件已異動；過期結果不會作為最新設計依據，請重新執行 DGX AI 分析。</p>
                         </div>
                     }
 
@@ -872,43 +872,31 @@
                 <section class="card" id="design-quality-gate">
                     <div class="card-head">
                         <div>
-                            <span class="step-kicker">步驟 3.2 · 封存前自動把關（無需每次編輯手動重跑）</span>
-                            <h2>開發設計完整性檢查</h2>
+                            <span class="step-kicker">自動品質把關 · 按「下一步」自動執行（同一份有效設計絕不重複執行）</span>
+                            <h2>開發設計完整性檢查狀態</h2>
                             @if (QualityGate is not null)
                             {
                                 <small>
                                     最近檢查：@QualityGate.Report.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
-                                    · 狀態：@(qgCurrent ? "符合目前最新設計（可直接沿用，不重複呼叫 AI）" : "設計已修改，進入下一步時將自動重檢")
+                                    · 狀態：@(qgCurrent ? "符合目前最新設計（可直接沿用前往步驟 4，不重複呼叫 AI）" : "回答或規格已更新，點選頁尾「下一步」時系統將自動重新檢查")
                                 </small>
                             }
                             else
                             {
-                                <small>點選頁尾「下一步：確認設計並下載開發文件」時，系統會自動執行開發設計完整性檢查；亦可先按下方按鈕預先檢查。</small>
+                                <small>完成下方業務確認後，直接點選頁尾「下一步」，系統將自動儲存答案、更新開發規格並執行開發設計完整性檢查，通過後直接前往步驟 4 下載 AI-Ready 規格書。</small>
                             }
                         </div>
                         <span class="badge @verdictTone">@verdictLabel</span>
                     </div>
 
-                    @if (Mutable)
+                    @if (Mutable && qgCurrent && qg!.ConsolidationPlan.NormalizedModules.Length > 0)
                     {
                         <div class="flex-row mb-14">
-                            <form method="post" action="/work-actions/quality-gate" class="m-0" data-ai-loading="true" data-ai-title="正在執行開發設計完整性檢查" data-ai-desc="系統正在檢查模組依賴、回答一致性與關鍵開發規格完整性，完成後將顯示需要處理的項目">
+                            <form method="post" action="/work-actions/adopt-consolidation" class="m-0">
                                 <AntiforgeryToken />
                                 <ContextFields Case="View" />
-                                <button type="submit" class="secondary" disabled="@(!aiOnlineStep3 || !scopeConfirmed)">
-                                    @(!aiOnlineStep3
-                                        ? "DGX AI 目前離線（無法執行新檢查）"
-                                        : !scopeConfirmed ? "請先確認上方開發範圍後再檢查" : (QualityGate is null ? "立即執行開發設計完整性檢查" : "重新執行開發設計完整性檢查"))
-                                </button>
+                                <button type="submit" class="secondary">採納 AI 建議模組整併方案（@qg.ConsolidationPlan.NormalizedModules.Length 個有效模組）</button>
                             </form>
-                            @if (qgCurrent && qg!.ConsolidationPlan.NormalizedModules.Length > 0)
-                            {
-                                <form method="post" action="/work-actions/adopt-consolidation" class="m-0">
-                                    <AntiforgeryToken />
-                                    <ContextFields Case="View" />
-                                    <button type="submit" class="secondary">採納 AI 建議模組整併方案（@qg.ConsolidationPlan.NormalizedModules.Length 個有效模組）</button>
-                                </form>
-                            }
                         </div>
                     }
 
@@ -917,16 +905,16 @@
                         <div class="banner @(qgCurrent && qg!.Verdict is ("PASS" or "REVIEW_REQUIRED") ? "amber" : "danger") mb-14">
                             <strong>@(qgCurrent && qg!.Verdict is ("PASS" or "REVIEW_REQUIRED") ? "目前 DGX AI 暫時離線，但可沿用符合當前輸入的有效品質報告" : "目前 DGX AI 離線或未啟用 — 系統採 Fail-Closed 原則")</strong>
                             <p>@(qgCurrent && qg!.Verdict is ("PASS" or "REVIEW_REQUIRED")
-                                ? $"既有品質 Gate 報告（{qg.Verdict}）與當前最新設計輸入快照完全一致，步驟 4 可直接沿用封存；若後續修改設計，須待 DGX 恢復後重檢。"
-                                : "不得因 AI 不可用而自動略過品質審查，本機非 AI 草稿亦不得冒充已通過 AI 品質審查。請待 DGX AI 恢復連線並完成品質 Gate 檢查後再封存。")</p>
+                                ? $"既有完整性檢查報告（{qg.Verdict}）與當前最新設計完全一致，可直接沿用進入步驟 4；若後續修改設計，須待 DGX 恢復後重檢。"
+                                : "不得因 AI 不可用而略過開發設計完整性檢查。請待 DGX AI 恢復連線後再點選「下一步」執行檢查。")</p>
                         </div>
                     }
 
                     @if (QualityGate is not null && !QualityGate.IsCurrent)
                     {
-                        <div class="banner amber mb-14">
-                            <strong>設計內容、模組或回答已異動，先前的品質 Gate 結果已失效</strong>
-                            <p>為確保最終開發設計文件與最新輸入一致，請點擊上方「重新執行品質 Gate 檢查」。</p>
+                        <div class="banner info mb-14">
+                            <strong>業務回答或設計規格已更新，既有檢查結果將於「下一步」時自動重新核對</strong>
+                            <p class="mb-0">無需重新執行完整 DGX 需求與流程圖分析；確認下方業務問題與開發範圍後，直接點選頁尾「下一步」即可。</p>
                         </div>
                     }
 
@@ -1354,7 +1342,16 @@
                             var owner = respMods.Length > 0 ? string.Join("、", respMods) : (cm?.PrimaryModule?.Trim() ?? "");
                             var hasModule = respMods.Length > 0;
                             var hasOpContract = capOps.Length > 0;
-                            var isSpecComplete = hasModule && hasOpContract && missingSubs.Count == 0 && (cm is null || string.Equals(cm.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase));
+                            var capTechGaps = s3TechBlockingFindings
+                                .Where(f => f.Category is not "MissingDecisionClauseAssertion" &&
+                                    (f.Location.Contains(rCap.Id, StringComparison.OrdinalIgnoreCase)
+                                     || f.Description.Contains(rCap.Id, StringComparison.OrdinalIgnoreCase)
+                                     || respMods.Any(rn => f.Location.Contains(rn, StringComparison.OrdinalIgnoreCase) || f.Description.Contains(rn, StringComparison.OrdinalIgnoreCase))
+                                     || capOps.Any(op => f.Location.Contains(op.Id, StringComparison.OrdinalIgnoreCase))))
+                                .Select(f => f.Category)
+                                .Distinct(StringComparer.OrdinalIgnoreCase)
+                                .ToArray();
+                            var isSpecComplete = hasModule && hasOpContract && missingSubs.Count == 0 && capTechGaps.Length == 0 && (cm is null || string.Equals(cm.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase));
                             var modStatusText = hasModule ? "已有負責模組" : "未指派負責模組";
                             var specStatusText = !hasModule
                                 ? "AI 技術設計尚未完成（無負責模組）"
@@ -1362,11 +1359,13 @@
                                     ? "AI 技術設計尚未完成（缺少操作契約）"
                                     : missingSubs.Count > 0
                                         ? $"AI 技術設計尚未完成（缺工具／協定：{string.Join("、", missingSubs)}）"
-                                        : (cm is not null && !string.Equals(cm.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase))
-                                            ? $"設計規格待補齊（{cm.CoverageStatus}）"
-                                            : rCap.HasUnresolvedBusinessRule
-                                                ? "內部契約完備（含待確認業務規則）"
-                                                : "設計規格已完整";
+                                        : capTechGaps.Length > 0
+                                            ? $"AI 技術設計尚未完成（契約缺口：{string.Join("、", capTechGaps.Take(2))}）"
+                                            : (cm is not null && !string.Equals(cm.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase))
+                                                ? $"設計規格待補齊（{cm.CoverageStatus}）"
+                                                : rCap.HasUnresolvedBusinessRule
+                                                    ? "內部契約完備（含待確認業務規則）"
+                                                    : "設計規格已完整";
                             return (rCap, owner, hasModule, isSpecComplete, modStatusText, specStatusText);
                         }).ToArray();
                         var incompleteCount = capRows.Count(r => !r.isSpecComplete);
@@ -1521,7 +1520,11 @@
                     var s3AllAiQs = s3bp?.ClarifyingQuestions ?? AiReport?.Report.DesignBlueprint?.ClarifyingQuestions ?? [];
                     var s3PendingAiQs = s3AllAiQs.Where(q => {
                         var k = "ai:" + q.Id;
-                        return !State.Answers.TryGetValue(k, out var ans) || string.IsNullOrWhiteSpace(ans) || AiReadySpecBuilder.IsUncertainText(ans);
+                        if (State.Answers.TryGetValue(k, out var ans) && !string.IsNullOrWhiteSpace(ans) && !AiReadySpecBuilder.IsUncertainText(ans))
+                            return false;
+                        if (s3ConfirmedAnswers.Any(ca => DesignContractConsistencyValidator.IsSemanticallyOverlapping(q.Question, q.SourceReference, $"{ca.Item2} {ca.Value}", ca.Key)))
+                            return false;
+                        return true;
                     }).ToArray();
                     var s3PendingQTexts = s3PendingAiQs.Select(q => q.Question).ToHashSet(StringComparer.Ordinal);
                     var s3OtherPending = State.PendingItems
@@ -1789,11 +1792,19 @@
                         var aiOnlineStep4 = Ai.Availability.Available && Ai.Availability.IsRealModel;
                         var step4Qg = QualityGate?.Report.QualityGate;
                         var step4QgCurrent = QualityGate?.IsCurrent == true && step4Qg is not null;
-                        var s4Bp = AiReport?.IsCurrent == true ? AiReport.Report.DesignBlueprint : null;
+                        var s4ConfirmedAnswers = State.Answers
+                            .Where(kv => !string.IsNullOrWhiteSpace(kv.Value) && !AiReadySpecBuilder.IsUncertainText(kv.Value))
+                            .Select(kv => (kv.Key, State.QuestionCatalog.TryGetValue(kv.Key, out var qm) ? qm.QuestionText : kv.Key, kv.Value))
+                            .ToArray();
+                        var s4Bp = AiReport?.IsCurrent == true && AiReport.Report.DesignBlueprint is { } rawS4Bp
+                            ? DesignContractConsistencyValidator.RemediateTechnicalDesign(rawS4Bp, View.Draft.Text, s4ConfirmedAnswers)
+                            : null;
                         var s4ActiveMods = View.Draft.Proposals.Where(m => State.ProposalIds.Contains(m.ProposalId)).ToArray();
                         var s4ActiveNames = s4ActiveMods.Select(m => m.Responsibility).ToHashSet(StringComparer.OrdinalIgnoreCase);
                         var s4BlockingQs = (s4Bp?.ClarifyingQuestions ?? [])
-                            .Where(q => q.BlocksConfirmation && (!State.Answers.TryGetValue("ai:" + q.Id, out var a) || AiReadySpecBuilder.IsUncertainText(a)))
+                            .Where(q => q.BlocksConfirmation
+                                && (!State.Answers.TryGetValue("ai:" + q.Id, out var a) || AiReadySpecBuilder.IsUncertainText(a))
+                                && !s4ConfirmedAnswers.Any(ca => DesignContractConsistencyValidator.IsSemanticallyOverlapping(q.Question, q.SourceReference, $"{ca.Item2} {ca.Value}", ca.Key)))
                             .ToArray();
                         var s4UncoveredCaps = (s4Bp?.CapabilityMappings ?? [])
                             .Where(cm => !string.Equals(cm.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase)
@@ -1939,7 +1950,7 @@
                             EngineerDesignText: State.DesignText,
                             ConfirmedDesignScope: State.DesignScope,
                             ScopeConfirmedAt: State.DesignScopeConfirmedAt,
-                            BoundAiReport: AiReport?.IsCurrent == true ? AiReport.Report : null,
+                            BoundAiReport: AiReport?.IsCurrent == true ? (s4Bp is not null ? AiReport.Report with { DesignBlueprint = s4Bp } : AiReport.Report) : null,
                             AiArtifactDigest: AiReport?.ArtifactDigest,
                             AiWasStale: AiReport is not null && !AiReport.IsCurrent,
                             BoundQgReport: QualityGate?.IsCurrent == true ? QualityGate.Report : null,

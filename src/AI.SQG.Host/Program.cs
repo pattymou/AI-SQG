@@ -357,7 +357,10 @@ app.MapPost("/work-actions/{operation}",async(string operation,HttpContext c,Dev
             }
             if(stepAct=="draft" && !prepEdit.AllowLocalFallback) c.Items["AiActionFailed"]=true;
             await gate.PrepareStepAsync(p,i,expected,prepEdit,c.RequestAborted);
-            c.Items.Remove("AiActionFailed");break;
+            c.Items.Remove("AiActionFailed");
+            if(stepAct=="answer-pending")
+                redirect=$"/work/{p}/{i}?notice="+Uri.EscapeDataString("已儲存您的業務答案並同步更新開發規格（保留原 AI 需求與流程圖分析，無需重跑 DGX AI）；確認完成後請直接點選頁尾「下一步」。");
+            break;
         case "revise":
             work.Revise(p,i,expected,V("text"),Yes("next")?2:null);
             if(Yes("next")) gate.EnsureDocumentsRead(p,i);

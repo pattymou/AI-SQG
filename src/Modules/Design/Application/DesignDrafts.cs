@@ -262,6 +262,14 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
                 sourceDocs.Add(new(Path.GetFileName(a.Location.ObjectKey),a.Version,a.Kind.ToString(),"","",a.ContentDigest,"",false));
         }
 
+        var confirmedForSpec=qaEntries
+            .Where(q=>!q.IsUncertain && !AiReadySpecBuilder.IsUncertainText(q.Answer))
+            .Select(q=>(q.Key,q.QuestionText,q.Answer))
+            .ToArray();
+        var remediatedBoundAiReport=boundAiReport?.DesignBlueprint is { } rawBoundBp
+            ? boundAiReport with{DesignBlueprint=DesignContractConsistencyValidator.RemediateTechnicalDesign(rawBoundBp,rawReq,confirmedForSpec)}
+            : boundAiReport;
+
         var specText=AiReadySpecBuilder.Build(new AiReadySpecInput(
             ProjectName: projectName,
             VersionNumber: int.Parse(r[2]!),
@@ -275,7 +283,7 @@ public sealed class DesignDrafts(ICurrentActor actor,IArtifactStore files,IAiAdv
             EngineerDesignText: preparation?.DesignText,
             ConfirmedDesignScope: preparation?.DesignScope,
             ScopeConfirmedAt: preparation?.DesignScopeConfirmedAt,
-            BoundAiReport: boundAiReport,
+            BoundAiReport: remediatedBoundAiReport,
             AiArtifactDigest: boundAiArtifact?.ContentDigest,
             AiWasStale: aiWasStale,
             BoundQgReport: boundQgReport,

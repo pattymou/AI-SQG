@@ -490,10 +490,19 @@ public static class DesignMaturityGateEvaluator
     public static string BuildEditableDesignDraft(
         AiAnalysisReport report,
         string? confirmedScope = null,
-        IReadOnlyDictionary<string, string>? answers = null)
+        IReadOnlyDictionary<string, string>? answers = null,
+        string? requirementText = null)
     {
         var sb = new System.Text.StringBuilder();
-        var bp = report.DesignBlueprint;
+        var confirmedForDraft = answers is { Count: > 0 }
+            ? answers
+                .Where(kv => !string.IsNullOrWhiteSpace(kv.Value) && !AiReadySpecBuilder.IsUncertainText(kv.Value))
+                .Select(kv => (kv.Key, report.DesignBlueprint?.ClarifyingQuestions.FirstOrDefault(q => ("ai:" + q.Id).Equals(kv.Key, StringComparison.OrdinalIgnoreCase))?.Question ?? kv.Key, kv.Value))
+                .ToArray()
+            : Array.Empty<(string Key, string QuestionText, string Answer)>();
+        var bp = report.DesignBlueprint is { } rawDraftBp
+            ? DesignContractConsistencyValidator.RemediateTechnicalDesign(rawDraftBp, requirementText, confirmedForDraft)
+            : null;
         if (bp is not null)
         {
             sb.AppendLine("## 1. 需求及功能範圍");
@@ -616,9 +625,23 @@ public static class DesignMaturityGateEvaluator
             }
             if (bp.StateLifecycles.Length > 0)
             {
-                sb.AppendLine("- 狀態生命週期：");
+                sb.AppendLine("- 狀態生命週期（宣告狀態僅為集合列舉，實際合法轉移以允許轉移清單為準）：");
                 foreach (var sl in bp.StateLifecycles)
-                    sb.AppendLine($"  - {sl.EntityName}：{string.Join(" → ", sl.States)}");
+                {
+                    sb.AppendLine($"  - {sl.EntityName} 宣告狀態：{string.Join("、", sl.States)}");
+                    if (sl.Transitions.Length > 0)
+                    {
+                        foreach (var tr in sl.Transitions)
+                            sb.AppendLine($"    - 允許轉移：`{tr.FromState}` → `{tr.ToState}`（{tr.Trigger}）");
+                    }
+                    else if (sl.AllowedTransitions.Length > 0)
+                    {
+                        foreach (var tr in sl.AllowedTransitions)
+                            sb.AppendLine($"    - 允許轉移：{tr}");
+                    }
+                    if (!string.IsNullOrWhiteSpace(sl.ErrorOrFallbackStates))
+                        sb.AppendLine($"    - 終態與異常規則：{sl.ErrorOrFallbackStates}");
+                }
             }
             sb.AppendLine();
 
@@ -1061,6 +1084,16 @@ public static class AiReadySpecBuilder
     public static string Build(AiReadySpecInput input)
     {
         var sb = new System.Text.StringBuilder();
+        var confirmedQas = input.Answers.Where(a => !a.IsUncertain && !IsUncertainText(a.Answer)).ToArray();
+        var uncertainQas = input.Answers.Where(a => a.IsUncertain || IsUncertainText(a.Answer)).ToArray();
+        var confirmedKeys = confirmedQas.Select(a => a.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var uncertainByKey = uncertainQas
+            .GroupBy(a => a.Key, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        var confirmedDecisionTuples = confirmedQas
+            .Select(a => (a.Key, a.QuestionText, a.Answer))
+            .ToArray();
         var bp = input.BoundAiReport?.DesignBlueprint;
         var qg = input.BoundQgReport?.QualityGate;
         var normScope = DesignMaturityGateEvaluator.NormalizeScope(input.ConfirmedDesignScope);
@@ -1076,23 +1109,34 @@ public static class AiReadySpecBuilder
             .GroupBy(e => e.Code.Trim(), StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
+        // Live deterministic contract validation against remediated blueprint + active adopted modules
+        var activeContractModRefs = input.AdoptedModules.Select(m =>
+        {
+            aiModByName.TryGetValue(m.Name.Trim(), out var sm);
+            return new ContractModuleRef(
+                m.Name.Trim(),
+                sm?.ModuleRole ?? "",
+                sm?.SharedInterface ?? "",
+                sm?.Dependencies ?? m.ChangeReason,
+                sm?.InterfaceContract ?? m.InterfaceContract);
+        }).ToArray();
+        var liveBlockingTechFindings = bp is null
+            ? Array.Empty<AiContractConsistencyFinding>()
+            : DesignContractConsistencyValidator.Validate(bp, activeContractModRefs, confirmedDecisionTuples, input.RawRequirement)
+                .Where(f => f.IsBlocking)
+                .ToArray();
+
         // -----------------------------------------------------------------
         // Pre-compute deterministic audits:
-        //   A. Q&A confirmed vs uncertain / open (deduplicated by question key)
-        //   B. Capability & composite sub-item coverage
+        //   A. Q&A confirmed vs uncertain / open (deduplicated by key AND semantic intent)
+        //   B. Capability & composite sub-item coverage + live technical contract gap honesty
         //   C. Interface dependency closure & contract completeness
         //   D. Adopted module contract gaps
         //   E. Acceptance coverage across capabilities, ops, error codes, branches
         // -----------------------------------------------------------------
-        var confirmedQas = input.Answers.Where(a => !a.IsUncertain && !IsUncertainText(a.Answer)).ToArray();
-        var uncertainQas = input.Answers.Where(a => a.IsUncertain || IsUncertainText(a.Answer)).ToArray();
-        var confirmedKeys = confirmedQas.Select(a => a.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var uncertainByKey = uncertainQas
-            .GroupBy(a => a.Key, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
-
         var openQs = (bp?.ClarifyingQuestions ?? [])
-            .Where(q => !confirmedKeys.Contains("ai:" + q.Id))
+            .Where(q => !confirmedKeys.Contains("ai:" + q.Id)
+                && !confirmedQas.Any(a => DesignContractConsistencyValidator.IsSemanticallyOverlapping(q.Question, q.SourceReference, $"{a.QuestionText} {a.Answer}", a.Key)))
             .ToArray();
 
         // B. Capability & composite sub-item coverage
@@ -1170,15 +1214,25 @@ public static class AiReadySpecBuilder
                 .Select(a => $"{a.Id} {a.Name}")
                 .ToArray();
 
-            // Strictly distinguish "已有負責模組" vs "設計規格已完整" — NEVER mark a capability lacking operation contracts as complete!
+            // Strictly distinguish "已有負責模組" vs "設計規格已完整" — NEVER mark a capability complete when operation contracts or related technical contracts have blocking gaps!
             var hasExplicitOpContract = capOpIds.Length > 0;
             var mappingMarkedMissing = capMapById.TryGetValue(cap.Id, out var cm2)
                 && !string.Equals(cm2.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase);
+            var capTechContractGaps = liveBlockingTechFindings
+                .Where(f => f.Category is not "MissingDecisionClauseAssertion" &&
+                    (f.Location.Contains(cap.Id, StringComparison.OrdinalIgnoreCase)
+                     || f.Description.Contains(cap.Id, StringComparison.OrdinalIgnoreCase)
+                     || respList.Any(rn => f.Location.Contains(rn, StringComparison.OrdinalIgnoreCase) || f.Description.Contains(rn, StringComparison.OrdinalIgnoreCase))
+                     || capOpIds.Any(oid => f.Location.Contains(oid, StringComparison.OrdinalIgnoreCase))))
+                .Select(f => f.Category)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
             var isComplete = respList.Length > 0
                 && hasExplicitOpContract
                 && missingSubs.Count == 0
                 && missingAtomics.Length == 0
-                && !mappingMarkedMissing;
+                && !mappingMarkedMissing
+                && capTechContractGaps.Length == 0;
 
             var modAssignLabel = respList.Length > 0 ? "已有負責模組" : "未指派負責模組";
             string specCompLabel;
@@ -1207,6 +1261,11 @@ public static class AiReadySpecBuilder
             else if (mappingMarkedMissing)
             {
                 specCompLabel = $"未完整承接（{cm2!.CoverageStatus}，阻擋）";
+                statusLabel = specCompLabel;
+            }
+            else if (capTechContractGaps.Length > 0)
+            {
+                specCompLabel = $"已有負責模組｜AI 技術設計尚未完成（尚有技術契約缺口：{string.Join("、", capTechContractGaps.Take(3))}，阻擋）";
                 statusLabel = specCompLabel;
             }
             else if (cap.HasUnresolvedBusinessRule)
@@ -1801,12 +1860,24 @@ public static class AiReadySpecBuilder
         if (bp?.StateLifecycles is { Length: > 0 })
         {
             hasDataSection = true;
-            sb.AppendLine("### 狀態生命週期與轉換");
+            sb.AppendLine("### 狀態生命週期與合法轉換");
+            sb.AppendLine("> 說明：宣告狀態僅為有限集合列舉，不代表線性串接；實際允許之狀態轉移嚴格以逐條「允許轉移」規則為準，成功終態（如 `COMPLETED`）不得轉移至失敗／鎖定狀態。");
             foreach (var sl in bp.StateLifecycles)
             {
-                sb.AppendLine($"- **`{sl.EntityName}`**：`{string.Join(" → ", sl.States)}`（異常回退：{sl.ErrorOrFallbackStates}）");
-                foreach (var tr in sl.Transitions)
-                    sb.AppendLine($"  - `{tr.FromState}` → `{tr.ToState}`（觸發：{tr.Trigger}{(tr.IsRollback ? "｜失敗回退" : "")}）");
+                var stateList = sl.States.Length > 0 ? string.Join("、", sl.States.Select(s => $"`{s}`")) : "（由允許轉移推導）";
+                sb.AppendLine($"- **`{sl.EntityName}`**：宣告狀態 {stateList}");
+                if (!string.IsNullOrWhiteSpace(sl.ErrorOrFallbackStates))
+                    sb.AppendLine($"  - **終態與異常規則**：{sl.ErrorOrFallbackStates}");
+                if (sl.Transitions.Length > 0)
+                {
+                    foreach (var tr in sl.Transitions)
+                        sb.AppendLine($"  - 允許轉移：`{tr.FromState}` → `{tr.ToState}`（觸發：{tr.Trigger}{(tr.IsRollback ? "｜異常終止／回退" : "")}）");
+                }
+                else if (sl.AllowedTransitions.Length > 0)
+                {
+                    foreach (var tr in sl.AllowedTransitions)
+                        sb.AppendLine($"  - 允許轉移：`{tr}`");
+                }
             }
             sb.AppendLine();
         }
