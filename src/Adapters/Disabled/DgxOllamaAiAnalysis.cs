@@ -221,7 +221,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     : systemPrompt + "\n\n【受控精簡重試模式】前次回應因長度遭截斷或 JSON 未閉合。本次請嚴格精簡：observations 最多 2 項（每項 1 句）、每個陣列元素精煉至 1 句以內、模組與問題各保留最關鍵項目，務必輸出完整且合法閉合的單一 JSON 物件，不可超長截斷。";
 
                 var stage1Predict = request.Task == AiAnalysisTask.Design
-                    ? (attempt == 1 ? 4096 : 3072)
+                    ? (attempt == 1 ? 6144 : 4096)
                     : (request.Task == AiAnalysisTask.DesignQualityGate ? 4096 : 2048);
                 var payload = new Dictionary<string, object?>
                 {
@@ -314,6 +314,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 var shouldOffloadStage1 = blueprint.SourceRequirements.Length == 0 &&
                                           blueprint.RequiredAtomicOperations.Length == 0 &&
                                           (rawReqTextForS1.Trim().Length >= 60 || blueprint.Flowchart.HasVisualInput || confirmedForS1.Count > 0);
+                blueprint = EnsureFlowchartFunctionalNodesCoveredInCapabilities(blueprint);
                 if (shouldOffloadStage1)
                 {
                     blueprint = await RunStage1SourceAndOperationOffloadAsync(request, rawReqTextForS1, blueprint, confirmedForS1, config.TextModel, bearerToken, effectiveCt);
@@ -557,41 +558,50 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
               """
             : images.Count > 0
             ? """
-              你是企業軟體品質治理平台（AI-SQG）的需求分析專家（Stage 1A）。僅負責需求語意理解、流程圖判讀、盤點核心能力與真正需要使用者決定的業務問題；模組化與契約將於下一階段處理，請勿輸出其他階段欄位。
-              規則：
-              1. 已知事實、一般技術知識與可推薦實作方案勿轉成問題；僅真正未決且影響業務規則的決策才列入 `clarifyingQuestions`（允許 0 題）。
-              2. 準確辨識流程圖節點、條件分支與既有的失敗恢復回圈；無法辨識處列於 `flowchart.unclearItems`，不可臆測。
-              3. 每個字串保持精簡（1 句內），以繁體中文輸出嚴格單一 JSON（無 Markdown 圍欄）：
+              你是企業軟體品質治理平台（AI-SQG）的資深需求分析專家（Stage 1A）。請完整深入判讀原始需求文字、流程圖圖片與工程師既有回答，產出無遺漏的流程圖盤點、完整必要／選用功能清單與真正必要的業務提問；模組化與技術契約將於 Stage 2 處理。
+              嚴格規則：
+              1. 完整辨識流程圖每一個節點、執行順序、條件判斷分支、各階段輸入輸出、外部設備／工具互動、既有失敗恢復與重試回圈、流程圖未寫明之異常路徑與可簡化之人工步驟；無法辨識處誠實列於 `flowchart.unclearItems`，不可臆測。
+              2. 【嚴禁遺漏必要功能】原始需求與流程圖中的每一類實質功能步驟——包括初始化／連線、工具／模式／參數／頻段／角度等選擇與設定、健康檢查、感測／訊號掃描、各獨立外部工具或協定之核心執行、以及資料記錄／彙整／匯出報告——皆必須逐項拆解並列於 `requiredCapabilities` 且填寫明確 `sourceEvidence`、`inputsAndOutputs`、`externalDependency`、`errorAndRecoveryBehavior` 與具體可驗收 `acceptanceCriteria`，不可為了減少項目數而省略設定、記錄或報告功能。
+              3. 已知事實、既有已確認答案、一般程式架構／技術設計細節（DTO、介面、狀態機等）均不得轉成問題；僅真正未決且影響業務規則的決策才列入 `clarifyingQuestions`（以工程師看得懂的白話中文提問，允許 0 題）。
+              4. 嚴禁無需求依據自行加入資料庫、歷史查詢、帳號登入或角色權限。
+              5. 請以繁體中文輸出完整且嚴格合法的單一 JSON（無 Markdown 圍欄）：
               {
                 "designBlueprint": {
-                  "requirementSummary": "系統核心目標與範圍摘要（1-2句）",
-                  "userScenarios": "主要角色與使用情境（1句）",
+                  "requirementSummary": "系統核心目標、使用對象、主要流程與交付範圍之完整說明",
+                  "userScenarios": "實際操作角色、前置準備與端對端使用情境",
+                  "proposedWorkflowAndSimplification": "使用者操作流程與可簡化人工操作之具體建議",
                   "flowchart": {
-                    "nodes": ["節點1"],
-                    "decisionBranches": ["條件分支"],
-                    "recoveryAndLoopPaths": ["既有失敗恢復回圈"],
-                    "unclearItems": ["待核對處"]
+                    "nodes": ["完整流程圖節點1", "節點2"],
+                    "executionSequence": ["步驟1：...", "步驟2：..."],
+                    "decisionBranches": ["條件判斷與 YES/NO 或多分支路徑"],
+                    "inputsAndOutputs": ["階段輸入與輸出資料"],
+                    "externalInteractions": ["外部設備／軟體工具／介面互動"],
+                    "recoveryAndLoopPaths": ["原圖已定義之失敗恢復與重試回圈"],
+                    "missingOrExceptionPaths": ["原圖未寫明但實作須處理之異常情境"],
+                    "simplificationOpportunities": ["可自動化或整併之重複人工步驟"],
+                    "unclearItems": ["圖片模糊或需工程師核對處"]
                   },
                   "requiredCapabilities": [
                     {
                       "id": "cap_01",
-                      "name": "核心能力名稱",
-                      "sourceEvidence": "來源條目或節點",
+                      "name": "必要或選用功能名稱",
+                      "sourceEvidence": "明確引用需求條文或流程圖節點路徑",
                       "isCore": true,
-                      "inputsAndOutputs": "輸入 -> 輸出",
+                      "inputsAndOutputs": "具體輸入資料／參數 -> 具體輸出資料／結果",
                       "externalDependency": "外部工具/API/設備（無則填無）",
-                      "errorAndRecoveryBehavior": "錯誤或恢復行為",
-                      "acceptanceCriteria": "驗收條件",
+                      "errorAndRecoveryBehavior": "失敗條件、重試／鎖定或恢復行為",
+                      "acceptanceCriteria": "具體可執行之正常與異常驗收標準",
                       "hasUnresolvedBusinessRule": false
                     }
                   ],
                   "clarifyingQuestions": [
                     {
                       "category": "業務決策",
-                      "question": "白話業務問題",
-                      "whyNeeded": "影響範圍",
-                      "options": ["選項A", "選項B", "由 AI 建議", "尚未決定"],
-                      "aiSuggestedOption": "建議選項",
+                      "question": "非程式工程師看得懂的白話業務問題",
+                      "whyNeeded": "對實際功能、流程或交付結果的影響",
+                      "sourceReference": "對應需求段落或流程圖節點",
+                      "options": ["具體業務選項A", "具體業務選項B", "尚未確認"],
+                      "aiSuggestedOption": "AI 具體建議選項",
                       "blocksConfirmation": true
                     }
                   ]
@@ -599,34 +609,38 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
               }
               """
             : """
-              你是企業軟體品質治理平台（AI-SQG）的需求分析專家（Stage 1A）。僅負責需求語意理解、盤點核心能力與真正需要使用者決定的業務問題；模組化與契約將於下一階段處理，請勿輸出其他階段欄位或空陣列。
-              規則：
-              1. 已知事實、一般技術知識與可推薦實作方案勿轉成問題；僅真正未決且影響業務規則的決策才列入 `clarifyingQuestions`（允許 0 題）。
-              2. 每個字串保持精簡（1 句內），以繁體中文輸出嚴格單一 JSON（無 Markdown 圍欄）：
+              你是企業軟體品質治理平台（AI-SQG）的資深需求分析專家（Stage 1A）。請完整深入盤點原始需求文字與工程師既有回答，產出無遺漏的必要／選用功能清單與真正必要的業務提問；模組化與技術契約將於 Stage 2 處理。
+              嚴格規則：
+              1. 【嚴禁遺漏必要功能】需求中每一項實質功能（含初始化、參數設定、檢核、核心計算／執行、外部工具整合、資料記錄／輸出與異常處理）皆須完整列於 `requiredCapabilities` 並附上明確來源證據與可執行驗收標準，不可省略或過度壓縮。
+              2. 已知事實、既有已確認答案與純程式技術細節（DTO、介面、狀態機等）均不得轉成問題；僅真正未決且影響業務規則的決策才列入 `clarifyingQuestions`（白話中文，允許 0 題）。
+              3. 嚴禁無需求依據自行加入資料庫、歷史查詢、帳號權限或複雜框架。
+              4. 請以繁體中文輸出完整且嚴格合法的單一 JSON（無 Markdown 圍欄）：
               {
                 "designBlueprint": {
-                  "requirementSummary": "系統核心目標與範圍摘要（1-2句）",
-                  "userScenarios": "主要角色與使用情境（1句）",
+                  "requirementSummary": "系統核心目標、使用對象與交付範圍之完整說明",
+                  "userScenarios": "實際操作角色與端對端使用情境",
+                  "proposedWorkflowAndSimplification": "使用者操作流程與簡化建議",
                   "requiredCapabilities": [
                     {
                       "id": "cap_01",
-                      "name": "核心能力名稱",
+                      "name": "必要或選用功能名稱",
                       "sourceEvidence": "來源條目",
                       "isCore": true,
-                      "inputsAndOutputs": "輸入 -> 輸出",
+                      "inputsAndOutputs": "具體輸入 -> 具體輸出",
                       "externalDependency": "外部工具/API/設備（無則填無）",
                       "errorAndRecoveryBehavior": "錯誤或恢復行為",
-                      "acceptanceCriteria": "驗收條件",
+                      "acceptanceCriteria": "具體可驗收標準",
                       "hasUnresolvedBusinessRule": false
                     }
                   ],
                   "clarifyingQuestions": [
                     {
                       "category": "業務決策",
-                      "question": "白話業務問題",
-                      "whyNeeded": "影響範圍",
-                      "options": ["選項A", "選項B", "由 AI 建議", "尚未決定"],
-                      "aiSuggestedOption": "建議選項",
+                      "question": "非程式工程師看得懂的白話業務問題",
+                      "whyNeeded": "對實際功能或交付的影響",
+                      "sourceReference": "對應需求段落",
+                      "options": ["具體選項A", "具體選項B", "尚未確認"],
+                      "aiSuggestedOption": "AI 具體建議選項",
                       "blocksConfirmation": true
                     }
                   ]
@@ -861,32 +875,52 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         }
         var plan = ValidateAndReconcileConsolidationPlan(keepModules, merges, splits, handoffs, normalized, unifiedRes, overlaps);
 
+        var gateInput = ExtractQualityGateInputEvidence(request, store);
+
         var consistency = new List<AiAnswerConsistencyFinding>();
         if (qg.TryGetProperty("answerConsistencyFindings", out var acEl) && acEl.ValueKind == JsonValueKind.Array)
         {
             foreach (var item in acEl.EnumerateArray().Take(15))
             {
                 if (item.ValueKind != JsonValueKind.Object) continue;
+                var qKey = (GetStr(item, "questionKey", "key", "id") ?? "").Trim();
                 var qText = GetStr(item, "questionText", "question") ?? "";
                 var ans = GetStr(item, "engineerAnswer", "answer") ?? "";
+                if (gateInput.AllQaByKey is not null && !string.IsNullOrWhiteSpace(qKey) && gateInput.AllQaByKey.TryGetValue(qKey, out var qaRef))
+                {
+                    if (string.IsNullOrWhiteSpace(qText)) qText = qaRef.Question;
+                    if (string.IsNullOrWhiteSpace(ans)) ans = qaRef.Answer;
+                }
                 var exp = GetStr(item, "explanation", "reason", "detail") ?? "";
                 if (string.IsNullOrWhiteSpace(qText) && string.IsNullOrWhiteSpace(exp)) continue;
                 var rawFt = (GetStr(item, "findingType", "type", "status") ?? "Consistent").Trim();
+                var (ansStatusCode, _, ansBizResolved) = DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus(ans);
                 var ft = NormalizeAnswerFindingType(rawFt, ans);
+                // If engineer concretely resolved the business decision (Confirmed / ConfirmedPendingLiveSpec / NotApplicable)
+                // and LLM did NOT flag OffTopic or Conflict, do NOT demote to Unresolved (live device spec gaps belong in SpecGaps/ExternalSpecPending!).
+                if (ft == "Unresolved" && ansBizResolved && rawFt.Equals("Consistent", StringComparison.OrdinalIgnoreCase))
+                    ft = "Consistent";
+                else if (ft == "Unresolved" && ansStatusCode is "ConfirmedPendingLiveSpec" or "NotApplicable" &&
+                         gateInput.DesignScope == DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals)
+                {
+                    ft = "Consistent";
+                    if (!exp.Contains("業務方向已確認", StringComparison.Ordinal))
+                        exp = $"{exp.TrimEnd('。')}（業務方向已確認，實機指令／硬體規格獨立列管於外部整合缺口，不重複歸類為未決定業務問題。）";
+                }
                 var sev = NormalizeSeverity(GetStr(item, "severity"));
                 if (ft is "OffTopic" or "Conflict" && sev is "Informational" or "Low")
                     sev = "High";
                 if (ft == "Unresolved" && sev is "Critical")
                     sev = "Medium";
                 consistency.Add(new AiAnswerConsistencyFinding(
-                    Truncate(GetStr(item, "questionKey", "key", "id") ?? "", 64),
+                    Truncate(qKey, 64),
                     Truncate(qText, 500),
                     Truncate(ans, 1000),
                     ft,
                     sev,
                     Truncate(exp, 1000),
                     GetStrArray(item, "conflictingSources", "sources"),
-                    Truncate(GetStr(item, "suggestedResolution", "resolution", "action") ?? (ft == "Unresolved" ? "請工程師於開發前確認此待定項目並補充明確規格。" : "請工程師明確修正回答或標註待確認（AI 不得自行猜測）。"), 600)));
+                    Truncate(GetStr(item, "suggestedResolution", "resolution", "action") ?? (ft == "Unresolved" ? "請工程師於開發前確認此待定項目並補充明確規格。" : "無"), 600)));
             }
         }
 
@@ -935,7 +969,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         }
 
         // Extract authoritative Quality Gate input ONCE upfront (Fail-Closed!) so both specGaps and coverageFindings use exact deterministic evidence.
-        var gateInput = ExtractQualityGateInputEvidence(request, store);
+
 
         (bool IsIsolated, string Diagnostic) VerifyPerDependencyPortAdapterIsolation(
             string gapTitle, string gapReason, string gapEvidenceSource, bool safetyGap)
@@ -1333,23 +1367,124 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
         }
 
-        // Audit every RequiredCapability from AI-QUALITY-GATE-INPUT/1.0: NEVER allow an omitted core capability to pass silently!
+        // Audit every RequiredCapability from AI-QUALITY-GATE-INPUT/1.0 using DETERMINISTIC C# CONTRACT EVIDENCE FIRST!
+        // Never blindly fail an already-verified capability just because the semantic LLM JSON omitted capabilityCoverageFindings,
+        // AND never allow a genuinely uncovered capability (missing active modules, missing ops, or missing composite tool sub-items) to pass silently!
         if (gateInput.RequiredCapabilities.Count > 0)
         {
+            var cBp = gateInput.ContractBlueprint;
             foreach (var cap in gateInput.RequiredCapabilities)
             {
                 if (seenCap.Contains(cap.Name) || seenCap.Contains(cap.Id)) continue;
-                var msg = $"品質 Gate 審查清單未提出「{cap.Name}（{cap.Id}）」在目前採納模組中之有效設計覆蓋證據（不可預設為 Covered）。";
+
+                // Collect deterministic active-module & operation-contract evidence from authoritative gateInput
+                var ownerNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (cBp is not null)
+                {
+                    foreach (var cm in cBp.CapabilityMappings.Where(x => x.CapabilityId.Equals(cap.Id, StringComparison.OrdinalIgnoreCase) || x.CapabilityName.Equals(cap.Name, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        if (!string.IsNullOrWhiteSpace(cm.PrimaryModule) && gateInput.SelectedByName.ContainsKey(cm.PrimaryModule.Trim()))
+                            ownerNames.Add(cm.PrimaryModule.Trim());
+                        foreach (var col in cm.CollaboratingModules)
+                            if (!string.IsNullOrWhiteSpace(col) && gateInput.SelectedByName.ContainsKey(col.Trim()))
+                                ownerNames.Add(col.Trim());
+                    }
+                    foreach (var op in cBp.OperationContracts.Where(o =>
+                        o.CapabilityIds.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase) || cid.Equals(cap.Name, StringComparison.OrdinalIgnoreCase))
+                        && gateInput.SelectedByName.ContainsKey(o.OwnerModule.Trim())))
+                    {
+                        ownerNames.Add(op.OwnerModule.Trim());
+                    }
+                }
+                // Also match active selected modules whose metadata explicitly lists this capability in 承接能力
+                foreach (var sm in gateInput.SelectedByName.Values)
+                {
+                    var covTag = ExtractMetadataTag(sm.ResponsibilityAndDependencies, "承接能力");
+                    if (!string.IsNullOrWhiteSpace(covTag) &&
+                        (covTag.Contains(cap.Id, StringComparison.OrdinalIgnoreCase) || covTag.Contains(cap.Name, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        ownerNames.Add(sm.Name);
+                    }
+                }
+
+                var activeMatches = ownerNames
+                    .Where(n => gateInput.SelectedByName.ContainsKey(n))
+                    .Select(n => gateInput.SelectedByName[n])
+                    .ToList();
+                var capOpIds = cBp is null
+                    ? Array.Empty<string>()
+                    : cBp.OperationContracts
+                        .Where(o => o.CapabilityIds.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase))
+                            && gateInput.SelectedByName.ContainsKey(o.OwnerModule.Trim()))
+                        .Select(o => $"{o.Id}:{o.OwnerModule}.{o.Name}")
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToArray();
+
+                if (activeMatches.Count > 0 && capOpIds.Length > 0)
+                {
+                    var deficits = EvaluateActiveModulesCoverageEvidence(activeMatches, cap);
+                    // Also check composite external tool sub-items
+                    var toolSubs = AiReadySpecBuilder.ExtractCompositeToolSubItems(cap);
+                    if (toolSubs.Length >= 2)
+                    {
+                        var expandedMods = new HashSet<string>(ownerNames, StringComparer.OrdinalIgnoreCase);
+                        foreach (var m in activeMatches)
+                        {
+                            foreach (var si in gateInput.SharedInterfaces)
+                                if ((m.DeclaredDependencies ?? m.ResponsibilityAndDependencies).Contains(si.InterfaceName, StringComparison.OrdinalIgnoreCase))
+                                    foreach (var ad in si.ConcreteAdapters)
+                                        if (gateInput.SelectedByName.ContainsKey(ad)) expandedMods.Add(ad);
+                        }
+                        var missingTools = toolSubs.Where(sub => !expandedMods.Any(mn =>
+                        {
+                            var ev = gateInput.SelectedByName[mn];
+                            return DesignContractConsistencyValidator.MatchesExternalToolSubItem($"{ev.Name} {ev.ResponsibilityAndDependencies} {ev.InterfaceContract}", sub);
+                        })).ToArray();
+                        if (missingTools.Length > 0)
+                            deficits.Add($"缺少複合工具子項目實作：{string.Join("、", missingTools)}");
+                    }
+
+                    if (deficits.Count == 0)
+                    {
+                        coverageFindings.Add(new AiCapabilityCoverageFinding(
+                            Truncate(cap.Name, 160),
+                            Truncate(cap.SourceEvidence, 400),
+                            "Covered",
+                            activeMatches.Select(m => m.Name).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray(),
+                            Truncate($"經 C# 確定性契約檢核確認：由現役採納模組（{string.Join("、", activeMatches.Select(m => m.Name))}）與操作契約（{string.Join("、", capOpIds.Take(4))}）完整承接。", 800),
+                            false));
+                        continue;
+                    }
+                    else
+                    {
+                        var partMsg = $"C# 確定性契約檢核發現覆蓋不足：{string.Join("；", deficits)}。";
+                        var blkPart = cap.IsCore;
+                        coverageFindings.Add(new AiCapabilityCoverageFinding(
+                            Truncate(cap.Name, 160),
+                            Truncate(cap.SourceEvidence, 400),
+                            "Partial",
+                            activeMatches.Select(m => m.Name).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray(),
+                            Truncate(partMsg, 800),
+                            blkPart));
+                        if (blkPart) EnsureCoverageSpecGap(cap.Name, partMsg, cap.SourceEvidence, "Partial");
+                        continue;
+                    }
+                }
+
+                // Genuinely missing active module or operation contract evidence -> Fail-Closed!
+                var msg = activeMatches.Count == 0
+                    ? $"品質 Gate 確定性檢核未找到任何現役採納模組承接「{cap.Name}（{cap.Id}）」（不可預設為 Covered）。"
+                    : $"「{cap.Name}（{cap.Id}）」雖已有模組（{string.Join("、", activeMatches.Select(m => m.Name))}），但缺少對應操作契約（OperationContract）可供驗證。";
                 var blk = cap.IsCore;
                 coverageFindings.Add(new AiCapabilityCoverageFinding(
                     Truncate(cap.Name, 160),
                     Truncate(cap.SourceEvidence, 400),
-                    "Missing",
-                    [],
+                    activeMatches.Count == 0 ? "Missing" : "Partial",
+                    activeMatches.Select(m => m.Name).ToArray(),
                     Truncate(msg, 800),
                     blk));
                 if (blk)
-                    EnsureCoverageSpecGap(cap.Name, msg, cap.SourceEvidence, "Missing");
+                    EnsureCoverageSpecGap(cap.Name, msg, cap.SourceEvidence, activeMatches.Count == 0 ? "Missing" : "Partial");
             }
         }
 
@@ -2415,6 +2550,75 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
     }
 
     // Deterministic C# Stage 1B Source Clause Extraction (0 LLM calls, <5ms, 100% verbatim + authoritative ID/Digest!).
+    /// <summary>
+    /// Generic source-traceable completeness guard: verifies that substantive functional steps discovered in
+    /// flowchart nodes / execution sequence (e.g., data recording/reporting/export, tool/parameter/band/angle configuration)
+    /// are NOT silently omitted from RequiredCapabilities between Stage 1A and Stage 2. Zero project-specific hardcoding.
+    /// </summary>
+    private static AiDesignBlueprint EnsureFlowchartFunctionalNodesCoveredInCapabilities(AiDesignBlueprint stage1A)
+    {
+        if (stage1A.Flowchart.Nodes.Length == 0 || stage1A.RequiredCapabilities.Length == 0)
+            return stage1A;
+
+        var caps = stage1A.RequiredCapabilities.ToList();
+        var allFlowLines = stage1A.Flowchart.Nodes
+            .Concat(stage1A.Flowchart.ExecutionSequence)
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Select(x => x.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        bool HasCapMatching(string pattern) =>
+            caps.Any(c => Regex.IsMatch($"{c.Name} {c.SourceEvidence} {c.InputsAndOutputs}", pattern, RegexOptions.IgnoreCase));
+
+        var nextIdx = caps.Count + 1;
+        string NextCapId()
+        {
+            while (caps.Any(c => c.Id.Equals($"cap_{nextIdx:D2}", StringComparison.OrdinalIgnoreCase))) nextIdx++;
+            return $"cap_{nextIdx++:D2}";
+        }
+
+        // 1. Data recording / logging / export / report output node present in flowchart but missing from RequiredCapabilities
+        var recordNodes = allFlowLines
+            .Where(n => Regex.IsMatch(n, @"(?:記錄數據|數據記錄|紀錄數據|寫入結果|匯出報告|匯出報表|產出報表|輸出報告|儲存結果|save\s+result|record\s+data|export\s+report)", RegexOptions.IgnoreCase))
+            .ToArray();
+        if (recordNodes.Length > 0 && !HasCapMatching(@"(?:記錄數據|數據記錄|紀錄|報表|報告|匯出|輸出結果|record|export|report)"))
+        {
+            caps.Add(new AiRequiredCapability(
+                NextCapId(),
+                "數據記錄與結果輸出",
+                $"流程圖節點：{string.Join("；", recordNodes.Take(3))}",
+                true,
+                "各階段量測／執行結果 -> 結構化紀錄與輸出檔案",
+                "無",
+                "寫入或輸出失敗時回報錯誤並保留已蒐集資料",
+                "完整記錄所有執行點位、設定參數與結果數據並可正確輸出",
+                false));
+        }
+
+        // 2. Explicit tool / parameter / mode / band / angle configuration nodes present in flowchart but omitted from RequiredCapabilities
+        var configNodes = allFlowLines
+            .Where(n => Regex.IsMatch(n, @"(?:選擇.*工具|選擇.*頻段|輸入.*角度|參數設定|設定.*參數|配置.*參數|select\s+tool|select\s+band|configure\s+angle)", RegexOptions.IgnoreCase))
+            .ToArray();
+        if (configNodes.Length >= 2 && !HasCapMatching(@"(?:工具選擇|參數配置|測試配置|頻段選擇|角度設定|設定與配置|tool\s+selection|configuration)"))
+        {
+            caps.Add(new AiRequiredCapability(
+                NextCapId(),
+                "測試參數、工具與條件配置",
+                $"流程圖節點：{string.Join("；", configNodes.Take(4))}",
+                true,
+                "操作者輸入之工具、頻段、角度與測試參數 -> 驗證後之執行設定檔",
+                "無",
+                "參數不合法或缺少必填條件時拒絕啟動並提示修正",
+                "支援依流程圖設定工具、頻段、角度與對應測試參數並完成輸入檢核",
+                false));
+        }
+
+        return caps.Count == stage1A.RequiredCapabilities.Length
+            ? stage1A
+            : stage1A with { RequiredCapabilities = caps.ToArray() };
+    }
+
     private static AiSourceRequirementItem[] ExtractDeterministicSourceRequirements(
         AiAnalysisRequest request,
         string rawRequirementText,
@@ -2801,9 +3005,9 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             sbS2.AppendLine("2. 不可遺漏任何 `stage1AtomicOperations`（每項須有對應 `operationContracts` 並填 `atomicOperationId` 與真實 `errorCodes`，禁止同一模組重複簽章）。");
             sbS2.AppendLine("3. 所有操作引用的自訂型別須定義於 `dtoContracts`/`enumContracts`/`coreDataModels`；非自動狀態轉換須明確列出有效來源狀態（禁止寫 `ANY -> X`，終態如 `COMPLETED` 不得轉至錯誤鎖定態）；已確認決策與每項核心能力須有對應 `acceptanceAssertions`。");
             sbS2.AppendLine("3b. 嚴格遵守 `architecturalScopeProfile`：無資料庫需求時禁止加入 `Database` 相依或持久化描述；無帳號權限需求時禁止捏造角色或 RBAC；禁止在未經需求授權下於錯誤處理中寫入「自動切換其他工具」；禁止將未確認之外部參數規格寫成已定案契約。");
-            sbS2.AppendLine("4. `capabilityMappings`、`developmentTasks`、`acceptanceTests` 與重複的來源說明由系統自動組裝，請勿輸出。每個字串精簡（1 句內），輸出嚴格單一 JSON：");
+            sbS2.AppendLine("4. `capabilityMappings`、`developmentTasks`、`acceptanceTests` 由系統確定性組裝；其餘架構、模組、介面、操作契約、資料模型（含欄位型別與單位/約束）、狀態機（完整宣告所有狀態與每一條合法轉換）及正常＋異常驗收斷言請完整詳實輸出，不可省略必要功能、欄位或流程步驟。輸出嚴格單一 JSON：");
             sbS2.AppendLine("{");
-            sbS2.AppendLine("  \"systemArchitectureAndDataFlow\": \"分層與資料流（1-2句）\",");
+            sbS2.AppendLine("  \"systemArchitectureAndDataFlow\": \"完整分層架構、模組互動順序與端對端資料流說明\",");
             sbS2.AppendLine("  \"suggestedModules\": [{ \"name\": \"模組名\", \"moduleRole\": \"Orchestrator|SharedInterface|ExternalAdapter|CoreImplementation|SharedFoundation|DataProcessing\", \"responsibility\": \"單一職責\", \"interfaceContract\": \"對外契約\", \"sharedInterface\": \"實作之Port(無則空)\", \"dependencies\": \"依賴介面或模組\", \"replaceability\": \"可替換性\", \"coveredCapabilities\": [\"cap_01\"] }],");
             if (scopeProfile.RequiresExternalSystems)
                 sbS2.AppendLine("  \"sharedInterfaces\": [{ \"interfaceName\": \"IXxxPort\", \"businessPurpose\": \"業務目的\", \"contractOperations\": [\"Method(Req)->Res\"], \"concreteAdapters\": [\"XxxAdapter\"], \"replaceabilityBoundary\": \"可替換邊界\", \"unverifiedCapabilities\": [\"待查證規格\"] }],");
@@ -2833,7 +3037,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             architecturalScopeProfile = scopeProfile,
             requirementSummary = stage1.RequirementSummary,
             userScenarios = stage1.UserScenarios,
-            flowchart = stage1.Flowchart.HasVisualInput ? new { stage1.Flowchart.DecisionBranches, stage1.Flowchart.RecoveryAndLoopPaths } : null,
+            flowchart = stage1.Flowchart.HasVisualInput ? new { stage1.Flowchart.Nodes, stage1.Flowchart.ExecutionSequence, stage1.Flowchart.DecisionBranches, stage1.Flowchart.InputsAndOutputs, stage1.Flowchart.ExternalInteractions, stage1.Flowchart.RecoveryAndLoopPaths, stage1.Flowchart.MissingOrExceptionPaths } : null,
             requiredCapabilities = stage1.RequiredCapabilities.Select(c => new { c.Id, c.Name, c.IsCore, c.ExternalDependency, c.ErrorAndRecoveryBehavior }),
             stage1AtomicOperations = stage1.Stage1AtomicOperations.Select(a => new { a.Id, a.CapabilityId, a.Name, a.AllowedRoles, a.TriggerCondition, a.IsCore, a.HasUnresolvedRule }),
             sourceRequirements = stage1.Stage1AtomicOperations.Length == 0 ? stage1.SourceRequirements.Select(sr => new { sr.Id, sr.Location, text = sr.VerbatimExcerpt }) : []
@@ -2860,7 +3064,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 ["options"] = new Dictionary<string, object>
                 {
                     ["temperature"] = 0,
-                    ["num_predict"] = attempt == 1 ? 6144 : 8192
+                    ["num_predict"] = attempt == 1 ? 8192 : 10240
                 },
                 ["messages"] = new object[]
                 {
@@ -3314,8 +3518,61 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 {
                     foreach (var s in patchedSls)
                     {
-                        var prevId = slMap.TryGetValue(s.EntityName, out var ex) ? ex.Id : null;
-                        slMap[s.EntityName] = s with { Id = ResolveStableId(prevId, s.Id, slUsed, "sl") };
+                        if (slMap.TryGetValue(s.EntityName, out var ex))
+                        {
+                            // MERGE delta into existing lifecycle instead of wiping out original states & progression transitions!
+                            var mergedStates = ex.States
+                                .Concat(s.States)
+                                .Where(x => !string.IsNullOrWhiteSpace(x))
+                                .Select(x => x.Trim())
+                                .Distinct(StringComparer.OrdinalIgnoreCase)
+                                .ToArray();
+                            static string TransitionPairKey(string t)
+                            {
+                                var parenIdx = t.IndexOfAny(['(', '（']);
+                                var core = parenIdx > 0 ? t[..parenIdx].Trim() : t.Trim();
+                                return System.Text.RegularExpressions.Regex.Replace(core, @"\s*(?:->|→)\s*", "->").ToUpperInvariant();
+                            }
+                            var allowedMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                            var allowedOrder = new List<string>();
+                            foreach (var tr in ex.AllowedTransitions.Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x.Trim()))
+                            {
+                                var pk = TransitionPairKey(tr);
+                                if (!allowedMap.ContainsKey(pk)) allowedOrder.Add(pk);
+                                allowedMap[pk] = tr;
+                            }
+                            foreach (var tr in s.AllowedTransitions.Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x.Trim()))
+                            {
+                                var pk = TransitionPairKey(tr);
+                                if (!allowedMap.ContainsKey(pk)) allowedOrder.Add(pk);
+                                allowedMap[pk] = tr;
+                            }
+                            var mergedAllowed = allowedOrder.Select(pk => allowedMap[pk]).ToArray();
+                            var mergedTrans = ex.Transitions.ToList();
+                            foreach (var nt in s.Transitions)
+                            {
+                                var existingIdx = mergedTrans.FindIndex(et => et.FromState.Equals(nt.FromState, StringComparison.OrdinalIgnoreCase) && et.ToState.Equals(nt.ToState, StringComparison.OrdinalIgnoreCase));
+                                if (existingIdx >= 0) mergedTrans[existingIdx] = nt;
+                                else mergedTrans.Add(nt);
+                            }
+                            var mergedFallback = string.IsNullOrWhiteSpace(s.ErrorOrFallbackStates)
+                                ? ex.ErrorOrFallbackStates
+                                : (string.IsNullOrWhiteSpace(ex.ErrorOrFallbackStates) || s.ErrorOrFallbackStates.Contains(ex.ErrorOrFallbackStates, StringComparison.Ordinal)
+                                    ? s.ErrorOrFallbackStates
+                                    : $"{ex.ErrorOrFallbackStates.TrimEnd('。')}；{s.ErrorOrFallbackStates}");
+                            slMap[s.EntityName] = ex with
+                            {
+                                Id = ResolveStableId(ex.Id, s.Id, slUsed, "sl"),
+                                States = mergedStates,
+                                AllowedTransitions = mergedAllowed,
+                                Transitions = mergedTrans.ToArray(),
+                                ErrorOrFallbackStates = mergedFallback
+                            };
+                        }
+                        else
+                        {
+                            slMap[s.EntityName] = s with { Id = ResolveStableId(null, s.Id, slUsed, "sl") };
+                        }
                     }
                     repairedSections.Add("stateLifecycles");
                 }
@@ -3530,7 +3787,8 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         AiDesignBlueprint? ContractBlueprint = null,
         List<(string Key, string Question, string Answer)>? ConfirmedDecisions = null,
         string RequirementText = "",
-        List<SourceCorpusDocument>? SourceCorpus = null);
+        List<SourceCorpusDocument>? SourceCorpus = null,
+        Dictionary<string, (string Question, string Answer)>? AllQaByKey = null);
 
     private static bool IsPlaceholderEvidence(string? text)
     {
@@ -3598,6 +3856,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
         var sourceCorpus = new List<SourceCorpusDocument>();
         AiDesignBlueprint? contractBp = null;
         var confirmedQa = new List<(string Key, string Question, string Answer)>();
+        var allQaMap = new Dictionary<string, (string Question, string Answer)>(StringComparer.OrdinalIgnoreCase);
         var foundAuthoritative = false;
 
         foreach (var inp in request.Inputs)
@@ -3720,6 +3979,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 }
 
                 // Extract authoritative structured contracts & confirmed Q&A for deterministic C# consistency verification
+
                 if (rootEl.TryGetProperty("qaRecords", out var qaEl) && qaEl.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var q in qaEl.EnumerateArray())
@@ -3728,7 +3988,10 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                         var qk = (GetStr(q, "questionKey", "key") ?? "").Trim();
                         var qt = (GetStr(q, "questionText", "question") ?? "").Trim();
                         var ea = (GetStr(q, "engineerAnswer", "answer") ?? "").Trim();
-                        if (!string.IsNullOrWhiteSpace(ea) && !UncertaintyAnswerRegex.IsMatch(ea))
+                        if (!string.IsNullOrWhiteSpace(qk))
+                            allQaMap[qk] = (qt, ea);
+                        var (_, _, bizResolved) = DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus(ea);
+                        if (bizResolved && !string.IsNullOrWhiteSpace(ea))
                             confirmedQa.Add((qk, qt, ea));
                     }
                 }
@@ -3808,7 +4071,7 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             throw new QualityGateEvidenceException(
                 "品質 Gate 缺少有效權威輸入證據（ai-quality-gate-input），依 Fail-Closed 原則阻止本次品質檢查完成，不得以模型自評替代。");
 
-        return new GateInputEvidence(true, selectedByName, reqCaps, sharedIfs, designScope, contractBp, confirmedQa, requirementText, sourceCorpus);
+        return new GateInputEvidence(true, selectedByName, reqCaps, sharedIfs, designScope, contractBp, confirmedQa, requirementText, sourceCorpus, allQaMap);
     }
 
     private static List<string> EvaluateActiveModulesCoverageEvidence(
@@ -3822,7 +4085,13 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             deficits.Add("負責模組缺少可承接此能力之具體輸入／輸出介面契約");
         if (reqCap is not null && HasConcreteExternalDependency(reqCap.ExternalDependency))
         {
-            if (activeOwners.All(m => IsOrchestratorRole(null, m.ResponsibilityAndDependencies)))
+            // Exclude physical hardware endpoints / topology nouns (e.g. "DUT WIFI、STA PC") from requiring a dedicated software tool Adapter
+            var nonHardwareExtParts = System.Text.RegularExpressions.Regex
+                .Split(reqCap.ExternalDependency ?? "", @"[、,，/／;；+＋&＆]+")
+                .Select(x => x.Trim())
+                .Where(x => x.Length >= 2 && !DesignContractConsistencyValidator.IsPhysicalHardwareOrEndpoint(x))
+                .ToArray();
+            if (nonHardwareExtParts.Length > 0 && activeOwners.All(m => IsOrchestratorRole(null, m.ResponsibilityAndDependencies)))
                 deficits.Add($"本能力涉及外部依賴「{reqCap.ExternalDependency}」，但目前僅由編排／調度模組宣稱承接，缺少獨立具體實作或 Adapter 模組");
         }
         return deficits;

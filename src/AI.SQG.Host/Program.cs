@@ -195,7 +195,7 @@ app.UseForwardedHeaders(fwdOptions);
 app.UseExceptionHandler(errApp=>errApp.Run(async c=>{
     var feat=c.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerPathFeature>();
     Console.Error.WriteLine($"[AI-SQG-ERR] Unhandled error path={feat?.Path ?? c.Request.Path} type={feat?.Error?.GetType().Name ?? "Unknown"}");
-    c.Response.Headers.CacheControl="no-store";c.Response.Headers.XContentTypeOptions="nosniff";
+    c.Response.Headers.CacheControl="no-store, no-cache, must-revalidate";c.Response.Headers.Pragma="no-cache";c.Response.Headers.XContentTypeOptions="nosniff";
     if(c.Request.Path.StartsWithSegments("/api")){
         c.Response.StatusCode=500;
         await c.Response.WriteAsJsonAsync(new{error="系統暫時無法完成此操作，請稍後重試或聯繫系統管理員。"});
@@ -215,7 +215,7 @@ app.Use(async(c,next)=>{
     var hostOk=reqHost is "127.0.0.1" or "localhost" || allowedLanHosts.Contains(reqHost);
     var ipOk=remoteIp is not null && (IPAddress.IsLoopback(remoteIp) || allowedClientIps.Contains(remoteIp) || trustedProxies.Contains(remoteIp));
     if(!hostOk || !ipOk){c.Response.StatusCode=403;return;}
-    c.Response.Headers.CacheControl="no-store";c.Response.Headers.XContentTypeOptions="nosniff";
+    c.Response.Headers.CacheControl="no-store, no-cache, must-revalidate";c.Response.Headers.Pragma="no-cache";c.Response.Headers.XContentTypeOptions="nosniff";
     var oidcOrigin=sharedIdentityProvider.LoadedConfig is { } cfg && Uri.TryCreate(cfg.Issuer,UriKind.Absolute,out var iu)?$" {iu.GetLeftPart(UriPartial.Authority)}":"";
     c.Response.Headers.ContentSecurityPolicy=$"default-src 'self'; style-src 'self'; frame-ancestors 'none'; form-action 'self'{oidcOrigin}; base-uri 'self'";
     try{await next();}catch(Exception e)when(e is UnauthorizedAccessException or StaleVersionException or ArgumentException or InvalidOperationException or AntiforgeryValidationException){
@@ -320,7 +320,7 @@ app.MapPost("/actions/{operation}",async(string operation,HttpContext c,ProjectC
             var file=f.Files.GetFile("file")??throw new ArgumentException("請選擇附件。");if(file.Length is 0 or >5*1024*1024)throw new ArgumentException("附件最多5MiB。");
             using(var memory=new MemoryStream()){await file.CopyToAsync(memory,c.RequestAborted);gate.Attach(p,i,expected,V("kind"),Path.GetExtension(file.FileName),memory.ToArray(),Guid.TryParse(V("previous"),out var prev)?prev:null,file.FileName);}break;
         default:return Results.NotFound();
-    }return Results.Redirect(redirect);
+    }c.Response.StatusCode=303;c.Response.Headers.Location=redirect;return Results.Empty;
 }).RequireAuthorization();
 app.MapPost("/work-actions/{operation}",async(string operation,HttpContext c,DevelopmentWorkbench work,Gate1Workflow gate,WorkbenchCaseIndex caseIndex)=>{
     var f=await c.Request.ReadFormAsync();string V(string k)=>f[k].ToString();bool Yes(string k)=>V(k)=="on" || V(k)=="true";
@@ -349,10 +349,13 @@ app.MapPost("/work-actions/{operation}",async(string operation,HttpContext c,Dev
             if(stepAct=="save" && target==4)
             {
                 c.Items["AiActionFailed"]=true;
-                var (_,_,advNotice)=await gate.SaveStep3AndAdvanceAsync(p,i,expected,prepEdit,c.RequestAborted);
+                var (_,advStep,advNotice)=await gate.SaveStep3AndAdvanceAsync(p,i,expected,prepEdit,c.RequestAborted);
                 c.Items.Remove("AiActionFailed");
                 if(!string.IsNullOrWhiteSpace(advNotice))
-                    redirect=$"/work/{p}/{i}?notice="+Uri.EscapeDataString(advNotice);
+                {
+                    var anchor=(advStep==3 && advNotice.Contains("業務問題待確認",StringComparison.Ordinal)) ? "#step3-pending-items" : "";
+                    redirect=$"/work/{p}/{i}?notice="+Uri.EscapeDataString(advNotice)+anchor;
+                }
                 break;
             }
             if(stepAct=="draft" && !prepEdit.AllowLocalFallback) c.Items["AiActionFailed"]=true;
@@ -403,7 +406,7 @@ app.MapPost("/work-actions/{operation}",async(string operation,HttpContext c,Dev
         case "delete-case":caseIndex.DeleteCase(p,i);redirect="/?notice="+Uri.EscapeDataString("案件已刪除。");break;
         case "final-return":work.Close(p,i,Guid.Parse(V("run")),V("reason"),true);break;
         default:return Results.NotFound();
-    }return Results.Redirect(redirect);
+    }c.Response.StatusCode=303;c.Response.Headers.Location=redirect;return Results.Empty;
 }).RequireAuthorization();
 app.MapRazorComponents<AI.SQG.Host.Components.App>();app.Run();
 

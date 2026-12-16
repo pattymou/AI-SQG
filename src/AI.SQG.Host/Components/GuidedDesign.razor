@@ -883,7 +883,7 @@
                             }
                             else
                             {
-                                <small>完成下方業務確認後，直接點選頁尾「下一步」，系統將自動儲存答案、更新開發規格並執行開發設計完整性檢查，通過後直接前往步驟 4 下載 AI-Ready 規格書。</small>
+                                <small>品質檢查僅驗證同一份有效設計（不重跑架構設計），問題自動分流為：A. AI 技術設計缺口、B. 工程師業務待確認、C. 外部實機規格缺口、D. 非阻擋改善建議。確認業務問題後直接點選頁尾「下一步」即可直接進入步驟 4。</small>
                             }
                         </div>
                         <span class="badge @verdictTone">@verdictLabel</span>
@@ -1210,6 +1210,51 @@
                 </section>
             }
 
+            @if (AiReport?.Report.DesignBlueprint?.Flowchart is { } s3Fc && (s3Fc.HasVisualInput || s3Fc.Nodes.Length > 0 || s3Fc.ExecutionSequence.Length > 0))
+            {
+                <section class="card" id="step3-flowchart-understanding">
+                    <div class="card-head">
+                        <div>
+                            <span class="step-kicker">步驟 3 · 完整流程圖理解結果（AI 視覺解析存證 · 狀態：@s3Fc.VisualStatus）</span>
+                            <h2>1. 完整流程圖理解結果</h2>
+                            <p class="m-0">以下直接呈現 AI 由流程圖與附件解析之所有功能節點、條件分支、執行順序與異常回復路徑，供工程師核對原始需求未遺漏。</p>
+                        </div>
+                    </div>
+                    <article class="finding-card info mt-8">
+                        <div class="finding-head">
+                            <h4>流程圖與操作流程解析結果</h4>
+                            <span class="badge info">節點 @s3Fc.Nodes.Length · 步驟 @s3Fc.ExecutionSequence.Length · 分支 @s3Fc.DecisionBranches.Length</span>
+                        </div>
+                        <div class="finding-grid">
+                            @if (s3Fc.Nodes.Length > 0)
+                            {
+                                <p class="m-0"><strong>識別節點：</strong>@string.Join(" → ", s3Fc.Nodes)</p>
+                            }
+                            @if (s3Fc.ExecutionSequence.Length > 0)
+                            {
+                                <p class="m-0"><strong>主要執行順序：</strong>@string.Join(" → ", s3Fc.ExecutionSequence)</p>
+                            }
+                            @if (s3Fc.DecisionBranches.Length > 0)
+                            {
+                                <p class="m-0"><strong>條件判斷與分支：</strong>@string.Join("；", s3Fc.DecisionBranches)</p>
+                            }
+                            @if (s3Fc.RecoveryAndLoopPaths.Length > 0)
+                            {
+                                <p class="m-0"><strong>異常回復與重試回圈：</strong>@string.Join("；", s3Fc.RecoveryAndLoopPaths)</p>
+                            }
+                            @if (s3Fc.ExternalInteractions.Length > 0)
+                            {
+                                <p class="m-0"><strong>外部設備／系統互動：</strong>@string.Join("；", s3Fc.ExternalInteractions)</p>
+                            }
+                            @if (s3Fc.MissingOrExceptionPaths.Length > 0)
+                            {
+                                <span class="finding-loc"><strong>異常／缺漏／待補路徑：</strong>@string.Join("；", s3Fc.MissingOrExceptionPaths)</span>
+                            }
+                        </div>
+                    </article>
+                </section>
+            }
+
             <form id="step3-save-form" method="post" action="/work-actions/prepare">
                 <AntiforgeryToken />
                 <ContextFields Case="View" />
@@ -1400,34 +1445,9 @@
                         </div>
                     }
 
-                    <details class="drawer mt-12" id="advanced-tech-architecture-drawer">
-                        <summary>進階技術架構檢視與人工調整（一般工程師免操作 · 目前採納模組 @activeModules.Length 項 · 共用介面 @(s3bp?.SharedInterfaces.Length ?? 0) 組 · 歷史稽核 @(supersededModules.Count + candidatePendingModules.Count + rejectedModules.Count) 項）</summary>
-                        <p class="mt-8 mb-10"><small>純技術模組（如 SharedKernel、DTO、Repository 等）已由 AI／系統自動整併與管理，一般業務工程師無需展開或修改；以下保留完整架構細節與進階人工覆寫能力。</small></p>
-
-                        @if (s3bp is not null && s3bp.SharedInterfaces.Length > 0)
-                        {
-                            <h4 class="mt-8 mb-6">共用抽象介面與可替換 Adapter 邊界（@s3bp.SharedInterfaces.Length 組）</h4>
-                            @foreach (var sif in s3bp.SharedInterfaces)
-                            {
-                                <article class="finding-card info mt-8">
-                                    <div class="finding-head">
-                                        <h4><code>@sif.InterfaceName</code> → @string.Join(" / ", sif.ConcreteAdapters)</h4>
-                                        <span class="badge info">共用介面／可替換邊界</span>
-                                    </div>
-                                    <div class="finding-grid">
-                                        <p class="m-0"><strong>業務目的：</strong>@sif.BusinessPurpose</p>
-                                        <p class="m-0"><strong>介面契約：</strong>@sif.ContractOperations</p>
-                                        <p class="m-0"><strong>可替換性：</strong>@sif.ReplaceabilityBoundary</p>
-                                        @if (sif.UnverifiedCapabilities.Length > 0)
-                                        {
-                                            <span class="finding-loc">待查證外部能力：@string.Join("；", sif.UnverifiedCapabilities)</span>
-                                        }
-                                    </div>
-                                </article>
-                            }
-                        }
-
-                        <h4 class="mt-12 mb-6">目前採納之有效模組（@activeModules.Length 項 · 會寫入最終開發設計文件）</h4>
+                    <div id="step3-formal-modules" class="mt-12">
+                        <h3 class="mt-8 mb-6">正式採納模組（@activeModules.Length 項 · 自動由 AI 設計並寫入最終開發規格書）</h3>
+                        <p class="mt-0 mb-8"><small>以下為本版正式採納之程式模組，一般工程師無需手動勾選純技術架構模組；勾選狀態僅供進階架構師檢視。</small></p>
                         <div class="module-list">
                             @foreach (var m in activeModules)
                             {
@@ -1458,6 +1478,36 @@
                                 </div>
                             }
                         </div>
+                    </div>
+
+                    @if (s3bp is not null && s3bp.SharedInterfaces.Length > 0)
+                    {
+                        <div id="step3-shared-interfaces" class="mt-12">
+                            <h3 class="mt-8 mb-6">共用介面、模組相依與獨立變更邊界（@s3bp.SharedInterfaces.Length 組）</h3>
+                            @foreach (var sif in s3bp.SharedInterfaces)
+                            {
+                                <article class="finding-card info mt-8">
+                                    <div class="finding-head">
+                                        <h4><code>@sif.InterfaceName</code> → @string.Join(" / ", sif.ConcreteAdapters)</h4>
+                                        <span class="badge info">共用介面／可替換邊界</span>
+                                    </div>
+                                    <div class="finding-grid">
+                                        <p class="m-0"><strong>業務目的：</strong>@sif.BusinessPurpose</p>
+                                        <p class="m-0"><strong>介面契約：</strong>@sif.ContractOperations</p>
+                                        <p class="m-0"><strong>獨立變更邊界：</strong>@sif.ReplaceabilityBoundary</p>
+                                        @if (sif.UnverifiedCapabilities.Length > 0)
+                                        {
+                                            <span class="finding-loc">外部實機規格待補：@string.Join("；", sif.UnverifiedCapabilities)</span>
+                                        }
+                                    </div>
+                                </article>
+                            }
+                        </div>
+                    }
+
+                    <details class="drawer mt-12" id="advanced-tech-architecture-drawer">
+                        <summary>進階人工覆寫與歷史稽核（一般工程師免操作 · 候選／已排除／歷史稽核共 @(supersededModules.Count + candidatePendingModules.Count + rejectedModules.Count) 項）</summary>
+                        <p class="mt-8 mb-10"><small>純技術模組（如 SharedKernel、DTO、Repository 等）已由 AI／系統自動整併與管理，一般業務工程師無需展開或修改；以下僅保留進階人工覆寫與歷史稽核紀錄。</small></p>
 
                         @if (candidatePendingModules.Count > 0)
                         {
@@ -1534,6 +1584,31 @@
                     var s3TotalPending = s3PendingAiQs.Length + s3OtherPending.Length;
                 }
 
+                @if (s3ConfirmedAnswers.Length > 0)
+                {
+                    <section class="card" id="step3-confirmed-decisions">
+                        <div class="card-head">
+                            <div>
+                                <span class="step-kicker">已保存並同步至開發規格 · 重新檢查或按下一步不重複詢問</span>
+                                <h2>已確認之業務決策（@s3ConfirmedAnswers.Length 項）</h2>
+                            </div>
+                        </div>
+                        @foreach (var ca in s3ConfirmedAnswers)
+                        {
+                            var (caCode, caLabel, _) = DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus(ca.Value);
+                            <article class="finding-card @(caCode == "ConfirmedPendingLiveSpec" ? "amber" : "success") mt-8">
+                                <div class="finding-head">
+                                    <h4>@ca.Item2</h4>
+                                    <span class="badge @(caCode == "ConfirmedPendingLiveSpec" ? "amber" : "success")">@caLabel</span>
+                                </div>
+                                <div class="finding-grid">
+                                    <p class="m-0"><strong>工程師確認答案：</strong>@ca.Value</p>
+                                </div>
+                            </article>
+                        }
+                    </section>
+                }
+
                 @if (s3TotalPending > 0)
                 {
                     <section class="card" id="step3-pending-items">
@@ -1559,10 +1634,10 @@
                                     {
                                         <span><strong>AI 參考建議（非已定案）：</strong>@q.AiSuggestedOption</span>
                                     }
-                                    @if (!string.IsNullOrWhiteSpace(prevAns))
-                                    {
-                                        <span><strong>目前狀態：</strong>@prevAns</span>
+                                    @{
+                                        var (_, prevStatusLabel, _) = DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus(prevAns);
                                     }
+                                    <span><strong>答題狀態：</strong><span class="badge @(string.IsNullOrWhiteSpace(prevAns) ? "amber" : "info")">@prevStatusLabel</span>@if (!string.IsNullOrWhiteSpace(prevAns)) { <span>（@prevAns）</span> }</span>
                                 </div>
                                 <div class="mt-8 mb-8">
                                     @foreach (var opt in q.Options)

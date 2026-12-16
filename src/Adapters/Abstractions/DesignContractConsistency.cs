@@ -2058,10 +2058,18 @@ public static class DesignContractConsistencyValidator
                     var isManualOrScheduled = Regex.IsMatch(trigger ?? "", @"(?:人工|手動|延時|延長|斷電|解鎖|解除|強制|停用|恢復|核准|駁回|取消|簽到|簽退|排程|逾時|超時|超過|manual|extend|power|unlock|cancel|approve|reject|schedule|timeout|overtime)", RegexOptions.IgnoreCase);
                     if (!isManualOrScheduled) continue;
 
+                    var normTrigger = NormalizeForSourceMatch(trigger ?? "");
+                    var triggerOnlyTokens = ExtractSourceMatchTokens(trigger ?? "");
                     var triggerTokens = ExtractSourceMatchTokens($"{trigger} {toSt}");
-                    var hasOp = opCorpus.Any(o =>
-                        o.Norm.Contains(NormalizeForSourceMatch(toSt), StringComparison.OrdinalIgnoreCase) ||
-                        (triggerTokens.Count > 0 && triggerTokens.Count(t => o.Norm.Contains(t, StringComparison.OrdinalIgnoreCase)) >= Math.Min(2, triggerTokens.Count)));
+                    var hasOp = bp.OperationContracts.Any(op =>
+                            !string.IsNullOrWhiteSpace(normTrigger) &&
+                            (NormalizeForSourceMatch(op.Name).Equals(normTrigger, StringComparison.OrdinalIgnoreCase) ||
+                             (normTrigger.Length >= 4 && NormalizeForSourceMatch(op.Name).Contains(normTrigger, StringComparison.OrdinalIgnoreCase))))
+                        || opCorpus.Any(o =>
+                            (!string.IsNullOrWhiteSpace(normTrigger) && normTrigger.Length >= 4 && o.Norm.Contains(normTrigger, StringComparison.OrdinalIgnoreCase)) ||
+                            o.Norm.Contains(NormalizeForSourceMatch(toSt), StringComparison.OrdinalIgnoreCase) ||
+                            (triggerOnlyTokens.Count > 0 && triggerOnlyTokens.All(t => o.Norm.Contains(t, StringComparison.OrdinalIgnoreCase))) ||
+                            (triggerTokens.Count > 0 && triggerTokens.Count(t => o.Norm.Contains(t, StringComparison.OrdinalIgnoreCase)) >= Math.Min(2, triggerTokens.Count)));
                     var hasAopAndOp = !hasOp && bp.RequiredAtomicOperations.Any(a =>
                     {
                         var aNorm = NormalizeForSourceMatch($"{a.Name} {a.TriggerCondition} {a.ExpectedOutputSummary}");
@@ -2982,8 +2990,14 @@ public static class DesignContractConsistencyValidator
         if (string.IsNullOrWhiteSpace(item)) return false;
         var s = item.Trim();
         if (PhysicalHardwareEndpointRx.IsMatch(s)) return true;
-        // Phrases like "DUT 的 WIFI", "Control PC 有線網卡", "STA PC 端"
-        if (Regex.IsMatch(s, @"(?i)^(?:DUT|STA|LAN|Control|Test)\s*(?:PC|WIFI|Wi-?Fi|LAN|設備|端|網卡|主機)$")) return true;
+        // Phrases like "DUT 的 WIFI", "Control PC 有線網卡", "STA PC網卡", "STA PC 端"
+        if (Regex.IsMatch(s, @"(?i)^(?:DUT|STA|LAN|Control|Test)\s*(?:PC|WIFI|Wi-?Fi|LAN|設備|端|網卡|主機)(?:\s*(?:網卡|端|設備|主機))?$")) return true;
+        // Generic network/OS transport protocols & physical NIC/bridge/router hardware model codes (not standalone business tools)
+        if (Regex.IsMatch(s, @"(?i)^(?:遠程桌面|遠端桌面|RDP|SSH|Telnet|Serial|COM\s*Port|COM埠|USB|NIC|網卡|有線網卡|無線網卡|Bridge\s*Mode)$")) return true;
+        // Hardware model numbers (e.g. "ASUS RT-BE96U", "AX88U", "Model XX-1234")
+        if (Regex.IsMatch(s, @"\b[A-Z]{2,5}-[A-Z0-9]{2,}\b")) return true;
+        // Pure direction / traffic / access mode enum values (already modeled as Enum parameters, not separate software tools)
+        if (Regex.IsMatch(s, @"(?i)^(?:TX|RX|TRX|UL|DL|Up|Down|Read|Write|Get|Set|In|Out)$")) return true;
         return false;
     }
 
@@ -3002,7 +3016,8 @@ public static class DesignContractConsistencyValidator
     public static bool MatchesExternalToolSubItem(string haystack, string subItem)
     {
         if (string.IsNullOrWhiteSpace(haystack) || string.IsNullOrWhiteSpace(subItem)) return false;
-        var s = subItem.Trim();
+        var s = Regex.Replace(subItem.Trim(), @"(?i)\s+(?:Server|Client|Tool|Service|API|Agent|Daemon|Engine)$", "").Trim();
+        if (string.IsNullOrWhiteSpace(s)) s = subItem.Trim();
         if (haystack.Contains(s, StringComparison.OrdinalIgnoreCase)) return true;
         // Brand-prefix / version normalization (generic: IxChariot <-> Chariot, Iperf3 <-> Iperf, etc.)
         var strippedPrefix = Regex.Replace(s, @"(?i)^(?:Ix|Open|Lib|Py|Go|Net|Ms)(?=[A-Z])", "");
@@ -3125,6 +3140,33 @@ public static class DesignContractConsistencyValidator
             return true;
 
         return false;
+    }
+
+    /// <summary>
+    /// Classifies an engineer's business answer into one of 4 canonical lifecycle states:
+    /// Unanswered (未回答), Confirmed (已確認), ConfirmedPendingLiveSpec (業務方向已確認、實機規格待補), NotApplicable (已不適用).
+    /// </summary>
+    private static readonly Regex PureUncertainAnswerRx = new(
+        @"不知道|不曉得|不晓得|不清楚|不確定|不确定|尚未決定|尚未决定|尚未確認|尚未确认|未定|待定|待確認|待确认|由\s*AI\s*建議|由\s*AI\s*建议|讓\s*AI\s*決定|让\s*AI\s*决定|\bTBD\b|\bTODO\b|\bunsure\b|\bunknown\b|\bnot\s+sure\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ConfirmedPendingLiveSpecRx = new(
+        @"(?:業務方向已確認.*(?:實機|規格|指令|待補|後補)|實機規格待補|實機規格後補|實機後補|實機待補|後補實機|模擬模式驗證|模擬介面驗證|先以.*模擬|本版先.*模擬|本版採模擬|待取得.{1,16}(?:實機|設備|API|指令)規格|待補齊.{1,16}(?:實機|設備|指令)|規格書.{0,8}後續)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    public static (string Code, string Label, bool IsBusinessResolved) ClassifyBusinessAnswerStatus(string? answer)
+    {
+        if (string.IsNullOrWhiteSpace(answer))
+            return ("Unanswered", "未回答／尚未確認", false);
+        var trimmed = answer.Trim();
+        if (Regex.IsMatch(trimmed, @"(?:非本版必要|暫不實作|不適用|本版不含|免除|不需實作|\bN/A\b|\bNot\s*Applicable\b)", RegexOptions.IgnoreCase))
+            return ("NotApplicable", "已不適用", true);
+        if (ConfirmedPendingLiveSpecRx.IsMatch(trimmed) &&
+            !Regex.IsMatch(trimmed, @"^(?:尚未確認|尚未決定|不知道|不清楚|不確定|由\s*AI\s*建議|讓\s*AI\s*決定)", RegexOptions.IgnoreCase))
+            return ("ConfirmedPendingLiveSpec", "業務方向已確認、實機規格待補", true);
+        if (PureUncertainAnswerRx.IsMatch(trimmed))
+            return ("Unanswered", "未回答／尚未確認", false);
+        return ("Confirmed", "已確認", true);
     }
 
     public static bool IsPureTechnicalQuestionForNonCoder(string questionText, string? whyNeeded = null)
@@ -3411,6 +3453,18 @@ public static class DesignContractConsistencyValidator
             var effectiveStates = derivedStates.ToArray();
 
             var statusEnumName = $"{sl.EntityName.Trim()}Status";
+            var existingStatusEnum = enums.FirstOrDefault(e => e.Name.Equals(statusEnumName, StringComparison.OrdinalIgnoreCase))
+                ?? enums.FirstOrDefault(e => e.Name.EndsWith("Status", StringComparison.OrdinalIgnoreCase)
+                    && effectiveStates.Length > 0
+                    && effectiveStates.All(st => e.Values.Contains(st, StringComparer.OrdinalIgnoreCase))
+                    && e.Values.Length > effectiveStates.Length);
+            if (existingStatusEnum is not null && effectiveStates.Length > 0 && effectiveStates.Length < existingStatusEnum.Values.Length
+                && effectiveStates.All(st => existingStatusEnum.Values.Contains(st, StringComparer.OrdinalIgnoreCase)))
+            {
+                // Repair delta only emitted a subset of states (e.g. [FAULT_LOCKED, IDLE]) while canonical enum holds the full lifecycle states!
+                // Restore full canonical state set and synthesize missing sequential transitions cleanly without dropping the repair transition.
+                effectiveStates = existingStatusEnum.Values.Select(x => x.Trim()).Where(x => x.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            }
             if (effectiveStates.Length > 0 && !enums.Any(e => e.Name.Equals(statusEnumName, StringComparison.OrdinalIgnoreCase)))
             {
                 enums.Add(new AiEnumContract(
@@ -3450,11 +3504,32 @@ public static class DesignContractConsistencyValidator
                 expandedTrans.Add(tr);
             }
 
+            // If canonical states were restored from enum after a partial repair patch wiped main progression transitions, rebuild main non-failure progression edges!
+            if (effectiveStates.Length >= 3 && expandedTrans.Count < effectiveStates.Length - 1)
+            {
+                var normalChain = effectiveStates.Where(s => !failureStateRx.IsMatch(s)).ToArray();
+                for (var k = 0; k + 1 < normalChain.Length; k++)
+                {
+                    var edgePrefix = $"{normalChain[k]} -> {normalChain[k + 1]}";
+                    if (!expandedTrans.Any(t => t.StartsWith(edgePrefix, StringComparison.OrdinalIgnoreCase)))
+                        expandedTrans.Insert(k, $"{edgePrefix} (AdvanceTo{normalChain[k + 1]})");
+                }
+                var firstFail = effectiveStates.FirstOrDefault(s => failureStateRx.IsMatch(s));
+                if (!string.IsNullOrWhiteSpace(firstFail))
+                {
+                    foreach (var sTok in normalChain.Where(s => !terminalSuccessRx.IsMatch(s) && !s.Equals(normalChain[0], StringComparison.OrdinalIgnoreCase)))
+                    {
+                        var failEdge = $"{sTok} -> {firstFail}";
+                        if (!expandedTrans.Any(t => t.StartsWith(failEdge, StringComparison.OrdinalIgnoreCase)))
+                            expandedTrans.Add($"{failEdge} (Error)");
+                    }
+                }
+            }
             var finalAllowed = expandedTrans.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             var structTransitions = sl.Transitions
                 .Where(t => !(terminalSuccessRx.IsMatch(t.FromState.Trim()) && failureStateRx.IsMatch(t.ToState.Trim())))
                 .ToList();
-            if (structTransitions.Count == 0 && finalAllowed.Length > 0)
+            if (finalAllowed.Length > 0)
             {
                 foreach (var tr in finalAllowed)
                 {
@@ -3462,6 +3537,8 @@ public static class DesignContractConsistencyValidator
                     if (!pm.Success) continue;
                     var fromS = pm.Groups[1].Value.Trim();
                     var toS = pm.Groups[2].Value.Trim();
+                    if (structTransitions.Any(st => st.FromState.Equals(fromS, StringComparison.OrdinalIgnoreCase) && st.ToState.Equals(toS, StringComparison.OrdinalIgnoreCase)))
+                        continue;
                     var trig = !string.IsNullOrWhiteSpace(pm.Groups[3].Value) ? pm.Groups[3].Value.Trim()
                         : (!string.IsNullOrWhiteSpace(pm.Groups[4].Value) ? pm.Groups[4].Value.Trim() : (failureStateRx.IsMatch(toS) ? "執行失敗或不可恢復異常" : "完成前置步驟"));
                     structTransitions.Add(new AiStateTransition(fromS, toS, trig, "", failureStateRx.IsMatch(toS)));
@@ -3962,6 +4039,62 @@ public static class DesignContractConsistencyValidator
         var rebuiltTests = assertions.Select(a =>
             $"{a.Id}（{a.CapabilityOrDecisionRef}）：Given {a.Given} When {a.When} Then {a.Then}" +
             (string.IsNullOrWhiteSpace(a.ExpectedErrorCode) ? "" : $"（預期錯誤碼：{a.ExpectedErrorCode}）")).ToArray();
+
+        // -----------------------------------------------------------------
+        // 6b. Deterministically prune redundant duplicate OperationContracts
+        //     (e.g., repair-injected per-mode clones sharing same AtomicOperationId
+        //      or identical OwnerModule + ParamTypes + ReturnType signature)
+        // -----------------------------------------------------------------
+        if (ops.Count > 1)
+        {
+            static string OpParamSig(AiOperationContract o) =>
+                string.Join(",", o.Parameters.Select(p => p.Type.Trim().ToLowerInvariant())) + "->" + o.ReturnType.Trim().ToLowerInvariant();
+            var keepOps = new List<AiOperationContract>();
+            var aliasMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var byAopOwner = new Dictionary<string, AiOperationContract>(StringComparer.OrdinalIgnoreCase);
+            var byModSig = new Dictionary<string, AiOperationContract>(StringComparer.OrdinalIgnoreCase);
+            foreach (var o in ops)
+            {
+                AiOperationContract? canonical = null;
+                var aopKey = !string.IsNullOrWhiteSpace(o.AtomicOperationId)
+                    ? $"{o.OwnerModule.Trim()}::{o.AtomicOperationId.Trim()}"
+                    : "";
+                if (!string.IsNullOrWhiteSpace(aopKey) && byAopOwner.TryGetValue(aopKey, out var exAop))
+                {
+                    canonical = exAop;
+                }
+                else
+                {
+                    // Same OwnerModule + identical non-empty DTO/complex parameter signature + same ReturnType + similar verb stem (e.g. Execute*TxTest vs Execute*RxTest)
+                    var sigKey = $"{o.OwnerModule.Trim()}::{OpParamSig(o)}";
+                    if (o.Parameters.Length > 0 && byModSig.TryGetValue(sigKey, out var exSig) &&
+                        !o.Name.Equals(exSig.Name, StringComparison.OrdinalIgnoreCase) &&
+                        Regex.IsMatch(o.Name, @"(?i)(?:Tx|Rx|Trx|Mode|Variant|Alt|V2)") &&
+                        Regex.IsMatch(exSig.Name, @"(?i)(?:Tx|Rx|Trx|Mode|Variant|Alt|V2)"))
+                    {
+                        canonical = exSig;
+                    }
+                }
+                if (canonical is not null)
+                {
+                    aliasMap[o.Id] = canonical.Id;
+                    continue;
+                }
+                keepOps.Add(o);
+                if (!string.IsNullOrWhiteSpace(aopKey)) byAopOwner[aopKey] = o;
+                if (o.Parameters.Length > 0) byModSig[$"{o.OwnerModule.Trim()}::{OpParamSig(o)}"] = o;
+            }
+            if (aliasMap.Count > 0)
+            {
+                ops = keepOps;
+                for (var ai = 0; ai < assertions.Count; ai++)
+                {
+                    var a = assertions[ai];
+                    if (aliasMap.TryGetValue(a.CapabilityOrDecisionRef.Trim(), out var mappedId))
+                        assertions[ai] = a with { CapabilityOrDecisionRef = mappedId };
+                }
+            }
+        }
 
         return bp with
         {

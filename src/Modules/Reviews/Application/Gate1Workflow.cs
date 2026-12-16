@@ -926,10 +926,86 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         };
     }
 
+    private static bool HasStep3EditChanges(PreparationState before, PreparationEdit edit)
+    {
+        var curText = (before.DesignText ?? "").Replace("\r\n", "\n").Trim();
+        var newText = edit.DesignText is null ? curText : edit.DesignText.Replace("\r\n", "\n").Trim();
+        if (!string.Equals(curText, newText, StringComparison.Ordinal)) return true;
+
+        if (edit.ProposalIds is not null)
+        {
+            var curIds = before.ProposalIds.ToHashSet();
+            var newIds = edit.ProposalIds.ToHashSet();
+            if (!curIds.SetEquals(newIds)) return true;
+        }
+
+        if (edit.Answers is { Count: > 0 })
+        {
+            foreach (var kv in edit.Answers)
+            {
+                var nv = (kv.Value ?? "").Trim();
+                before.Answers.TryGetValue(kv.Key, out var ov);
+                ov = (ov ?? "").Trim();
+                if (!string.Equals(ov, nv, StringComparison.Ordinal)) return true;
+            }
+        }
+
+        if (edit.DocumentNotes is { Count: > 0 })
+        {
+            var docMap = before.Documents.ToDictionary(d => d.Id.ToString(), d => d.HumanSummary ?? "", StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in edit.DocumentNotes)
+            {
+                var nv = (kv.Value ?? "").Trim();
+                docMap.TryGetValue(kv.Key, out var ov);
+                ov = (ov ?? "").Trim();
+                if (!string.Equals(ov, nv, StringComparison.Ordinal)) return true;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(edit.DesignScope) &&
+            !string.Equals(before.DesignScope, edit.DesignScope, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        return false;
+    }
+
     public async Task<(PreparationState State,int TargetStep,string? Notice)> SaveStep3AndAdvanceAsync(Guid p,Guid i,long expected,PreparationEdit edit,CancellationToken ct)
     {
-        // Step 1: Persist engineer edits + posted business answers cleanly on Step 3 & sync spec (0 DGX calls!)
-        var savedState=PrepareStep(p,i,expected,edit with{Step=3});
+        // Step 1: Verify concurrency & persist ONLY when Step 3 actually has unsaved changes (0 redundant RowVersion bumps!)
+        // Multi-user concurrency protection is strictly enforced: any modification by another actor MUST throw StaleVersionException.
+        authorization.Require(actor,WorkspaceAction.AuthorDraft);
+        long effectiveExpected=expected;
+        bool needPersist;
+        PreparationState savedState;
+        using(var s=sessions.Open(actor.Subject))
+        {
+            var c=Case(s,p,i);
+            if(c[1] is not ("Draft" or "ChangesRequested")) throw new StaleVersionException();
+            var currentRv=long.Parse(c[2]!);
+            var currentStep=int.Parse(c[3]!);
+            var beforePrep=preparation.Read(s,p,i);
+            needPersist=HasStep3EditChanges(beforePrep,edit);
+            if(currentRv!=expected)
+            {
+                // Strictly verify whether another actor modified the case -> genuine multi-user conflict MUST throw!
+                var lastAudit=s.Query("SELECT actor_subject_id FROM governance.audit_log WHERE project_id=$1::uuid AND target_id=$2::uuid ORDER BY recorded_at DESC LIMIT 1",p.ToString(),i.ToString());
+                var lastActor=lastAudit.Count>0 ? lastAudit[0][0] : null;
+                var sameActor=string.Equals(lastActor,actor.Subject,StringComparison.Ordinal);
+                var designTextDiff=!string.IsNullOrWhiteSpace(edit.DesignText) &&
+                    !string.Equals(edit.DesignText.Replace("\r\n","\n").Trim(),(beforePrep.DesignText ?? "").Replace("\r\n","\n").Trim(),StringComparison.Ordinal);
+                if(!sameActor || currentStep!=3 || designTextDiff)
+                    throw new StaleVersionException();
+                // Same actor re-submitting Step 3 after an in-page save/Quality Gate without conflicting edits -> sync latest RowVersion cleanly!
+                effectiveExpected=currentRv;
+            }
+            savedState=beforePrep with{Step=currentStep,Next=WizardNext(currentStep,c[1]!),QuestionCatalog=ResolveQuestionCatalog(s,p,i,beforePrep)};
+        }
+
+        if(needPersist)
+        {
+            savedState=PrepareStep(p,i,effectiveExpected,edit with{Step=3});
+            savedState=Preparation(p,i);
+        }
 
         // Step 2: Check unresolved blocking business questions (using remediated blueprint + semantic answer convergence)
         var aiSnap=ReadAiDesignAnalysis(p,i);
@@ -1071,7 +1147,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         3=>"\u6aa2\u8996\u4e26\u7de8\u4fee AI \u8a2d\u8a08\u8207\u6a21\u7d44\u5efa\u8b70\uff0c\u524d\u5f80\u7b2c 4 \u6b65\u78ba\u8a8d",
         _=>state=="EngineerConfirmed"?"\u4e0b\u8f09\u5df2\u78ba\u8a8d\u7684\u958b\u767c\u8a2d\u8a08\u6587\u4ef6\uff0c\u958b\u59cb\u958b\u767c":"\u78ba\u8a8d\u6b64\u7248\u8a2d\u8a08\u8207\u5f85\u78ba\u8a8d\u4e8b\u9805\uff1b\u958b\u767c\u524d\u7121\u9808\u7b49\u5f85\u7368\u7acb\u4eba\u5de5\u5be9\u6838"
     };
-    private static bool IsUncertainAnswer(string value)=>System.Text.RegularExpressions.Regex.IsMatch(value,"不知道|不曉得|不晓得|不清楚|不確定|不确定|尚未決定|尚未决定|尚未確認|尚未确认|未定|待定|待確認|待确认|由\\s*AI\\s*建議|由\\s*AI\\s*建议|讓\\s*AI\\s*決定|让\\s*AI\\s*决定",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    private static bool IsUncertainAnswer(string value)=>!DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus(value).IsBusinessResolved;
     public Guid ConfirmEngineering(Guid p,Guid i,long expected,bool acknowledged,bool acknowledgeReviewRisks=false){
         authorization.Require(actor,WorkspaceAction.AuthorDraft);using var s=sessions.Open(actor.Subject);var c=Mutable(s,p,i,expected);
         if(c[3]!="4")throw new ArgumentException("Open the design confirmation step first.");

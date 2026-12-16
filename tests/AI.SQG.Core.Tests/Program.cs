@@ -4472,6 +4472,213 @@ checks.Add(("Convergence Fix 3: Workflow lifecycle separation, duplicate module 
     Assert(prep.Contains("AiAnalysisCurrent=docsChanged?false:state.AiAnalysisCurrent"), "Answering questions must not invalidate AiAnalysisCurrent when documents are unchanged");
 }));
 
+
+checks.Add(("Full Quality Restore 1: Flowchart substantive nodes (tool/band/angle/record) are never silently dropped from RequiredCapabilities", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("自動化無線測試工具：選擇工具與頻段、設定角度、連線並記錄數據產出報告。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var pngBytes = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+    var imgId = Guid.NewGuid();
+    var imgKey = store.Put(pid.Value, iid, imgId, ".png", pngBytes);
+    var imgDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(pngBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.Design, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        new(pid, imgId, AiInputKind.Image, new("phase1-dev", imgKey), imgDig, "image/png", "NeedsHuman")
+    ]);
+    var callCount = 0;
+    // Stage 1A deliberately drops tool selection, band selection, angle input, and data recording from requiredCapabilities while listing them in flowchart.nodes!
+    var stage1Resp = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "需求理解", conclusion = "含流程圖節點。", severity = "Low", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "無" } },
+        designBlueprint = new {
+            requirementSummary = "自動化無線量測工具",
+            userScenarios = "工程師執行測試",
+            flowchart = new {
+                hasVisualInput = true, visualStatus = "Readable",
+                nodes = new[] { "開始", "選擇測試工具", "選擇測試頻段", "輸入測試角度", "檢查連線", "執行測試", "記錄數據", "結束" },
+                executionSequence = new[] { "選擇測試工具", "選擇測試頻段", "輸入測試角度", "檢查連線", "執行測試", "記錄數據" },
+                decisionBranches = new[] { "連線失敗 -> 重試" },
+                inputsAndOutputs = new[] { "輸入角度、輸出數據報告" },
+                externalInteractions = new[] { "外部量測工具" },
+                missingOrExceptionPaths = new[] { "逾時重試" },
+                recoveryAndLoopPaths = new[] { "重試最多3次" },
+                simplificationOpportunities = Array.Empty<string>(),
+                unclearItems = Array.Empty<string>()
+            },
+            requiredCapabilities = new[] {
+                new { id = "cap_01", name = "檢查連線", sourceEvidence = "流程圖", isCore = true, inputsAndOutputs = "IP -> bool", externalDependency = "設備", errorAndRecoveryBehavior = "重試", acceptanceCriteria = "可檢查連線", hasUnresolvedBusinessRule = false },
+                new { id = "cap_02", name = "執行測試", sourceEvidence = "流程圖", isCore = true, inputsAndOutputs = "Config -> Result", externalDependency = "外部工具", errorAndRecoveryBehavior = "失敗回報", acceptanceCriteria = "可執行測試", hasUnresolvedBusinessRule = false }
+            },
+            suggestedModules = Array.Empty<object>(),
+            clarifyingQuestions = Array.Empty<object>()
+        }
+    });
+    var stage2Resp = System.Text.Json.JsonSerializer.Serialize(new {
+        systemArchitectureAndDataFlow = "分層",
+        nonGoals = Array.Empty<string>(),
+        coreDataModels = new[] { new { entityName = "TestConfig", keyFields = "Tool: String, Band: String, Angles: Int[]", relationships = "無", validationAndConstraints = "非空" } },
+        stateLifecycles = Array.Empty<object>(),
+        sharedInterfaces = Array.Empty<object>(),
+        suggestedModules = new[] {
+            new { name = "WorkflowCoordinator", moduleRole = "Orchestrator", responsibility = "編排", interfaceContract = "Run() -> Result<bool>", sharedInterface = "", dependencies = "無", replaceability = "核心", externalTechnology = "無", coveredCapabilities = new[] { "cap_01", "cap_02" }, splitRationale = "主流程", reuseAssessment = "待查證", classification = "Internal" }
+        },
+        capabilityMappings = Array.Empty<object>(),
+        dtoContracts = Array.Empty<object>(),
+        errorCodeCatalog = Array.Empty<object>(),
+        operationContracts = Array.Empty<object>(),
+        businessInvariants = Array.Empty<object>(),
+        acceptanceAssertions = Array.Empty<object>(),
+        securityPermissionsAndErrors = "無"
+    });
+    var handler = new FuncHttpHandler(_ => {
+        callCount++;
+        var content = callCount == 1 ? stage1Resp : stage2Resp;
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK) {
+            Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content } }), System.Text.Encoding.UTF8, "application/json")
+        };
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, handler);
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var caps = rep.DesignBlueprint!.RequiredCapabilities;
+    // Generic recovery must preserve omitted substantive flowchart nodes (excluding Start/End)!
+    Assert(caps.Length >= 4);
+    Assert(caps.Any(c => $"{c.Name} {c.SourceEvidence}".Contains("記錄數據", StringComparison.Ordinal)));
+    Assert(caps.Any(c => $"{c.Name} {c.SourceEvidence}".Contains("選擇測試工具", StringComparison.Ordinal)));
+    Assert(caps.Any(c => $"{c.Name} {c.SourceEvidence}".Contains("輸入測試角度", StringComparison.Ordinal)));
+    Assert(!caps.Any(c => c.Name == "開始" || c.Name == "結束"));
+}));
+
+checks.Add(("Full Quality Restore 2: StateLifecycle repair merges non-destructively, Remediate recovers shrunk states, and OrphanStateTransition matches exact op method name", async () => { await Task.CompletedTask;
+    var shrunkBp = new AiDesignBlueprint(
+        "自動化測試", "工程師", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
+        "自動化測試流程", "分層架構",
+        [new("TestOrchestrator", "編排與重設", "ManualReset() -> Result<bool>", "無", "核心", "待查證", "Internal") { ModuleRole = "Orchestrator", CoveredCapabilities = ["cap_01"] }],
+        "模組化", "無", [], [], [])
+    {
+        RequiredCapabilities = [new("cap_01", "測試控制", "需求", true, "cfg -> res", "無", "異常鎖定後可手動重設", "可重設", false)],
+        CoreDataModels = [new("TestSession", "Id: Guid, Status: Enum(TestSessionStatus)", "獨立", "Id 唯一")],
+        // Simulate 2026-12-16 bug: StateLifecycle shrunk to only 2 states ['FAULT_LOCKED','IDLE'] while canonical Enum has 7!
+        StateLifecycles = [new("TestSession", ["FAULT_LOCKED", "IDLE"], ["FAULT_LOCKED -> IDLE (ManualReset)"], "異常後手動重設")],
+        EnumContracts = [new("enum_01", "TestSessionStatus", ["IDLE", "CHECKING_CONN", "CONFIGURING", "RUNNING", "COMPLETED", "FAILED", "FAULT_LOCKED"], "需求")],
+        OperationContracts = [new("op_09", "TestOrchestrator", "ManualReset", "Operator", [], "Result<bool>", ["INVALID_STATE"], "SessionId", true, "cap_01", ["cap_01"])],
+        ErrorCodeCatalog = [new("INVALID_STATE", "狀態錯誤", "Validation", false, "請確認狀態", "需求")]
+    };
+    var rem = DesignContractConsistencyValidator.RemediateTechnicalDesign(shrunkBp, "自動化測試");
+    var sm = rem.StateLifecycles.Single(s => s.EntityName == "TestSession");
+    Assert(sm.States.Length == 7 && sm.States.Contains("RUNNING") && sm.States.Contains("FAULT_LOCKED"));
+    var findings = DesignContractConsistencyValidator.Validate(rem);
+    Assert(!findings.Any(f => f.Category == "EnumDefinitionDrift"));
+    Assert(!findings.Any(f => f.Category == "OrphanStateTransition" && f.Description.Contains("ManualReset")));
+
+    // Negative check: genuinely unimplemented trigger MUST still trigger OrphanStateTransition!
+    var orphanBp = rem with { StateLifecycles = [sm with { AllowedTransitions = [..sm.AllowedTransitions, "FAULT_LOCKED -> IDLE (ManualGhostUnlock)"], Transitions = [..sm.Transitions, new("FAULT_LOCKED", "IDLE", "ManualGhostUnlock", "", false)] }] };
+    var orphanFindings = DesignContractConsistencyValidator.Validate(orphanBp);
+    Assert(orphanFindings.Any(f => f.Category == "OrphanStateTransition" && f.Description.Contains("ManualGhostUnlock")));
+}));
+
+checks.Add(("Full Quality Restore 3: QualityGate deterministic-first capability coverage resolves slim-LLM 0/5 contradiction while still blocking genuinely uncovered capabilities", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("開發自動化測試系統：連線檢查與報表匯出。");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var giBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new {
+        schemaVersion = "ai-quality-gate-input/1.0",
+        designScope = "CoreWithMockableExternals",
+        selectedModules = new[] {
+            new { name = "ConnChecker", interfaceContract = "CheckConn() -> Result<bool>", responsibilityAndDependencies = "連線檢查｜角色：DomainService｜相依關係：無｜涵蓋核心功能：cap_01" }
+        },
+        sharedInterfaces = Array.Empty<object>(),
+        requiredCapabilities = new[] {
+            new { Id = "cap_01", Name = "連線檢查", SourceEvidence = "需求1", IsCore = true, InputsAndOutputs = "IP -> bool", ExternalDependency = "無", ErrorAndRecoveryBehavior = "重試", AcceptanceCriteria = "可檢查連線", HasUnresolvedBusinessRule = false },
+            new { Id = "cap_02", Name = "報表匯出", SourceEvidence = "需求2", IsCore = true, InputsAndOutputs = "Data -> Csv", ExternalDependency = "無", ErrorAndRecoveryBehavior = "失敗提示", AcceptanceCriteria = "可匯出報表", HasUnresolvedBusinessRule = false }
+        },
+        operationContracts = new[] {
+            new { id = "op_01", ownerModule = "ConnChecker", name = "CheckConn", actorOrRole = "Operator", parameters = Array.Empty<object>(), returnType = "Result<bool>", errorCodes = new[] { "CONN_ERR" }, idempotencyScope = "Check", isAsync = true, sourceEvidence = "cap_01", capabilityIds = new[] { "cap_01" } }
+        },
+        qaRecords = new[] {
+            new { questionKey = "ai:q_01", questionText = "預設工具為何？", engineerAnswer = "預設使用 Iperf3，實機規格後補" }
+        }
+    });
+    var giId = Guid.NewGuid();
+    var giKey = store.Put(pid.Value, iid, giId, ".json", giBytes);
+    var giDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(giBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        new(pid, giId, AiInputKind.DocumentText, new("phase1-dev", giKey), giDig, "application/json", "ReadSuccess")
+    ]);
+    // Slim LLM omits capabilityCoverageFindings AND omits questionText/engineerAnswer in answerConsistencyFindings!
+    var slimQgResp = System.Text.Json.JsonSerializer.Serialize(new {
+        observations = new[] { new { topic = "品質檢查", conclusion = "已檢核。", severity = "Low", certainty = "Verified", citations = new[] { new { inputId = reqId.ToString("D"), locator = "需求" } }, improvement = "無" } },
+        qualityGate = new {
+            verdict = "PASS",
+            verdictSummary = "測試",
+            blockingReasons = Array.Empty<string>(),
+            moduleOverlaps = Array.Empty<object>(),
+            answerConsistencyFindings = new[] {
+                new { questionKey = "ai:q_01", findingType = "Consistent", severity = "Low", explanation = "邏輯一致。", suggestedResolution = "無" }
+            },
+            specGaps = Array.Empty<object>()
+        }
+    });
+    var handler = new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new { model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = slimQgResp } }));
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, handler);
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    var qg = rep.QualityGate!;
+    // cap_01 HAS adopted module + operation contract -> MUST be Covered (not false 0/2 Missing)!
+    var c1 = qg.CapabilityCoverageFindings.Single(f => f.CapabilityName == "連線檢查");
+    Assert(c1.CoverageStatus == "Covered" && !c1.IsBlocking);
+    // cap_02 HAS NO module and NO operation contract -> MUST stay Missing & IsBlocking!
+    var c2 = qg.CapabilityCoverageFindings.Single(f => f.CapabilityName == "報表匯出");
+    Assert(c2.CoverageStatus == "Missing" && c2.IsBlocking);
+    Assert(qg.Verdict == "NEEDS_REVISION");
+    // Answer consistency hydrated from AllQaByKey -> stays Consistent, NOT falsely flipped to Unresolved!
+    var ac1 = qg.AnswerConsistencyFindings.Single(a => a.QuestionKey == "ai:q_01");
+    Assert(ac1.FindingType == "Consistent" && ac1.EngineerAnswer.Contains("Iperf3"));
+}));
+
+checks.Add(("Full Quality Restore 4: ClassifyBusinessAnswerStatus separates all 4 canonical states accurately", async () => { await Task.CompletedTask;
+    var s1 = DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus("");
+    Assert(s1.Code == "Unanswered" && !s1.IsBusinessResolved);
+    var s2 = DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus("尚未確認");
+    Assert(s2.Code == "Unanswered" && !s2.IsBusinessResolved);
+    var s3 = DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus("每 15 度一個測試點，輸出 CSV 報表");
+    Assert(s3.Code == "Confirmed" && s3.IsBusinessResolved);
+    var s4 = DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus("本版先以模擬模式驗證固定參數，實機規格後補");
+    Assert(s4.Code == "ConfirmedPendingLiveSpec" && s4.IsBusinessResolved);
+    var s5 = DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus("不適用，本版不含帳號權限");
+    Assert(s5.Code == "NotApplicable" && s5.IsBusinessResolved);
+    Assert(AiReadySpecBuilder.IsUncertainText("尚未確認"));
+    Assert(!AiReadySpecBuilder.IsUncertainText("本版先以模擬模式驗證固定參數，實機規格後補"));
+}));
+
+checks.Add(("Full Quality Restore 5: Step 3 UI defaults show Flowchart, Adopted Modules & Shared Interfaces directly, and Host sets strict anti-cache + 303 PRG", async () => { await Task.CompletedTask;
+    var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+    var razor = File.ReadAllText(Path.Combine(repoRoot, "src", "AI.SQG.Host", "Components", "GuidedDesign.razor"));
+    var prog = File.ReadAllText(Path.Combine(repoRoot, "src", "AI.SQG.Host", "Program.cs"));
+    var js = File.ReadAllText(Path.Combine(repoRoot, "src", "AI.SQG.Host", "wwwroot", "js", "ai-wait.js"));
+    var idxFormal = razor.IndexOf("id=\"step3-formal-modules\"", StringComparison.Ordinal);
+    var idxShared = razor.IndexOf("id=\"step3-shared-interfaces\"", StringComparison.Ordinal);
+    var idxDrawer = razor.IndexOf("id=\"advanced-tech-architecture-drawer\"", StringComparison.Ordinal);
+    Assert(razor.Contains("id=\"step3-flowchart-understanding\"", StringComparison.Ordinal));
+    Assert(razor.Contains("id=\"step3-confirmed-decisions\"", StringComparison.Ordinal));
+    Assert(idxFormal > 0 && idxShared > 0 && idxDrawer > 0 && idxFormal < idxDrawer && idxShared < idxDrawer);
+    Assert(prog.Contains("no-store, no-cache, must-revalidate", StringComparison.Ordinal));
+    Assert(prog.Contains("#step3-pending-items", StringComparison.Ordinal));
+    Assert(prog.Contains("c.Response.StatusCode=303", StringComparison.Ordinal));
+    Assert(js.Contains("isWorkAction", StringComparison.Ordinal) && js.Contains("event.persisted", StringComparison.Ordinal));
+}));
+
+
 var failed = 0;
 foreach (var check in checks)
 {

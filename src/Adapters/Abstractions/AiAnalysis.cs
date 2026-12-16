@@ -1000,7 +1000,7 @@ public static class AiReadySpecBuilder
         System.Text.RegularExpressions.RegexOptions.Compiled);
 
     public static bool IsUncertainText(string? s) =>
-        string.IsNullOrWhiteSpace(s) || UncertainAnswerRx.IsMatch(s);
+        !DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus(s).IsBusinessResolved;
 
     public static string[] ExtractCompositeSubItems(AiRequiredCapability cap)
     {
@@ -1531,8 +1531,11 @@ public static class AiReadySpecBuilder
             sb.AppendLine("### 工程師已確認之業務決策（僅列明確確認答案；未確認項目僅列第 13 節，不重複）");
             foreach (var qa in confirmedQas)
             {
-                sb.AppendLine($"- **問題（`{qa.Key}`）**：{qa.QuestionText}");
+                var (ansCode, ansLabel, _) = DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus(qa.Answer);
+                sb.AppendLine($"- **問題（`{qa.Key}`｜狀態：{ansLabel}）**：{qa.QuestionText}");
                 sb.AppendLine($"  - **已確認答案**：{qa.Answer}");
+                if (ansCode == "ConfirmedPendingLiveSpec")
+                    sb.AppendLine("  - **實機規格追蹤**：業務方向已確認；實際硬體／設備指令與通訊細節獨立列管於第 13 節外部整合缺口，開發時不得自行捏造真實指令。");
                 if (!string.IsNullOrWhiteSpace(qa.SourceReference))
                     sb.AppendLine($"  - **業務來源**：{qa.SourceReference}");
             }
@@ -2123,9 +2126,15 @@ public static class AiReadySpecBuilder
         if (modulesMissingOpContracts.Length > 0)
             blockers.Add($"- **[操作契約缺口]** 採納模組 {string.Join("、", modulesMissingOpContracts.Select(x => $"`{x}`"))} 尚缺少結構化 `OperationContract` 定義，禁止自行捏造額外 API 參數或錯誤碼。");
 
-        // 13e. Unverified external integration capabilities
+        // 13e. Unverified external integration capabilities + ConfirmedPendingLiveSpec live-hardware tracking
         foreach (var ue in unverifiedExternals)
             blockers.Add($"- **[外部整合規格缺口]** {ue}（未取得實際 API／通訊規格前，禁止捏造真實設備指令）。");
+        foreach (var qa in confirmedQas)
+        {
+            var (ansCode, _, _) = DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus(qa.Answer);
+            if (ansCode == "ConfirmedPendingLiveSpec")
+                blockers.Add($"- **[外部整合實機規格待補｜`{qa.Key}`]** {qa.QuestionText}（工程師已確認業務方向：「{qa.Answer}」；待取得實機參數／設備指令後再補齊真實整合 Adapter，本版核心開發與模擬測試不受阻擋）。");
+        }
 
         // 13f. Missing structured acceptance assertions
         if (missingAcceptanceItems.Length > 0)

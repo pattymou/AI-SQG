@@ -109,12 +109,31 @@
         var form = event.target;
         if (!form || form.tagName !== 'FORM') return;
         var submitter = event.submitter || null;
-        if (!shouldTriggerWait(form, submitter)) return;
+        var actionAttr = (form.getAttribute('action') || '');
+        var isWorkAction = actionAttr.indexOf('/work-actions/') === 0;
 
         if (submitting) {
             event.preventDefault();
             return;
         }
+
+        if (!shouldTriggerWait(form, submitter)) {
+            if (isWorkAction) {
+                submitting = true;
+                window.setTimeout(function () {
+                    var buttons = document.querySelectorAll('button[type="submit"], button:not([type])');
+                    for (var i = 0; i < buttons.length; i++) {
+                        var btn = buttons[i];
+                        if (!btn.disabled) {
+                            btn.disabled = true;
+                            btn.setAttribute('data-ai-locked', 'true');
+                        }
+                    }
+                }, 0);
+            }
+            return;
+        }
+
         submitting = true;
 
         var customTitle = (submitter && submitter.getAttribute('data-ai-title'))
@@ -175,7 +194,11 @@
         try { document.execCommand('copy'); if (onDone) onDone(); } finally { document.body.removeChild(ta); }
     }
 
-    window.addEventListener('pageshow', function () {
+    window.addEventListener('pageshow', function (event) {
+        if (event && event.persisted) {
+            window.location.reload();
+            return;
+        }
         resetState();
     });
 })();
