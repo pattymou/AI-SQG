@@ -152,10 +152,12 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                         if(existing is not null) {
                             selectedList.Add(existing.ProposalId);
                         } else {
+                            var preAddIds=d.Proposals.Select(x=>x.ProposalId).ToHashSet();
                             var cls=m.Classification=="SharedCandidate"?"SharedCandidate":"Internal";
                             drafts.AddProposal(s,p,i,m.Responsibility,m.InterfaceContract,m.ChangeReason,m.ReusePotential,m.NoSplitRationale,cls);
                             d=drafts.Read(s,p,i);
-                            var added=d.Proposals.Last(x=>string.Equals(x.Responsibility,m.Responsibility,StringComparison.Ordinal));
+                            var added=d.Proposals.FirstOrDefault(x=>!preAddIds.Contains(x.ProposalId))
+                                ?? d.Proposals.Last(x=>string.Equals(x.Responsibility,m.Responsibility,StringComparison.Ordinal));
                             selectedList.Add(added.ProposalId);
                         }
                     }
@@ -211,10 +213,12 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                     if(existing is not null) {
                         normIds.Add(existing.ProposalId);
                     } else {
+                        var preConsIds=d.Proposals.Select(x=>x.ProposalId).ToHashSet();
                         var cls=m.Classification=="SharedCandidate"?"SharedCandidate":"Internal";
                         drafts.AddProposal(s,p,i,m.Responsibility,m.InterfaceContract,m.ChangeReason,m.ReusePotential,m.NoSplitRationale,cls);
                         d=drafts.Read(s,p,i);
-                        var added=d.Proposals.Last(x=>string.Equals(x.Responsibility,m.Responsibility,StringComparison.Ordinal));
+                        var added=d.Proposals.FirstOrDefault(x=>!preConsIds.Contains(x.ProposalId))
+                            ?? d.Proposals.Last(x=>string.Equals(x.Responsibility,m.Responsibility,StringComparison.Ordinal));
                         normIds.Add(added.ProposalId);
                     }
                 }

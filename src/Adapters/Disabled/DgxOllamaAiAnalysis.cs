@@ -907,6 +907,16 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                     if (!exp.Contains("業務方向已確認", StringComparison.Ordinal))
                         exp = $"{exp.TrimEnd('。')}（業務方向已確認，實機指令／硬體規格獨立列管於外部整合缺口，不重複歸類為未決定業務問題。）";
                 }
+                else if (ft == "Unresolved" &&
+                         gateInput.DesignScope == DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals &&
+                         DesignContractConsistencyValidator.IsExternalIntegrationDetailQuestion(
+                             new AiClarifyingQuestion(qKey, qText, exp, qKey) { BlocksConfirmation = true },
+                             gateInput.ContractBlueprint))
+                {
+                    ft = "Consistent";
+                    if (!exp.Contains("外部整合缺口", StringComparison.Ordinal))
+                        exp = $"{exp.TrimEnd('。')}（屬外部設備版本／實機指令規格缺口，已依 CoreWithMockableExternals 範圍獨立列管於外部整合缺口，不阻擋核心模擬開發。）";
+                }
                 var sev = NormalizeSeverity(GetStr(item, "severity"));
                 if (ft is "OffTopic" or "Conflict" && sev is "Informational" or "Low")
                     sev = "High";

@@ -673,7 +673,7 @@
 
                     @if (bp?.Flowchart is { HasVisualInput: true } fc)
                     {
-                        <div class="card mt-12 mb-0">
+                        <div class="card mt-12 mb-0" id="step3-flowchart-understanding">
                             <div class="card-head">
                                 <div>
                                     <span class="step-kicker">DGX Vision 流程圖判讀結果</span>
@@ -912,13 +912,20 @@
 
                     @if (QualityGate is not null && !QualityGate.IsCurrent)
                     {
-                        <div class="banner info mb-14">
-                            <strong>業務回答或設計規格已更新，既有檢查結果將於「下一步」時自動重新核對</strong>
-                            <p class="mb-0">無需重新執行完整 DGX 需求與流程圖分析；確認下方業務問題與開發範圍後，直接點選頁尾「下一步」即可。</p>
+                        <div class="banner info mb-14" id="stale-quality-gate-notice">
+                            <strong>先前版本之品質檢查結果已過期，不代表目前最新設計之阻擋狀態</strong>
+                            <p class="mb-0">無需重新執行完整 DGX 需求與流程圖分析；確認下方業務問題與開發範圍後，直接點選頁尾「下一步」，系統將自動針對最新設計執行開發設計完整性檢查。</p>
                         </div>
+                        @if (qg is not null)
+                        {
+                            <details class="drawer mt-8" id="expired-quality-gate-history">
+                                <summary>查看已過期之歷史檢查紀錄（@QualityGate.Report.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") · 原判定 @qg.Verdict · 僅供稽核參考，非目前有效阻擋）</summary>
+                                <p class="mt-8 mb-0"><small>@qg.VerdictSummary</small></p>
+                            </details>
+                        }
                     }
 
-                    @if (qg is not null)
+                    @if (qgCurrent && qg is not null)
                     {
                         var blockingOverlaps = qg.ModuleOverlaps.Where(o => o.Severity is "High" or "Critical" && o.OverlapType is "Duplicate" or "Overlap" or "BoundaryCrossover" or "CircularDependency").ToArray();
                         var advisoryOverlaps = qg.ModuleOverlaps.Where(o => !blockingOverlaps.Contains(o)).ToArray();
@@ -1207,51 +1214,6 @@
                         </div>
                         </details>
                     }
-                </section>
-            }
-
-            @if (AiReport?.Report.DesignBlueprint?.Flowchart is { } s3Fc && (s3Fc.HasVisualInput || s3Fc.Nodes.Length > 0 || s3Fc.ExecutionSequence.Length > 0))
-            {
-                <section class="card" id="step3-flowchart-understanding">
-                    <div class="card-head">
-                        <div>
-                            <span class="step-kicker">步驟 3 · 完整流程圖理解結果（AI 視覺解析存證 · 狀態：@s3Fc.VisualStatus）</span>
-                            <h2>1. 完整流程圖理解結果</h2>
-                            <p class="m-0">以下直接呈現 AI 由流程圖與附件解析之所有功能節點、條件分支、執行順序與異常回復路徑，供工程師核對原始需求未遺漏。</p>
-                        </div>
-                    </div>
-                    <article class="finding-card info mt-8">
-                        <div class="finding-head">
-                            <h4>流程圖與操作流程解析結果</h4>
-                            <span class="badge info">節點 @s3Fc.Nodes.Length · 步驟 @s3Fc.ExecutionSequence.Length · 分支 @s3Fc.DecisionBranches.Length</span>
-                        </div>
-                        <div class="finding-grid">
-                            @if (s3Fc.Nodes.Length > 0)
-                            {
-                                <p class="m-0"><strong>識別節點：</strong>@string.Join(" → ", s3Fc.Nodes)</p>
-                            }
-                            @if (s3Fc.ExecutionSequence.Length > 0)
-                            {
-                                <p class="m-0"><strong>主要執行順序：</strong>@string.Join(" → ", s3Fc.ExecutionSequence)</p>
-                            }
-                            @if (s3Fc.DecisionBranches.Length > 0)
-                            {
-                                <p class="m-0"><strong>條件判斷與分支：</strong>@string.Join("；", s3Fc.DecisionBranches)</p>
-                            }
-                            @if (s3Fc.RecoveryAndLoopPaths.Length > 0)
-                            {
-                                <p class="m-0"><strong>異常回復與重試回圈：</strong>@string.Join("；", s3Fc.RecoveryAndLoopPaths)</p>
-                            }
-                            @if (s3Fc.ExternalInteractions.Length > 0)
-                            {
-                                <p class="m-0"><strong>外部設備／系統互動：</strong>@string.Join("；", s3Fc.ExternalInteractions)</p>
-                            }
-                            @if (s3Fc.MissingOrExceptionPaths.Length > 0)
-                            {
-                                <span class="finding-loc"><strong>異常／缺漏／待補路徑：</strong>@string.Join("；", s3Fc.MissingOrExceptionPaths)</span>
-                            }
-                        </div>
-                    </article>
                 </section>
             }
 
@@ -1578,7 +1540,8 @@
                     }).ToArray();
                     var s3PendingQTexts = s3PendingAiQs.Select(q => q.Question).ToHashSet(StringComparer.Ordinal);
                     var s3OtherPending = State.PendingItems
-                        .Where(p => !s3PendingQTexts.Any(qt => p.StartsWith(qt, StringComparison.Ordinal)))
+                        .Where(p => !s3PendingQTexts.Any(qt => p.StartsWith(qt, StringComparison.Ordinal))
+                            && !s3ConfirmedAnswers.Any(ca => DesignContractConsistencyValidator.IsSemanticallyOverlapping(p, null, $"{ca.Item2} {ca.Value}", ca.Key)))
                         .Distinct(StringComparer.Ordinal)
                         .ToArray();
                     var s3TotalPending = s3PendingAiQs.Length + s3OtherPending.Length;
@@ -1623,25 +1586,38 @@
                         @foreach (var q in s3PendingAiQs)
                         {
                             State.Answers.TryGetValue("ai:" + q.Id, out var prevAns);
+                            var blocksThisScope = DesignContractConsistencyValidator.BlocksStepAdvanceForScope(q, State.DesignScope, s3bp);
+                            var isExtDetailQ = DesignContractConsistencyValidator.IsExternalIntegrationDetailQuestion(q, s3bp);
+                            var badgeText = blocksThisScope
+                                ? "核心必要決策（確認前阻擋下一步）"
+                                : (isExtDetailQ ? "外部實機規格待補（不阻擋核心模擬開發）" : "選填業務確認（不阻擋下一步）");
+                            var impactNote = blocksThisScope
+                                ? "屬本版核心功能必要決策，確認方向前將阻擋進入步驟 4"
+                                : (isExtDetailQ
+                                    ? "屬外部設備版本／實機指令規格細節，已依核心模擬開發範圍獨立列管於外部整合缺口，留待後續決定不阻擋進入步驟 4"
+                                    : "屬選填業務對齊項，不阻擋進入步驟 4");
+                            var isSavedDeferred = !string.IsNullOrWhiteSpace(prevAns) && !blocksThisScope && !DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus(prevAns).IsBusinessResolved;
                             <div class="ai-question-card">
                                 <div class="flex-between mb-4">
                                     <span class="field-label">@q.Question</span>
-                                    <span class="badge @(q.BlocksConfirmation ? "amber" : "info")">@(q.BlocksConfirmation ? "封存前必須確認" : "選填業務確認")</span>
+                                    <span class="badge @(blocksThisScope ? "amber" : "info")">@badgeText</span>
                                 </div>
                                 <div class="ai-question-meta">
-                                    <span><strong>對功能的影響：</strong>@q.WhyNeeded（@(q.BlocksConfirmation ? "屬必要業務決策，確認前不可正式封存" : "屬選填業務對齊項")）</span>
+                                    <span><strong>對功能的影響：</strong>@q.WhyNeeded（@impactNote）</span>
                                     @if (!string.IsNullOrWhiteSpace(q.AiSuggestedOption))
                                     {
                                         <span><strong>AI 參考建議（非已定案）：</strong>@q.AiSuggestedOption</span>
                                     }
                                     @{
                                         var (_, prevStatusLabel, _) = DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus(prevAns);
+                                        var shownStatus = isSavedDeferred ? "已留待後續決定（獨立列管於外部整合缺口，不阻擋下一步）" : prevStatusLabel;
                                     }
-                                    <span><strong>答題狀態：</strong><span class="badge @(string.IsNullOrWhiteSpace(prevAns) ? "amber" : "info")">@prevStatusLabel</span>@if (!string.IsNullOrWhiteSpace(prevAns)) { <span>（@prevAns）</span> }</span>
+                                    <span><strong>答題狀態：</strong><span class="badge @(blocksThisScope && string.IsNullOrWhiteSpace(prevAns) ? "amber" : "info")">@shownStatus</span>@if (!string.IsNullOrWhiteSpace(prevAns) && !isSavedDeferred) { <span>（@prevAns）</span> }</span>
                                 </div>
                                 <div class="mt-8 mb-8">
                                     @foreach (var opt in q.Options)
                                     {
+                                        if (string.Equals(opt.Trim(), "尚未確認", StringComparison.Ordinal)) { continue; }
                                         <label class="check-row plain-check">
                                             <input type="radio" name="choice.ai:@q.Id" value="@opt" disabled="@(!Mutable)" />
                                             <span>@opt</span>
@@ -1655,8 +1631,10 @@
                                         </label>
                                     }
                                     <label class="check-row plain-check">
-                                        <input type="radio" name="choice.ai:@q.Id" value="尚未確認" disabled="@(!Mutable)" />
-                                        <span>尚未確認（留待後續決定，不視為已定案）</span>
+                                        <input type="radio" name="choice.ai:@q.Id" value="尚未確認" checked="@(isSavedDeferred)" disabled="@(!Mutable)" />
+                                        <span>@(blocksThisScope
+                                            ? "尚未確認（此為本版核心必要決策，留待後續將阻擋進入步驟 4）"
+                                            : "尚未確認（留待後續決定，獨立列管於外部整合缺口，不阻擋進入步驟 4）")</span>
                                     </label>
                                 </div>
                                 <textarea name="answer.ai:@q.Id" rows="2" disabled="@(!Mutable)" placeholder="其他答案或補充說明（選填；填寫後儲存即生效並寫入規格書）"></textarea>

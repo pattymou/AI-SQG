@@ -2992,8 +2992,8 @@ public static class DesignContractConsistencyValidator
         if (PhysicalHardwareEndpointRx.IsMatch(s)) return true;
         // Phrases like "DUT 的 WIFI", "Control PC 有線網卡", "STA PC網卡", "STA PC 端"
         if (Regex.IsMatch(s, @"(?i)^(?:DUT|STA|LAN|Control|Test)\s*(?:PC|WIFI|Wi-?Fi|LAN|設備|端|網卡|主機)(?:\s*(?:網卡|端|設備|主機))?$")) return true;
-        // Generic network/OS transport protocols & physical NIC/bridge/router hardware model codes (not standalone business tools)
-        if (Regex.IsMatch(s, @"(?i)^(?:遠程桌面|遠端桌面|RDP|SSH|Telnet|Serial|COM\s*Port|COM埠|USB|NIC|網卡|有線網卡|無線網卡|Bridge\s*Mode)$")) return true;
+        // Generic network/OS transport protocols & physical hardware/NIC/bridge/turntable/instrument nouns (not standalone software tools)
+        if (Regex.IsMatch(s, @"(?i)^(?:遠程桌面|遠端桌面|RDP|SSH|Telnet|Serial|COM\s*Port|COM埠|COM口|USB|NIC|網卡|有線網卡|無線網卡|Bridge\s*Mode|轉檯|轉檯設備|轉檯硬體|轉台|轉台設備|轉盤|轉盤設備|硬體設備|量測設備|測試設備)$")) return true;
         // Hardware model numbers (e.g. "ASUS RT-BE96U", "AX88U", "Model XX-1234")
         if (Regex.IsMatch(s, @"\b[A-Z]{2,5}-[A-Z0-9]{2,}\b")) return true;
         // Pure direction / traffic / access mode enum values (already modeled as Enum parameters, not separate software tools)
@@ -3016,7 +3016,7 @@ public static class DesignContractConsistencyValidator
     public static bool MatchesExternalToolSubItem(string haystack, string subItem)
     {
         if (string.IsNullOrWhiteSpace(haystack) || string.IsNullOrWhiteSpace(subItem)) return false;
-        var s = Regex.Replace(subItem.Trim(), @"(?i)\s+(?:Server|Client|Tool|Service|API|Agent|Daemon|Engine)$", "").Trim();
+        var s = Regex.Replace(subItem.Trim(), @"(?i)(?:\s+(?:Server|Client|Tool|Service|API|Agent|Daemon|Engine)|(?:工具|軟體|軟件|系統|伺服器|服務|程式))$", "").Trim();
         if (string.IsNullOrWhiteSpace(s)) s = subItem.Trim();
         if (haystack.Contains(s, StringComparison.OrdinalIgnoreCase)) return true;
         // Brand-prefix / version normalization (generic: IxChariot <-> Chariot, Iperf3 <-> Iperf, etc.)
@@ -3093,6 +3093,10 @@ public static class DesignContractConsistencyValidator
             tokens.Add("__INTENT_FAILURE_POLICY__");
         if (Regex.IsMatch(norm, @"(?i)(?:實機|硬體|設備規格|通訊協定|指令格式|待實機|規格後補|模擬模式)"))
             tokens.Add("__INTENT_EXTERNAL_SPEC__");
+        if (Regex.IsMatch(norm, @"(?i)(?:測試邏輯|差異處理|邏輯不同|邏輯差異|實現方式|實作方式|運作方式|流量方向|雙向|單向|\bTRX\b)"))
+            tokens.Add("__INTENT_MODE_LOGIC__");
+        if (Regex.IsMatch(norm, @"(?i)(?:版本選擇|版本差異|支援版本|version\s*select|version\s*diff)"))
+            tokens.Add("__INTENT_VERSION_SELECT__");
 
         // Strip boilerplate prompt phrases before extracting meaningful Chinese 2-char bigrams
         var cleanedZh = Regex.Replace(norm,
@@ -3167,6 +3171,61 @@ public static class DesignContractConsistencyValidator
         if (PureUncertainAnswerRx.IsMatch(trimmed))
             return ("Unanswered", "未回答／尚未確認", false);
         return ("Confirmed", "已確認", true);
+    }
+
+    private static readonly Regex ExternalIntegrationDetailQuestionRx = new(
+        @"(?i)(?:版本差異|版本選擇.*差異|版本.*具體差異|API\s*版本|SDK\s*版本|驅動版本|韌體版本|firmware|driver\s*version|\b\d+\.\d+/\d+\.\d+|指令集|通訊協定|通訊協議|具體指令|指令格式|CLI\s*參數|命令列參數|實機參數|實機規格|實機指令|硬體規格|硬體協定|COM\s*埠.*指令|COM口.*指令|API\s*端點|API\s*規格|API\s*格式|介面細節|測試邏輯.*具體差異|具體實現方式|具體實作方式|模擬具體參數|Bridge\s*Mode\s*具體|SSH\s*金鑰)",
+        RegexOptions.Compiled);
+
+    private static readonly Regex CoreBlockingBusinessRuleRx = new(
+        @"(?i)(?:核准權限|審核流程|覆核層級|資料保留年限|法規合規|計費規則|定價|退款政策|必備欄位|核心流程順序|是否允許跳過|異常中止策略)",
+        RegexOptions.Compiled);
+
+    /// <summary>
+    /// Determines generically whether a clarifying question concerns external device/tool version differences,
+    /// live API/SDK/CLI protocols, or hardware-specific implementation details that can be deferred behind
+    /// an abstract port/mock during CoreWithMockableExternals development without blocking core implementation.
+    /// </summary>
+    public static bool IsExternalIntegrationDetailQuestion(AiClarifyingQuestion q, AiDesignBlueprint? bp = null)
+    {
+        var combined = $"{q.Question} {q.WhyNeeded} {q.SourceReference}";
+        if (CoreBlockingBusinessRuleRx.IsMatch(q.Question ?? ""))
+            return false;
+        if (ExternalIntegrationDetailQuestionRx.IsMatch(combined))
+            return true;
+        if (bp is not null && bp.SharedInterfaces.Length > 0)
+        {
+            var srcNorm = (q.SourceReference ?? "").Trim();
+            foreach (var si in bp.SharedInterfaces)
+            {
+                if (!string.IsNullOrWhiteSpace(srcNorm) &&
+                    !string.IsNullOrWhiteSpace(si.InterfaceName) &&
+                    srcNorm.Contains(si.InterfaceName, StringComparison.OrdinalIgnoreCase) &&
+                    si.UnverifiedCapabilities.Length > 0)
+                    return true;
+                if (si.UnverifiedCapabilities.Any(u =>
+                    !string.IsNullOrWhiteSpace(u) &&
+                    IsSemanticallyOverlapping(q.Question ?? "", q.SourceReference, u, si.InterfaceName)))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Evaluates whether an unanswered/deferred clarifying question MUST block advancing from Step 3 to Step 4
+    /// (or Step 4 sealing) under the confirmed DesignScope.
+    /// Under CoreWithMockableExternals, external device version/CLI/API/protocol details are tracked independently
+    /// as external integration gaps rather than blocking core mockable development.
+    /// </summary>
+    public static bool BlocksStepAdvanceForScope(AiClarifyingQuestion q, string? designScope, AiDesignBlueprint? bp = null)
+    {
+        if (!q.BlocksConfirmation) return false;
+        var normScope = DesignMaturityGateEvaluator.NormalizeScope(designScope);
+        if (normScope == DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals &&
+            IsExternalIntegrationDetailQuestion(q, bp))
+            return false;
+        return true;
     }
 
     public static bool IsPureTechnicalQuestionForNonCoder(string questionText, string? whyNeeded = null)
@@ -3350,11 +3409,13 @@ public static class DesignContractConsistencyValidator
         var hasControlStepInSource = bp.RequiredCapabilities.Any(c =>
             Regex.IsMatch($"{c.Name} {c.SourceEvidence} {c.InputsAndOutputs}", @"(?:轉好角度|旋轉角度|角度控制|切換角度|定位移動|轉盤控制|rotate\s*angle|set\s*angle)", RegexOptions.IgnoreCase))
             || bp.Flowchart.Nodes.Any(n => Regex.IsMatch(n, @"(?:角度|轉盤|旋轉)", RegexOptions.IgnoreCase));
-        var hasControlOp = ops.Any(o => Regex.IsMatch(o.Name, @"(?:Angle|Rotate|Position|Turntable|MoveStage|SetDegree)", RegexOptions.IgnoreCase));
+        var hasControlOp = ops.Any(o =>
+            !Regex.IsMatch(o.Name, @"^(?:Connect|Reconnect|Disconnect|Open|Close|Ping|Init)", RegexOptions.IgnoreCase) &&
+            Regex.IsMatch(o.Name, @"(?:Angle|Rotate|Position|MoveStage|SetDegree|Home|Actuate)", RegexOptions.IgnoreCase));
         if (hasControlStepInSource && !hasControlOp)
         {
             var targetCap = bp.RequiredCapabilities.FirstOrDefault(c =>
-                Regex.IsMatch($"{c.Name} {c.SourceEvidence}", @"(?:角度|旋轉|RSSI|掃描)", RegexOptions.IgnoreCase));
+                Regex.IsMatch($"{c.Name} {c.SourceEvidence}", @"(?:角度|旋轉|轉檯|轉台|轉盤|RSSI|掃描)", RegexOptions.IgnoreCase));
             var hwMod = mods.FirstOrDefault(m => m.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) &&
                 Regex.IsMatch($"{m.Name} {m.Responsibility} {m.SharedInterface}", @"(?:Dut|Hardware|Device|Control|Turntable|Position)", RegexOptions.IgnoreCase))
                 ?? mods.FirstOrDefault(m => m.ModuleRole.Equals("Orchestrator", StringComparison.OrdinalIgnoreCase));
@@ -3400,18 +3461,20 @@ public static class DesignContractConsistencyValidator
                     true,
                     targetCap.SourceEvidence,
                     [targetCap.Id]));
-                // Also record external device control protocol honestly as unverified external spec (NEVER fabricate raw serial/COM commands!)
+                // Sync SetTestAngle into the implementing SharedInterface.ContractOperations AND record unverified live protocol honestly!
                 for (var siIdx = 0; siIdx < sharedIfs.Count; siIdx++)
                 {
                     if (sharedIfs[siIdx].ConcreteAdapters.Any(a => a.Equals(hwMod.Name, StringComparison.OrdinalIgnoreCase)))
                     {
+                        var curOpsText = sharedIfs[siIdx].ContractOperations ?? "";
+                        const string ctrlSig = "SetTestAngle(sessionId: Guid, targetAngle: Int32, waitSeconds: Int32) -> Result<AngleControlResult>";
+                        if (!curOpsText.Contains("SetTestAngle", StringComparison.OrdinalIgnoreCase))
+                            curOpsText = string.IsNullOrWhiteSpace(curOpsText) ? ctrlSig : $"{curOpsText.TrimEnd('；', ';')}；{ctrlSig}";
                         var unv = sharedIfs[siIdx].UnverifiedCapabilities.ToList();
                         const string protoGap = "角度／轉盤控制硬體的實際通訊協定、指令格式與歸零校準規則（待提供設備規格書）";
-                        if (!unv.Any(u => u.Contains("角度") || u.Contains("轉盤")))
-                        {
+                        if (!unv.Any(u => u.Contains("角度") || u.Contains("轉盤") || u.Contains("轉檯")))
                             unv.Add(protoGap);
-                            sharedIfs[siIdx] = sharedIfs[siIdx] with { UnverifiedCapabilities = unv.ToArray() };
-                        }
+                        sharedIfs[siIdx] = sharedIfs[siIdx] with { ContractOperations = curOpsText, UnverifiedCapabilities = unv.ToArray() };
                         break;
                     }
                 }
@@ -4039,6 +4102,126 @@ public static class DesignContractConsistencyValidator
         var rebuiltTests = assertions.Select(a =>
             $"{a.Id}（{a.CapabilityOrDecisionRef}）：Given {a.Given} When {a.When} Then {a.Then}" +
             (string.IsNullOrWhiteSpace(a.ExpectedErrorCode) ? "" : $"（預期錯誤碼：{a.ExpectedErrorCode}）")).ToArray();
+
+        // -----------------------------------------------------------------
+        // 6a. Generic result retrieval/export contract & result dimension completeness:
+        //     (1) If a DataProcessing/Recorder module declares Export/GetResult/GenerateReport in
+        //         InterfaceContract and has a Record/Save op but no Export/Get op, synthesize ExportResults
+        //         and sync into its SharedInterface.
+        //     (2) If EnumContracts defines Band/Mode enums, ensure primary *Result/*Record model & DTO
+        //         carry those identifying fields alongside Point & Angle.
+        //     (3) Ensure ErrorCodeCatalog Meaning is never a bare copy of Code.
+        // -----------------------------------------------------------------
+        var recorderMod = mods.FirstOrDefault(m =>
+            (m.ModuleRole.Equals("DataProcessing", StringComparison.OrdinalIgnoreCase) ||
+             Regex.IsMatch(m.Name, @"(?:Recorder|Reporter|Exporter)", RegexOptions.IgnoreCase)) &&
+            Regex.IsMatch($"{m.InterfaceContract} {m.Responsibility}", @"(?:Export|GetResult|GenerateReport|匯出|輸出|報告|取得)", RegexOptions.IgnoreCase));
+        if (recorderMod is not null)
+        {
+            var hasSaveOp = ops.Any(o => o.OwnerModule.Equals(recorderMod.Name, StringComparison.OrdinalIgnoreCase) &&
+                Regex.IsMatch(o.Name, @"(?:Record|Save|Append|Write)", RegexOptions.IgnoreCase));
+            var hasExportOp = ops.Any(o => o.OwnerModule.Equals(recorderMod.Name, StringComparison.OrdinalIgnoreCase) &&
+                Regex.IsMatch(o.Name, @"(?:Export|GetResult|Query|GenerateReport|Load)", RegexOptions.IgnoreCase));
+            if (hasSaveOp && !hasExportOp)
+            {
+                var saveOp = ops.First(o => o.OwnerModule.Equals(recorderMod.Name, StringComparison.OrdinalIgnoreCase));
+                if (!errs.Any(e => e.Code.Equals("EXPORT_RESULT_FAIL", StringComparison.OrdinalIgnoreCase)))
+                {
+                    errs.Add(new AiErrorCodeSpec(
+                        "EXPORT_RESULT_FAIL",
+                        "測試結果讀取或匯出失敗（如無可匯出紀錄或輸出目標不可寫入）",
+                        "System",
+                        false,
+                        "保留記憶體中已蒐集之紀錄並提示操作者檢查輸出設定後重試匯出",
+                        "AI 內部技術設計補齊（對齊模組介面之結果取得與匯出契約）"));
+                }
+                var expOpId = $"op_{ops.Count + 1:D2}";
+                ops.Add(new AiOperationContract(
+                    expOpId,
+                    recorderMod.Name,
+                    "ExportResults",
+                    saveOp.ActorOrRole,
+                    [new AiParameterSpec("sessionId", "Guid", true)],
+                    "Result<String>",
+                    ["EXPORT_RESULT_FAIL"],
+                    "SessionId",
+                    false,
+                    saveOp.SourceEvidence,
+                    saveOp.CapabilityIds));
+                for (var siIdx = 0; siIdx < sharedIfs.Count; siIdx++)
+                {
+                    if (sharedIfs[siIdx].ConcreteAdapters.Any(a => a.Equals(recorderMod.Name, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        var curOpsText = sharedIfs[siIdx].ContractOperations ?? "";
+                        const string expSig = "ExportResults(sessionId: Guid) -> Result<String>";
+                        if (!curOpsText.Contains("ExportResults", StringComparison.OrdinalIgnoreCase))
+                            curOpsText = string.IsNullOrWhiteSpace(curOpsText) ? expSig : $"{curOpsText.TrimEnd('；', ';')}；{expSig}";
+                        sharedIfs[siIdx] = sharedIfs[siIdx] with { ContractOperations = curOpsText };
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Enrich primary *Result/*Record data models & DTOs with canonical Band & Mode/Direction enum dimensions when defined in EnumContracts
+        var bandEnum = enums.FirstOrDefault(e => Regex.IsMatch(e.Name, @"(?:FrequencyBand|Band)$", RegexOptions.IgnoreCase));
+        var modeEnum = enums.FirstOrDefault(e => Regex.IsMatch(e.Name, @"(?:TrafficMode|TestDirection|TestMode)$", RegexOptions.IgnoreCase));
+        if (bandEnum is not null || modeEnum is not null)
+        {
+            for (var mi = 0; mi < models.Count; mi++)
+            {
+                var dm = models[mi];
+                if (!Regex.IsMatch(dm.EntityName, @"(?:Result|Record|Measurement|Sample)$", RegexOptions.IgnoreCase)) continue;
+                var kf = dm.KeyFields ?? "";
+                var changed = false;
+                if (bandEnum is not null && !Regex.IsMatch(kf, @"\b(?:Band|FrequencyBand)\b", RegexOptions.IgnoreCase))
+                {
+                    kf = $"{kf.TrimEnd(',', '，', ' ')}, Band: Enum({bandEnum.Name})";
+                    changed = true;
+                }
+                if (modeEnum is not null && !Regex.IsMatch(kf, @"\b(?:Mode|TrafficMode|Direction|TestDirection)\b", RegexOptions.IgnoreCase))
+                {
+                    kf = $"{kf.TrimEnd(',', '，', ' ')}, Mode: Enum({modeEnum.Name})";
+                    changed = true;
+                }
+                if (changed) models[mi] = dm with { KeyFields = kf };
+            }
+            for (var di = 0; di < dtos.Count; di++)
+            {
+                var dto = dtos[di];
+                if (!Regex.IsMatch(dto.Name, @"(?:Result|Record|Measurement)Dto$", RegexOptions.IgnoreCase)) continue;
+                var fl = dto.Fields.ToList();
+                var changed = false;
+                if (bandEnum is not null && !fl.Any(f => Regex.IsMatch(f.Name, @"(?:Band|FrequencyBand)", RegexOptions.IgnoreCase)))
+                {
+                    fl.Add(new AiFieldSpec("Band", $"Enum({bandEnum.Name})", true, "測試頻段識別"));
+                    changed = true;
+                }
+                if (modeEnum is not null && !fl.Any(f => Regex.IsMatch(f.Name, @"(?:Mode|TrafficMode|Direction|TestDirection)", RegexOptions.IgnoreCase)))
+                {
+                    fl.Add(new AiFieldSpec("Mode", $"Enum({modeEnum.Name})", true, "測試模式／流量方向識別"));
+                    changed = true;
+                }
+                if (changed) dtos[di] = dto with { Fields = fl.ToArray() };
+            }
+        }
+
+        // Normalize circular ErrorCodeCatalog entries (where Meaning merely repeats Code)
+        for (var ei = 0; ei < errs.Count; ei++)
+        {
+            var e = errs[ei];
+            if (string.IsNullOrWhiteSpace(e.Meaning) || e.Meaning.Trim().Equals(e.Code.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                var cat = Regex.IsMatch(e.Category ?? "", @"^\d+$") ? "Conflict" : (string.IsNullOrWhiteSpace(e.Category) ? "System" : e.Category);
+                errs[ei] = e with
+                {
+                    Category = cat,
+                    Meaning = e.Code.Equals("IDEMPOTENCY_KEY_COLLISION", StringComparison.OrdinalIgnoreCase)
+                        ? "重複提交相同冪等鍵但請求參數或狀態不一致，拒絕重複執行以防重覆觸發外部設備"
+                        : $"操作執行觸發錯誤碼 {e.Code}，須中止當前步驟並回傳結構化錯誤"
+                };
+            }
+        }
 
         // -----------------------------------------------------------------
         // 6b. Deterministically prune redundant duplicate OperationContracts

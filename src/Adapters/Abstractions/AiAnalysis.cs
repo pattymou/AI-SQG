@@ -1217,6 +1217,7 @@ public static class AiReadySpecBuilder
             // Strictly distinguish "已有負責模組" vs "設計規格已完整" — NEVER mark a capability complete when operation contracts or related technical contracts have blocking gaps!
             var hasExplicitOpContract = capOpIds.Length > 0;
             var mappingMarkedMissing = capMapById.TryGetValue(cap.Id, out var cm2)
+                && !hasExplicitOpContract
                 && !string.Equals(cm2.CoverageStatus, "Covered", StringComparison.OrdinalIgnoreCase);
             var capTechContractGaps = liveBlockingTechFindings
                 .Where(f => f.Category is not "MissingDecisionClauseAssertion" &&
@@ -2095,11 +2096,16 @@ public static class AiReadySpecBuilder
             var qKey = "ai:" + uq.Id;
             emittedQKeys.Add(qKey);
             emittedQTexts.Add(uq.Question.Trim());
-            var tag = uq.BlocksConfirmation ? "關鍵業務決策未定／阻擋" : "待確認業務項目";
+            var blocksScope = DesignContractConsistencyValidator.BlocksStepAdvanceForScope(uq, normScope, bp);
+            var isExtDetail = DesignContractConsistencyValidator.IsExternalIntegrationDetailQuestion(uq, bp);
+            var tag = blocksScope
+                ? "關鍵業務決策未定／阻擋"
+                : (isExtDetail ? "外部整合實機規格待補／延後確認" : "待確認業務項目");
             var curStatus = uncertainByKey.TryGetValue(qKey, out var ua) ? $"目前狀態：{ua.Answer}" : "目前狀態：尚未回答";
+            var scopeNote = !blocksScope && isExtDetail ? "｜已依本版核心模擬開發範圍獨立列管，不阻擋核心模擬實作，實機整合前須補齊" : "";
             var sug = string.IsNullOrWhiteSpace(uq.AiSuggestedOption) ? "" : $"｜AI 參考建議：{uq.AiSuggestedOption}（非已定案）";
             var src = string.IsNullOrWhiteSpace(uq.SourceReference) ? "" : $"｜來源：{uq.SourceReference}";
-            blockers.Add($"- **[{tag}｜`{qKey}`]** {uq.Question}（{curStatus}{sug}{src}）");
+            blockers.Add($"- **[{tag}｜`{qKey}`]** {uq.Question}（{curStatus}{scopeNote}{sug}{src}）");
         }
         // Any remaining uncertain answers whose key wasn't in openQs
         foreach (var ua in uncertainQas)

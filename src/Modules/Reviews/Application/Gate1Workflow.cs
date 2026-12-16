@@ -919,8 +919,79 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             }
         }
 
+        // Self-heal stale ProposalIds against current AiReport.DesignBlueprint (prevents historical module/port drift without re-running DGX!)
+        Guid[]? reconciledPropIds=edit.ProposalIds;
+        if(remediatedBp.SuggestedModules.Length>0 && (edit.ProposalIds is null || edit.ProposalIds.SequenceEqual(prevPrep.ProposalIds)))
+        {
+            var curPropIds=edit.ProposalIds ?? prevPrep.ProposalIds;
+            var expectedSeeds=remediatedBp.SuggestedModules.Select(m=>new ProposedModuleInput(
+                m.Name,
+                m.InterfaceContract,
+                FormatModuleResponsibilityMetadata(m.Responsibility,m.Dependencies,m.ModuleRole,m.SharedInterface,m.Replaceability,m.CoveredCapabilities),
+                m.ReuseAssessment,
+                m.SplitRationale,
+                m.Classification)).ToArray();
+            var seedByName=expectedSeeds.ToDictionary(x=>x.Responsibility,StringComparer.OrdinalIgnoreCase);
+            var dispById=prevPrep.ModuleDispositions.ToDictionary(x=>x.ProposalId);
+            var bpDepBlob=string.Join(" ",expectedSeeds.Select(x=>$"{x.InterfaceContract} {x.ChangeReason}"));
+            var hasDrift=false;
+            var syncedIds=new List<Guid>();
+            var seenNames=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var latestDraft=rawDraft;
+
+            foreach(var pidCur in curPropIds)
+            {
+                var mp=latestDraft.Proposals.FirstOrDefault(x=>x.ProposalId==pidCur);
+                if(mp is null) continue;
+                if(seedByName.TryGetValue(mp.Responsibility,out var latestSeed))
+                {
+                    if(!string.Equals(mp.InterfaceContract,latestSeed.InterfaceContract,StringComparison.Ordinal)
+                        || !string.Equals(mp.ChangeReason,latestSeed.ChangeReason,StringComparison.Ordinal))
+                    {
+                        hasDrift=true;
+                        var matchProp=latestDraft.Proposals.FirstOrDefault(x=>
+                            string.Equals(x.Responsibility,latestSeed.Responsibility,StringComparison.Ordinal)
+                            && string.Equals(x.InterfaceContract,latestSeed.InterfaceContract,StringComparison.Ordinal)
+                            && string.Equals(x.ChangeReason,latestSeed.ChangeReason,StringComparison.Ordinal));
+                        if(matchProp is null)
+                        {
+                            var beforeIds=latestDraft.Proposals.Select(x=>x.ProposalId).ToHashSet();
+                            var cls=latestSeed.Classification=="SharedCandidate"?"SharedCandidate":"Internal";
+                            design.AddProposal(s,p,i,latestSeed.Responsibility,latestSeed.InterfaceContract,latestSeed.ChangeReason,latestSeed.ReusePotential,latestSeed.NoSplitRationale,cls);
+                            latestDraft=design.Read(s,p,i);
+                            matchProp=latestDraft.Proposals.FirstOrDefault(x=>!beforeIds.Contains(x.ProposalId))
+                                ?? latestDraft.Proposals.Last(x=>string.Equals(x.Responsibility,latestSeed.Responsibility,StringComparison.Ordinal));
+                        }
+                        if(seenNames.Add(matchProp.Responsibility)) syncedIds.Add(matchProp.ProposalId);
+                    }
+                    else
+                    {
+                        if(seenNames.Add(mp.Responsibility)) syncedIds.Add(mp.ProposalId);
+                    }
+                }
+                else
+                {
+                    // Drop ONLY stale auto-rescued DependencyRequired modules whose interface is NO LONGER referenced by latest blueprint!
+                    var isStaleRescued=dispById.TryGetValue(pidCur,out var md) && string.Equals(md.Action,"DependencyRequired",StringComparison.Ordinal);
+                    if(isStaleRescued)
+                    {
+                        var sharedIfMatch=System.Text.RegularExpressions.Regex.Match($"{mp.InterfaceContract} {mp.ChangeReason}",@"共用介面：\s*(I[A-Z][A-Za-z0-9_]{2,})");
+                        var stillUsed=bpDepBlob.Contains(mp.Responsibility,StringComparison.OrdinalIgnoreCase)
+                            || (sharedIfMatch.Success && bpDepBlob.Contains(sharedIfMatch.Groups[1].Value,StringComparison.OrdinalIgnoreCase));
+                        if(!stillUsed) { hasDrift=true; continue; }
+                    }
+                    if(seenNames.Add(mp.Responsibility)) syncedIds.Add(mp.ProposalId);
+                }
+            }
+            if(hasDrift && syncedIds.Count>0)
+            {
+                reconciledPropIds=syncedIds.ToArray();
+            }
+        }
+
         return edit with{
             DesignText=syncedText,
+            ProposalIds=reconciledPropIds,
             QuestionCatalogUpdates=qUpdates,
             ActiveAiQuestionIdsUpdate=activeQIds.ToArray()
         };
@@ -1001,6 +1072,27 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             savedState=beforePrep with{Step=currentStep,Next=WizardNext(currentStep,c[1]!),QuestionCatalog=ResolveQuestionCatalog(s,p,i,beforePrep)};
         }
 
+        // Also check if existing ProposalIds drifted from current AiReport (e.g. stale pre-fix proposal UUIDs) -> self-heal once cleanly!
+        if(!needPersist)
+        {
+            var curAiCheck=ReadAiDesignAnalysis(p,i);
+            if(curAiCheck is {IsCurrent:true, Report.DesignBlueprint.SuggestedModules.Length: > 0})
+            {
+                var curDraftCheck=Read(p,i).Draft;
+                var curSeedMap=curAiCheck.Report.DesignBlueprint!.SuggestedModules.ToDictionary(m=>m.Name,StringComparer.OrdinalIgnoreCase);
+                var dispCheck=savedState.ModuleDispositions.ToDictionary(x=>x.ProposalId);
+                foreach(var pidChk in savedState.ProposalIds)
+                {
+                    var mp=curDraftCheck.Proposals.FirstOrDefault(x=>x.ProposalId==pidChk);
+                    if(mp is null) continue;
+                    if(curSeedMap.TryGetValue(mp.Responsibility,out var sm) && !string.Equals(mp.InterfaceContract,sm.InterfaceContract,StringComparison.Ordinal))
+                    { needPersist=true; break; }
+                    if(!curSeedMap.ContainsKey(mp.Responsibility) && dispCheck.TryGetValue(pidChk,out var dRec) && dRec.Action=="DependencyRequired")
+                    { needPersist=true; break; }
+                }
+            }
+        }
+
         if(needPersist)
         {
             savedState=PrepareStep(p,i,effectiveExpected,edit with{Step=3});
@@ -1018,12 +1110,12 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
                 .ToArray();
             var remBp=DesignContractConsistencyValidator.RemediateTechnicalDesign(aiSnap.Report.DesignBlueprint!,draftNow.Text,concreteAnswers);
             var openBlockingBizQs=remBp.ClarifyingQuestions
-                .Where(q=>q.BlocksConfirmation
+                .Where(q=>DesignContractConsistencyValidator.BlocksStepAdvanceForScope(q,savedState.DesignScope,remBp)
                     && (!savedState.Answers.TryGetValue("ai:"+q.Id,out var ans) || string.IsNullOrWhiteSpace(ans) || IsUncertainAnswer(ans))
                     && !concreteAnswers.Any(ca=>DesignContractConsistencyValidator.IsSemanticallyOverlapping(q.Question,q.SourceReference,$"{ca.Item2} {ca.Value}",ca.Key)))
                 .ToArray();
             if(openBlockingBizQs.Length>0)
-                return (savedState,3,$"尚有 {openBlockingBizQs.Length} 項關鍵業務問題待確認（{string.Join("；",openBlockingBizQs.Select(q=>q.Question).Take(2))}），請先於下方選擇答案後再按「下一步」。");
+                return (savedState,3,$"尚有 {openBlockingBizQs.Length} 項本版核心必要業務問題待確認（{string.Join("；",openBlockingBizQs.Select(q=>q.Question).Take(2))}），因其直接影響核心邏輯實作，請先於下方確認方向後再按「下一步」。");
         }
 
         // Step 3: Check existing Quality Gate snapshot — REUSE if still current (0 duplicate DGX calls!)
@@ -1190,7 +1282,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
                 .ToArray();
             var sealBp=DesignContractConsistencyValidator.RemediateTechnicalDesign(curAiForSeal.Report.DesignBlueprint!,sealDraft.Text,sealConcreteAns);
             var blockingOpenQs=sealBp.ClarifyingQuestions
-                .Where(q=>q.BlocksConfirmation
+                .Where(q=>DesignContractConsistencyValidator.BlocksStepAdvanceForScope(q,curPrepForSeal.DesignScope,sealBp)
                     && (!curPrepForSeal.Answers.TryGetValue("ai:"+q.Id,out var ans) || string.IsNullOrWhiteSpace(ans) || IsUncertainAnswer(ans))
                     && !sealConcreteAns.Any(ca=>DesignContractConsistencyValidator.IsSemanticallyOverlapping(q.Question,q.SourceReference,$"{ca.Item2} {ca.Value}",ca.Key)))
                 .Select(q=>q.Question)
@@ -1199,14 +1291,34 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
                 throw new ArgumentException($"尚有 {blockingOpenQs.Length} 項關鍵業務決策未確認（{string.Join("；",blockingOpenQs.Take(3))}）；AI 建議與「尚未確認」不得視為已定案，請先確認後再正式封存。");
             var activeModNames=sealDraft.Proposals
                 .Where(m=>curPrepForSeal.ProposalIds.Contains(m.ProposalId))
-                .Select(m=>m.Responsibility)
+                .Select(m=>m.Responsibility.Trim())
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var uncoveredCaps=sealBp.CapabilityMappings
-                .Where(cm=>!string.Equals(cm.CoverageStatus,"Covered",StringComparison.OrdinalIgnoreCase)
-                    || string.IsNullOrWhiteSpace(cm.PrimaryModule)
-                    || !activeModNames.Contains(cm.PrimaryModule.Trim()))
-                .Select(cm=>$"{cm.CapabilityId} {cm.CapabilityName}")
-                .ToArray();
+            var uncoveredList=new List<string>();
+            if(sealBp.RequiredCapabilities.Length>0)
+            {
+                foreach(var cap in sealBp.RequiredCapabilities)
+                {
+                    var ownerMods=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach(var sm in sealBp.SuggestedModules)
+                        if(activeModNames.Contains(sm.Name.Trim()) && sm.CoveredCapabilities.Any(cid=>cid.Equals(cap.Id,StringComparison.OrdinalIgnoreCase) || cid.Equals(cap.Name,StringComparison.OrdinalIgnoreCase)))
+                            ownerMods.Add(sm.Name.Trim());
+                    foreach(var op in sealBp.OperationContracts)
+                        if(activeModNames.Contains(op.OwnerModule.Trim()) && op.CapabilityIds.Any(cid=>cid.Equals(cap.Id,StringComparison.OrdinalIgnoreCase)))
+                            ownerMods.Add(op.OwnerModule.Trim());
+                    foreach(var cm in sealBp.CapabilityMappings.Where(x=>x.CapabilityId.Equals(cap.Id,StringComparison.OrdinalIgnoreCase)))
+                    {
+                        if(!string.IsNullOrWhiteSpace(cm.PrimaryModule) && activeModNames.Contains(cm.PrimaryModule.Trim())) ownerMods.Add(cm.PrimaryModule.Trim());
+                        foreach(var col in cm.CollaboratingModules) if(!string.IsNullOrWhiteSpace(col) && activeModNames.Contains(col.Trim())) ownerMods.Add(col.Trim());
+                    }
+                    var capOps=sealBp.OperationContracts.Where(op=>activeModNames.Contains(op.OwnerModule.Trim()) && op.CapabilityIds.Any(cid=>cid.Equals(cap.Id,StringComparison.OrdinalIgnoreCase))).ToArray();
+                    var subItems=AiReadySpecBuilder.ExtractCompositeToolSubItems(cap);
+                    var haystack=string.Join(" ",ownerMods.Concat(capOps.Select(o=>$"{o.OwnerModule} {o.Name} {o.SourceEvidence}")));
+                    var missingSub=subItems.Where(si=>!DesignContractConsistencyValidator.MatchesExternalToolSubItem(haystack,si)).ToArray();
+                    if(ownerMods.Count==0 || (sealBp.OperationContracts.Length>0 && capOps.Length==0) || missingSub.Length>0)
+                        uncoveredList.Add($"{cap.Id} {cap.Name}");
+                }
+            }
+            var uncoveredCaps=uncoveredList.ToArray();
             if(uncoveredCaps.Length>0)
                 throw new ArgumentException($"尚有 {uncoveredCaps.Length} 項必要功能未由目前採納之有效模組承接（{string.Join("、",uncoveredCaps.Take(4))}），依規定不得靜默遺漏或封存。");
         }

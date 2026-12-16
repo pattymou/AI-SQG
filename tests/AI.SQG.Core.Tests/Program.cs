@@ -4679,6 +4679,115 @@ checks.Add(("Full Quality Restore 5: Step 3 UI defaults show Flowchart, Adopted 
 }));
 
 
+
+checks.Add(("Human 1428 Fix 1: Scope-aware blocking allows deferring external tool version/CLI details under CoreWithMockableExternals while strictly blocking core business rules & deduplicating confirmed TRX direction", async () => { await Task.CompletedTask;
+    var qVer = new AiClarifyingQuestion("q_ver", "IxChariot版本選擇（9.4/9.5/9.6）的具體差異與選擇依據是什麼？", "影響外部版本 API 適配", "IChariotPort") { Options = ["9.6", "尚未確認"], BlocksConfirmation = true };
+    var qTrx = new AiClarifyingQuestion("q_trx", "Chariot與Iperf3 TRX測試邏輯不同的具體差異是什麼？", "影響外部測試工具邏輯差異", "IIperf3Port") { Options = ["Chariot TRX測試邏輯不同", "尚未確認"], BlocksConfirmation = true };
+    var qCore = new AiClarifyingQuestion("q_core", "核心流程順序與失敗中止策略：單點異常中止策略應立即中止還是跳過？", "影響核心編排狀態機邏輯", "需求主流程") { Options = ["立即中止", "跳過並標記"], BlocksConfirmation = true };
+
+    Assert(DesignContractConsistencyValidator.IsExternalIntegrationDetailQuestion(qVer));
+    Assert(DesignContractConsistencyValidator.IsExternalIntegrationDetailQuestion(qTrx));
+    Assert(!DesignContractConsistencyValidator.IsExternalIntegrationDetailQuestion(qCore));
+
+    // Under CoreWithMockableExternals: external detail Qs do NOT block Step 4, while true core rule STILL blocks!
+    Assert(!DesignContractConsistencyValidator.BlocksStepAdvanceForScope(qVer, DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals));
+    Assert(!DesignContractConsistencyValidator.BlocksStepAdvanceForScope(qTrx, DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals));
+    Assert(DesignContractConsistencyValidator.BlocksStepAdvanceForScope(qCore, DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals));
+
+    // Under FullLiveIntegrationRequired: ALL blocking Qs MUST still block!
+    Assert(DesignContractConsistencyValidator.BlocksStepAdvanceForScope(qVer, DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired));
+
+    // Already confirmed TRX business direction MUST semantically overlap re-asked TRX logic question!
+    Assert(DesignContractConsistencyValidator.IsSemanticallyOverlapping(
+        qTrx.Question, qTrx.SourceReference,
+        "Chariot 與 Iperf3 在 TRX 測試上的差異處理邏輯？ Chariot 與 Iperf3 TRX 測試邏輯不同", "ai:q_acc9486b"));
+}));
+
+checks.Add(("Human 1428 Fix 2: RemediateTechnicalDesign adds device control op despite Connect*, adds DataRecorder ExportResults, syncs SharedInterfaces, and enriches Result model/DTO with Band & Mode", async () => { await Task.CompletedTask;
+    var bp = new AiDesignBlueprint(
+        "多角度自動量測", "工程師",
+        new AiFlowchartAnalysis(true, "Analyzed", ["連接轉檯", "輸入測試角度", "選擇頻段", "記錄數據"], [], [], [], [], [], [], []),
+        "流程", "架構",
+        [
+            new("TurntableAdapter", "透過 COM 口控制轉檯", "Connect, Rotate, Home", "COM", "獨立", "待查證", "Internal") { ModuleRole = "ExternalAdapter", SharedInterface = "ITurntablePort", CoveredCapabilities = ["cap_01"] },
+            new("DataRecorder", "記錄與匯出測試數據", "SaveResult, ExportData", "InMemoryStore", "獨立", "待查證", "Internal") { ModuleRole = "DataProcessing", SharedInterface = "IRecorderPort", CoveredCapabilities = ["cap_02"] }
+        ],
+        "模組化", "無", [], [], [])
+    {
+        RequiredCapabilities = [
+            new("cap_01", "COM口連接與轉檯控制", "流程圖", true, "COM -> 角度", "COM口、轉檯設備", "重試", "可控制角度", false),
+            new("cap_02", "測試數據記錄", "流程圖", true, "Result -> 報告", "無", "提示錯誤", "可匯出結果", false)
+        ],
+        SharedInterfaces = [
+            new("ITurntablePort", "轉檯控制", "ConnectTurntable(comPort: String) -> Result<Bool>", ["TurntableAdapter"], "可替換", ["轉檯具體指令集"]),
+            new("IRecorderPort", "結果記錄", "RecordResult(result: TestResultDto) -> Result<Bool>", ["DataRecorder"], "可替換", [])
+        ],
+        EnumContracts = [
+            new("enum_01", "FrequencyBand", ["2.4G", "5G", "6G"], "流程圖"),
+            new("enum_02", "TrafficMode", ["TX", "RX", "TRX"], "流程圖")
+        ],
+        CoreDataModels = [
+            new("TestPointResult", "PointId: String, Angle: Int, Rssi: Double, Throughput: Double", "獨立", "Rssi -100~0")
+        ],
+        DtoContracts = [
+            new("dto_01", "TestResultDto", [new("PointId", "String", true, ""), new("Angle", "Int32", true, ""), new("Throughput", "Double", true, "")], "cap_02")
+        ],
+        OperationContracts = [
+            new("op_01", "TurntableAdapter", "ConnectTurntable", "Operator", [new("comPort", "String", true)], "Result<Bool>", ["COM_FAIL"], "Com", true, "cap_01", ["cap_01"]),
+            new("op_02", "DataRecorder", "RecordResult", "Operator", [new("result", "TestResultDto", true)], "Result<Bool>", ["REC_FAIL"], "Rec", false, "cap_02", ["cap_02"])
+        ],
+        ErrorCodeCatalog = [
+            new("COM_FAIL", "COM口連線失敗", "Hardware", true, "檢查COM口", "cap_01"),
+            new("REC_FAIL", "記錄失敗", "System", false, "檢查記憶體", "cap_02"),
+            new("IDEMPOTENCY_KEY_COLLISION", "IDEMPOTENCY_KEY_COLLISION", "Conflict", false, "請勿重複送出", "系統")
+        ]
+    };
+    var rem = DesignContractConsistencyValidator.RemediateTechnicalDesign(bp, "多角度自動量測");
+    // 1. TurntableAdapter MUST get SetTestAngle despite ConnectTurntable existing, AND ITurntablePort MUST include SetTestAngle!
+    Assert(rem.OperationContracts.Any(o => o.OwnerModule == "TurntableAdapter" && o.Name == "SetTestAngle"));
+    Assert(rem.SharedInterfaces.Single(s => s.InterfaceName == "ITurntablePort").ContractOperations.Contains("SetTestAngle"));
+    // 2. DataRecorder MUST get ExportResults AND IRecorderPort MUST include ExportResults!
+    Assert(rem.OperationContracts.Any(o => o.OwnerModule == "DataRecorder" && o.Name == "ExportResults"));
+    Assert(rem.SharedInterfaces.Single(s => s.InterfaceName == "IRecorderPort").ContractOperations.Contains("ExportResults"));
+    // 3. TestPointResult & TestResultDto MUST carry Band & Mode identifying fields!
+    var tpr = rem.CoreDataModels.Single(m => m.EntityName == "TestPointResult");
+    Assert(tpr.KeyFields.Contains("Band: Enum(FrequencyBand)") && tpr.KeyFields.Contains("Mode: Enum(TrafficMode)"));
+    var trDto = rem.DtoContracts.Single(d => d.Name == "TestResultDto");
+    Assert(trDto.Fields.Any(f => f.Name == "Band") && trDto.Fields.Any(f => f.Name == "Mode"));
+    // 4. Circular IDEMPOTENCY_KEY_COLLISION meaning normalized & 0 blocking findings!
+    var idemErr = rem.ErrorCodeCatalog.Single(e => e.Code == "IDEMPOTENCY_KEY_COLLISION");
+    Assert(!idemErr.Meaning.Equals(idemErr.Code, StringComparison.OrdinalIgnoreCase));
+    var findings = DesignContractConsistencyValidator.Validate(rem);
+    Assert(!findings.Any(f => f.IsBlocking));
+}));
+
+checks.Add(("Human 1428 Fix 3: DesignPreparation selects newly-inserted ProposalId by beforeIds diff instead of random-UUID Last()", async () => { await Task.CompletedTask;
+    var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+    var dp = File.ReadAllText(Path.Combine(repoRoot, "src", "Modules", "Design", "Application", "DesignPreparation.cs"));
+    var gw = File.ReadAllText(Path.Combine(repoRoot, "src", "Modules", "Reviews", "Application", "Gate1Workflow.cs"));
+    Assert(dp.Contains("var preAddIds=d.Proposals.Select(x=>x.ProposalId).ToHashSet();", StringComparison.Ordinal));
+    Assert(dp.Contains("d.Proposals.FirstOrDefault(x=>!preAddIds.Contains(x.ProposalId))", StringComparison.Ordinal));
+    Assert(gw.Contains("BlocksStepAdvanceForScope(", StringComparison.Ordinal));
+    Assert(gw.Contains("Self-heal stale ProposalIds against current AiReport.DesignBlueprint", StringComparison.Ordinal));
+}));
+
+checks.Add(("Human 1428 Fix 4: Step 3 UI removes duplicate flowchart block, hides stale QualityGate blocking cards behind drawer, and shows scope-honest defer labels", async () => { await Task.CompletedTask;
+    var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+    var razor = File.ReadAllText(Path.Combine(repoRoot, "src", "AI.SQG.Host", "Components", "GuidedDesign.razor"));
+    // Exactly 1 flowchart card id on Step 3 (duplicate horizontal summary removed!)
+    var fcIdCount = System.Text.RegularExpressions.Regex.Matches(razor, @"id=""step3-flowchart-understanding""").Count;
+    Assert(fcIdCount == 1, $"Expected exactly 1 step3-flowchart-understanding, found {fcIdCount}");
+    Assert(!razor.Contains("<h2>1. 完整流程圖理解結果</h2>", StringComparison.Ordinal));
+    // Stale Quality Gate is NOT rendered as active blocking findings!
+    Assert(razor.Contains("id=\"stale-quality-gate-notice\"", StringComparison.Ordinal));
+    Assert(razor.Contains("id=\"expired-quality-gate-history\"", StringComparison.Ordinal));
+    Assert(razor.Contains("@if (qgCurrent && qg is not null)", StringComparison.Ordinal));
+    // Honest scope-aware radio labels
+    Assert(razor.Contains("外部實機規格待補（不阻擋核心模擬開發）", StringComparison.Ordinal));
+    Assert(razor.Contains("此為本版核心必要決策，留待後續將阻擋進入步驟 4", StringComparison.Ordinal));
+}));
+
+
 var failed = 0;
 foreach (var check in checks)
 {
