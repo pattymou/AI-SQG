@@ -340,7 +340,9 @@ app.MapPost("/work-actions/{operation}",async(string operation,HttpContext c,Dev
         case "prepare":
             var answers=MergeFormAnswers(f,V);
             var notes=f.Keys.Where(k=>k.StartsWith("document.",StringComparison.Ordinal)).ToDictionary(k=>k[9..],V);
-            var stepAct=Yes("viewDraft")?"draft":V("stepAction");
+            var stepActVals=f["stepAction"].Where(x=>!string.IsNullOrWhiteSpace(x)).Select(x=>x!.Trim()).Distinct(StringComparer.Ordinal).ToArray();
+            if(stepActVals.Length>1)throw new ArgumentException("表單包含多個衝突操作，請重新整理頁面後再試。");
+            var stepAct=Yes("viewDraft")?"draft":(stepActVals.Length==1?stepActVals[0]:V("defaultStepAction"));
             var prepEdit=new PreparationEdit(stepAct,answers,notes,V("designText"),f["selected"].Select(x=>Guid.Parse(x!)).ToArray(),Yes("confirmed"),int.TryParse(V("wizardTarget"),out var target)?target:null,f.Keys.Where(k=>k.StartsWith("reviewed.",StringComparison.Ordinal)&&Yes(k)).Select(k=>k[9..]).ToArray()){
                 AllowLocalFallback=Yes("localOnly"),
                 ReplaceProposalId=Guid.TryParse(V("replaceId"),out var repId)?repId:null,

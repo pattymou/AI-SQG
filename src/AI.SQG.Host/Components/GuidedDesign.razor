@@ -1220,7 +1220,7 @@
             <form id="step3-save-form" method="post" action="/work-actions/prepare">
                 <AntiforgeryToken />
                 <ContextFields Case="View" />
-                <input type="hidden" name="stepAction" value="save" />
+                <input type="hidden" name="defaultStepAction" value="save" />
 
                 @{
                     var dispMap = State.ModuleDispositions.ToDictionary(x => x.ProposalId);
@@ -1754,7 +1754,7 @@
             <div class="step-footer">
                 <div class="step-footer-left">
                     @Back(2)
-                    <button type="submit" form="step3-save-form" class="secondary" disabled="@(!Mutable)">儲存草稿</button>
+                    <button type="submit" form="step3-save-form" name="stepAction" value="save" class="secondary" disabled="@(!Mutable)">儲存草稿</button>
                 </div>
                 <div class="step-footer-right">
                     @if (State.ReadCompleted)

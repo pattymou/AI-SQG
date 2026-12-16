@@ -1581,6 +1581,57 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             }
         }
 
+        // Deterministic cross-check: if an LLM-emitted SpecGap claims a capability is Partial/Missing/unassigned,
+        // yet deterministic C# capability coverage ALREADY verified that exact capability as Covered (with active modules & contracts)
+        // and no blocking contract finding exists for it, downgrade that contradicted LLM coverage-claim SpecGap to non-blocking.
+        if (specGaps.Count > 0 && coverageFindings.Count > 0 && gateInput.RequiredCapabilities.Count > 0)
+        {
+            var coveredByCap = new List<(string CapId, string CapName, string[] Modules)>();
+            foreach (var cf in coverageFindings.Where(c => c.CoverageStatus == "Covered" && !c.IsBlocking && c.CoveredByModules.Length > 0))
+            {
+                var matchedCap = gateInput.RequiredCapabilities.FirstOrDefault(c =>
+                    c.Name.Equals(cf.CapabilityName, StringComparison.OrdinalIgnoreCase) ||
+                    cf.CapabilityName.Contains(c.Name, StringComparison.OrdinalIgnoreCase));
+                coveredByCap.Add((matchedCap?.Id ?? "", cf.CapabilityName, cf.CoveredByModules));
+            }
+            if (coveredByCap.Count > 0)
+            {
+                for (var gi = 0; gi < specGaps.Count; gi++)
+                {
+                    var gap = specGaps[gi];
+                    if (!gap.IsBlocking) continue;
+                    var combined = $"{gap.Title} {gap.BlockingReason}";
+                    var claimsCoveragePartialOrMissing =
+                        combined.Contains("覆蓋狀態為 Partial", StringComparison.OrdinalIgnoreCase)
+                        || combined.Contains("覆蓋狀態為 Missing", StringComparison.OrdinalIgnoreCase)
+                        || combined.Contains("未指定負責模組", StringComparison.OrdinalIgnoreCase)
+                        || combined.Contains("未完整承接", StringComparison.OrdinalIgnoreCase)
+                        || combined.Contains("覆蓋不全", StringComparison.OrdinalIgnoreCase)
+                        || (combined.Contains("Partial", StringComparison.OrdinalIgnoreCase) && combined.Contains("模組", StringComparison.Ordinal));
+                    if (!claimsCoveragePartialOrMissing) continue;
+
+                    var hitCov = coveredByCap.FirstOrDefault(c =>
+                        (!string.IsNullOrWhiteSpace(c.CapId) && combined.Contains(c.CapId, StringComparison.OrdinalIgnoreCase))
+                        || (!string.IsNullOrWhiteSpace(c.CapName) && combined.Contains(c.CapName, StringComparison.OrdinalIgnoreCase)));
+                    if (string.IsNullOrWhiteSpace(hitCov.CapName)) continue;
+
+                    var hasBlockingContractForCap = contractFindings.Any(cf => cf.IsBlocking &&
+                        ((!string.IsNullOrWhiteSpace(hitCov.CapId) && (cf.Location.Contains(hitCov.CapId, StringComparison.OrdinalIgnoreCase) || cf.Description.Contains(hitCov.CapId, StringComparison.OrdinalIgnoreCase)))
+                         || cf.Location.Contains(hitCov.CapName, StringComparison.OrdinalIgnoreCase)
+                         || hitCov.Modules.Any(m => cf.Location.Contains(m, StringComparison.OrdinalIgnoreCase))));
+                    if (hasBlockingContractForCap) continue;
+
+                    specGaps[gi] = gap with
+                    {
+                        Severity = "Informational",
+                        EvidenceBasis = "AiResolvedTechnical",
+                        IsBlocking = false,
+                        BlockingReason = $"{gap.BlockingReason}（經 C# 確定性契約查核確認：{hitCov.CapName} 已由 {string.Join("、", hitCov.Modules)} 與操作契約承接，降級為資訊提示。）"
+                    };
+                }
+            }
+        }
+
         // Deterministic maturity verdict policy (Rules A, B, C, D, E) + Contract Consistency Gate:
         // Final verdict is computed PURELY by DesignMaturityGateEvaluator from structured evidence + designScope (ignoring LLM verdict oscillation!).
         var hasUnbackedRawBlockers = GetStrArray(qg, "blockingReasons", "blockers").Length > 0;

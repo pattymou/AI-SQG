@@ -133,8 +133,38 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                     ? edit.DesignText
                     : state.DesignText;
                 var syncedActiveQs=edit.ActiveAiQuestionIdsUpdate ?? state.ActiveAiQuestionIds;
-                state=pendingChanged || syncedDraftText!=state.DesignText
-                    ? state with{Answers=pendingAnswers,QuestionCatalog=pendingCatalog,DesignText=syncedDraftText,ActiveAiQuestionIds=syncedActiveQs,Confirmed=false,ConfirmedBy=null,QualityGateCurrent=false}
+                var syncedPropIds=state.ProposalIds;
+                var syncedPropDigest=state.ProposalDigest;
+                var syncedDisps=state.ModuleDispositions;
+                var propsChanged=false;
+                if(edit.ProposalIds is {Length:>0} candPropIds
+                    && candPropIds.Distinct().Count()==candPropIds.Length
+                    && candPropIds.All(id=>d.Proposals.Any(x=>x.ProposalId==id))
+                    && !candPropIds.ToHashSet().SetEquals(state.ProposalIds))
+                {
+                    var syncNow=DateTimeOffset.UtcNow;
+                    var syncDispUpdates=new List<ModuleDispositionRecord>();
+                    var nextPropSet=candPropIds.ToHashSet();
+                    var nextPropNames=d.Proposals.Where(x=>nextPropSet.Contains(x.ProposalId)).Select(x=>x.Responsibility).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    foreach(var nid in candPropIds.Where(id=>!state.ProposalIds.Contains(id))) {
+                        var np=d.Proposals.FirstOrDefault(x=>x.ProposalId==nid);
+                        if(np is not null)
+                            syncDispUpdates.Add(new(np.ProposalId,np.Responsibility,"Adopted","AiSuggested",[],"依最新 AI 設計同步為有效模組版本",syncNow));
+                    }
+                    foreach(var oid in state.ProposalIds.Where(id=>!nextPropSet.Contains(id))) {
+                        var op=d.Proposals.FirstOrDefault(x=>x.ProposalId==oid);
+                        if(op is not null) {
+                            var targets=nextPropNames.Contains(op.Responsibility) ? new[]{op.Responsibility} : Array.Empty<string>();
+                            syncDispUpdates.Add(new(op.ProposalId,op.Responsibility,"Superseded","Replaced",targets,"由最新版設計模組取代或移除不再相依之歷史模組（保留歷史稽核）",syncNow));
+                        }
+                    }
+                    syncedPropIds=candPropIds;
+                    syncedPropDigest=ProposalDigest(d,candPropIds);
+                    syncedDisps=syncDispUpdates.Count>0 ? MergeDispositions(state.ModuleDispositions,syncDispUpdates) : state.ModuleDispositions;
+                    propsChanged=true;
+                }
+                state=pendingChanged || syncedDraftText!=state.DesignText || propsChanged
+                    ? state with{Answers=pendingAnswers,QuestionCatalog=pendingCatalog,DesignText=syncedDraftText,ProposalIds=syncedPropIds,ProposalDigest=syncedPropDigest,ModuleDispositions=syncedDisps,ActiveAiQuestionIds=syncedActiveQs,Confirmed=false,ConfirmedBy=null,QualityGateCurrent=false}
                     : state with{Answers=pendingAnswers,QuestionCatalog=pendingCatalog,ActiveAiQuestionIds=syncedActiveQs};break;
             case "apply-ai-draft":
                 Contract.Text(d.Text);

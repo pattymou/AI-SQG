@@ -4279,10 +4279,163 @@ public static class DesignContractConsistencyValidator
             }
         }
 
+        // -----------------------------------------------------------------
+        // 6c. Reconcile CapabilityMappings ONLY when concrete OperationContracts & non-placeholder module contracts exist.
+        // Preserves strict Fail-Closed ReconcileBlueprintTraceability behavior when InterfaceContract is placeholder ("待補") or no concrete OperationContracts exist.
+        var reconciledMappings = capMaps.ToList();
+        if (bp.RequiredCapabilities.Length > 0 && mods.Count > 0 && ops.Count > 0)
+        {
+            static bool HasConcreteModuleContract(AiSuggestedModule m)
+            {
+                var ic = (m.InterfaceContract ?? "").Trim();
+                if (ic.Length < 4) return false;
+                if (ic.Equals("待補", StringComparison.Ordinal) || ic.Equals("待補充", StringComparison.Ordinal) ||
+                    ic.Equals("無", StringComparison.Ordinal) || ic.Equals("TBD", StringComparison.OrdinalIgnoreCase) ||
+                    ic.Equals("TODO", StringComparison.OrdinalIgnoreCase) || ic.Equals("N/A", StringComparison.OrdinalIgnoreCase))
+                    return false;
+                return true;
+            }
+
+            var modLookup = mods.ToDictionary(m => m.Name.Trim(), StringComparer.OrdinalIgnoreCase);
+            var existingByCap = capMaps
+                .Where(m => !string.IsNullOrWhiteSpace(m.CapabilityId))
+                .GroupBy(m => m.CapabilityId.Trim(), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+            var rebuiltMappings = new List<AiCapabilityModuleMapping>();
+            foreach (var cap in bp.RequiredCapabilities)
+            {
+                existingByCap.TryGetValue(cap.Id.Trim(), out var prevMap);
+
+                // Find concrete OperationContracts explicitly backing this capability
+                var explicitCapOps = ops.Where(o =>
+                    o.CapabilityIds.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase) || cid.Equals(cap.Name, StringComparison.OrdinalIgnoreCase)) ||
+                    (o.SourceEvidence ?? "").Contains(cap.Id, StringComparison.OrdinalIgnoreCase) ||
+                    (o.SourceEvidence ?? "").Contains(cap.Name, StringComparison.OrdinalIgnoreCase)).ToArray();
+
+                // If previous mapping was strictly marked Missing/Partial by ReconcileBlueprintTraceability and there are NO explicit OperationContracts for this cap, preserve prevMap untouched!
+                if (prevMap is not null && explicitCapOps.Length == 0)
+                {
+                    rebuiltMappings.Add(prevMap);
+                    continue;
+                }
+
+                var ownerCandidates = new List<string>();
+                if (prevMap is not null && !string.IsNullOrWhiteSpace(prevMap.PrimaryModule) && modLookup.ContainsKey(prevMap.PrimaryModule.Trim()))
+                    ownerCandidates.Add(prevMap.PrimaryModule.Trim());
+                foreach (var op in explicitCapOps)
+                    if (!string.IsNullOrWhiteSpace(op.OwnerModule) && modLookup.ContainsKey(op.OwnerModule.Trim())
+                        && !ownerCandidates.Contains(op.OwnerModule.Trim(), StringComparer.OrdinalIgnoreCase))
+                        ownerCandidates.Add(op.OwnerModule.Trim());
+
+                var primary = ownerCandidates.FirstOrDefault() ?? (prevMap?.PrimaryModule ?? "");
+                var collabs = new List<string>();
+                if (prevMap is not null)
+                    foreach (var cName in prevMap.CollaboratingModules)
+                        if (!string.IsNullOrWhiteSpace(cName) && modLookup.ContainsKey(cName.Trim())
+                            && !cName.Trim().Equals(primary, StringComparison.OrdinalIgnoreCase)
+                            && !collabs.Contains(cName.Trim(), StringComparer.OrdinalIgnoreCase))
+                            collabs.Add(cName.Trim());
+                foreach (var oc in ownerCandidates.Skip(1))
+                    if (!oc.Equals(primary, StringComparison.OrdinalIgnoreCase) && !collabs.Contains(oc, StringComparer.OrdinalIgnoreCase))
+                        collabs.Add(oc);
+
+                // If primary is an Orchestrator whose Dependencies reference SharedInterfaces, attach collaborating concrete adapters that have concrete contracts & are relevant to this capability!
+                if (!string.IsNullOrWhiteSpace(primary) && modLookup.TryGetValue(primary, out var primMod) &&
+                    (primMod.ModuleRole.Equals("Orchestrator", StringComparison.OrdinalIgnoreCase) || primary.Contains("Orchestrator", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var capText = $"{cap.Name} {cap.ExternalDependency} {cap.InputsAndOutputs} {cap.SourceEvidence}";
+                    foreach (var si in sharedIfs)
+                    {
+                        if (string.IsNullOrWhiteSpace(si.InterfaceName) ||
+                            !(primMod.Dependencies ?? "").Contains(si.InterfaceName, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        foreach (var adName in si.ConcreteAdapters)
+                        {
+                            if (!modLookup.TryGetValue(adName.Trim(), out var adMod) || !HasConcreteModuleContract(adMod)) continue;
+                            var adRelevant = adMod.CoveredCapabilities.Any(cid => cid.Equals(cap.Id, StringComparison.OrdinalIgnoreCase) || cid.Equals(cap.Name, StringComparison.OrdinalIgnoreCase))
+                                || Regex.Split(cap.ExternalDependency ?? "", @"[、,，/／;；]+")
+                                    .Select(x => x.Trim())
+                                    .Where(x => x.Length >= 2)
+                                    .Any(ext => MatchesExternalToolSubItem($"{adMod.Name} {adMod.Responsibility} {si.BusinessPurpose}", ext))
+                                || Regex.IsMatch(capText, @"(?:多點位|多角度|流程|排程|編排|協作)", RegexOptions.IgnoreCase);
+                            if (adRelevant && !adMod.Name.Equals(primary, StringComparison.OrdinalIgnoreCase)
+                                && !collabs.Contains(adMod.Name, StringComparer.OrdinalIgnoreCase))
+                                collabs.Add(adMod.Name);
+                        }
+                    }
+                }
+
+                var allAssigned = new List<string>();
+                if (!string.IsNullOrWhiteSpace(primary) && modLookup.ContainsKey(primary)) allAssigned.Add(primary);
+                allAssigned.AddRange(collabs);
+
+                var allAssignedHaveContract = allAssigned.Count > 0 && allAssigned.All(mn => modLookup.TryGetValue(mn, out var m) && HasConcreteModuleContract(m));
+                var nonHardwareExtParts = Regex.Split(cap.ExternalDependency ?? "", @"[、,，/／;；+＋&＆]+")
+                    .Select(x => x.Trim())
+                    .Where(x => x.Length >= 2 && !x.Equals("無", StringComparison.Ordinal) && !x.Equals("None", StringComparison.OrdinalIgnoreCase) && !IsPhysicalHardwareOrEndpoint(x))
+                    .ToArray();
+                var hasNonOrchAdapter = allAssigned.Any(mn => modLookup.TryGetValue(mn, out var m) && !m.ModuleRole.Equals("Orchestrator", StringComparison.OrdinalIgnoreCase) && HasConcreteModuleContract(m));
+                var toolSubs = AiReadySpecBuilder.ExtractCompositeToolSubItems(cap);
+                var hay = string.Join(" ", allAssigned.Select(mn => modLookup.TryGetValue(mn, out var m) ? $"{m.Name} {m.Responsibility} {m.InterfaceContract} {m.ExternalTechnology}" : mn)
+                    .Concat(explicitCapOps.Select(o => $"{o.OwnerModule} {o.Name} {o.SourceEvidence}")));
+                var missingSubs = toolSubs.Length >= 2
+                    ? toolSubs.Where(sub => !MatchesExternalToolSubItem(hay, sub)).ToArray()
+                    : Array.Empty<string>();
+
+                var opSummary = explicitCapOps.Length > 0
+                    ? string.Join("；", explicitCapOps.Select(o => $"{o.OwnerModule}.{o.Name}").Distinct(StringComparer.OrdinalIgnoreCase))
+                    : (prevMap?.InterfaceContract ?? "");
+                var accSummary = prevMap is not null && !string.IsNullOrWhiteSpace(prevMap.AcceptanceTest)
+                    ? prevMap.AcceptanceTest
+                    : cap.AcceptanceCriteria;
+
+                string covStatus;
+                string remProp;
+                if (allAssigned.Count == 0)
+                {
+                    covStatus = "Missing";
+                    remProp = "尚無採納模組承接此必要功能，請補齊負責模組與操作契約。";
+                }
+                else if (!allAssignedHaveContract)
+                {
+                    covStatus = "Partial";
+                    remProp = "指派模組缺少具體介面契約（InterfaceContract 仍為待補或空白）。";
+                }
+                else if (missingSubs.Length > 0)
+                {
+                    covStatus = "Partial";
+                    remProp = $"缺少複合工具子項實作：{string.Join("、", missingSubs)}。";
+                }
+                else if (nonHardwareExtParts.Length > 0 && !hasNonOrchAdapter)
+                {
+                    covStatus = "Partial";
+                    remProp = $"涉及外部依賴「{string.Join("、", nonHardwareExtParts)}」，需由獨立 Adapter 模組透過抽象介面承接。";
+                }
+                else
+                {
+                    covStatus = "Covered";
+                    remProp = "";
+                }
+
+                rebuiltMappings.Add(new AiCapabilityModuleMapping(
+                    cap.Id,
+                    cap.Name,
+                    primary,
+                    collabs.ToArray(),
+                    opSummary,
+                    accSummary,
+                    covStatus,
+                    remProp));
+            }
+            reconciledMappings = rebuiltMappings;
+        }
+
         return bp with
         {
             SuggestedModules = mods.ToArray(),
             SharedInterfaces = sharedIfs.ToArray(),
+            CapabilityMappings = reconciledMappings.ToArray(),
             CoreDataModels = models.ToArray(),
             StateLifecycles = lifecycles.ToArray(),
             EnumContracts = enums.ToArray(),
@@ -4292,7 +4445,6 @@ public static class DesignContractConsistencyValidator
             BusinessInvariants = invariants.ToArray(),
             AcceptanceAssertions = assertions.ToArray(),
             AcceptanceTests = rebuiltTests.Length > 0 ? rebuiltTests : bp.AcceptanceTests,
-            CapabilityMappings = capMaps.ToArray(),
             ClarifyingQuestions = clarQs.ToArray(),
             SecurityPermissionsAndErrors = secErr
         };

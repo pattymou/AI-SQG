@@ -4788,6 +4788,118 @@ checks.Add(("Human 1428 Fix 4: Step 3 UI removes duplicate flowchart block, hide
 }));
 
 
+checks.Add(("Web Form & Sync Fix 1: ReconcileCapabilityMappings links Orchestrator + SharedInterface Adapters via CapabilityIds while staying Fail-Closed on placeholder contracts", () => {
+    var fc = new AiFlowchartAnalysis(false, "TextOnly", ["A", "B"], ["1. Run"], [], ["In -> Out"], ["DeviceA"], [], [], []);
+    var bp = new AiDesignBlueprint(
+        "測試流程編排", "執行多步驟測試", fc, "編排+適配器", "Orch -> IDevPort -> DevAdapter",
+        [
+            new("FlowOrchestrator", "編排多點位測試流程", "RunFlow(Cfg)->Res", "IDevPort", "編排", "無", "Internal") { ModuleRole = "Orchestrator", CoveredCapabilities = ["cap_flow"] },
+            new("DevAdapter", "控制外部設備", "SetTarget(Angle)->Res", "無", "隔離外部設備", "無", "Internal") { ModuleRole = "ExternalAdapter", ExternalTechnology = "DeviceA", CoveredCapabilities = ["cap_dev"] }
+        ],
+        "無", "錯誤碼", ["T1"], ["AT-1"], [])
+    {
+        RequiredCapabilities = [
+            new("cap_flow", "多點位測試流程", "需求", true, "Cfg -> Res", "DeviceA", "重試", "成功", false),
+            new("cap_dev", "設備控制", "需求", true, "Angle -> Res", "DeviceA", "重試", "成功", false)
+        ],
+        SharedInterfaces = [new("IDevPort", "設備控制介面", "SetTarget(Angle)->Res", ["DevAdapter"], "DeviceA", [])],
+        CapabilityMappings = [
+            new("cap_flow", "多點位測試流程", "FlowOrchestrator", [], "FlowOrchestrator.RunFlow", "成功", "Partial", "stale partial"),
+            new("cap_dev", "設備控制", "DevAdapter", [], "DevAdapter.SetTarget", "成功", "Covered", "")
+        ],
+        OperationContracts = [
+            new("op_flow", "FlowOrchestrator", "RunFlow", "系統", [], "Res", ["ERR_FAIL"], "Session", true, "需求與能力清單", ["cap_flow"]),
+            new("op_dev", "DevAdapter", "SetTarget", "系統", [], "Res", ["ERR_FAIL"], "Session", true, "需求與能力清單", ["cap_dev"])
+        ]
+    };
+    var rem = DesignContractConsistencyValidator.RemediateTechnicalDesign(bp, "測試流程編排");
+    var mFlow = rem.CapabilityMappings.Single(x => x.CapabilityId == "cap_flow");
+    Assert(mFlow.CoverageStatus == "Covered" && mFlow.CollaboratingModules.Contains("DevAdapter", StringComparer.OrdinalIgnoreCase));
+
+    var bpPlaceholder = bp with {
+        SuggestedModules = bp.SuggestedModules.Select(m => m.Name == "DevAdapter" ? m with { InterfaceContract = "待補" } : m).ToArray()
+    };
+    var remPh = DesignContractConsistencyValidator.RemediateTechnicalDesign(bpPlaceholder, "測試流程編排");
+    Assert(remPh.CapabilityMappings.Single(x => x.CapabilityId == "cap_dev").CoverageStatus == "Partial");
+    return Task.CompletedTask;
+}));
+
+checks.Add(("Web Form & Sync Fix 2: QualityGate deterministic cross-check downgrades LLM SpecGap claiming Partial on already C#-verified Covered capability while preserving genuine blockers", async () => {
+    var store = new InMemoryArtifactStore();
+    var pid = new ProjectId(Guid.NewGuid());
+    var iid = Guid.NewGuid();
+    var reqBytes = System.Text.Encoding.UTF8.GetBytes("多步驟裝置控制系統");
+    var reqId = Guid.NewGuid();
+    var reqKey = store.Put(pid.Value, iid, reqId, ".txt", reqBytes);
+    var reqDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(reqBytes));
+    var giBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new {
+        schemaVersion = "ai-quality-gate-input/1.0",
+        designScope = "CoreWithMockableExternals",
+        requirementText = "多步驟裝置控制系統",
+        selectedModules = new[] {
+            new { name = "FlowOrchestrator", moduleRole = "Orchestrator", interfaceContract = "RunFlow(string)->bool", responsibilityAndDependencies = "編排｜角色：Orchestrator｜相依關係：IDevPort", declaredSharedInterface = "", declaredDependencies = "IDevPort" },
+            new { name = "DevAdapter", moduleRole = "ExternalAdapter", interfaceContract = "SetTarget(int)->bool", responsibilityAndDependencies = "控制設備｜角色：ExternalAdapter", declaredSharedInterface = "IDevPort", declaredDependencies = "" }
+        },
+        sharedInterfaces = new[] { new { interfaceName = "IDevPort", businessPurpose = "設備控制", methodContract = "SetTarget(int)->bool", concreteAdapters = new[] { "DevAdapter" } } },
+        requiredCapabilities = new[] {
+            new { id = "cap_flow", name = "多點位測試流程", isCore = true, sourceEvidence = "需求", inputsAndOutputs = "Cfg -> Res", externalDependency = "無", errorAndRecoveryBehavior = "重試", acceptanceCriteria = "成功", hasUnresolvedBusinessRule = false }
+        },
+        capabilityMappings = new[] {
+            new { capabilityId = "cap_flow", capabilityName = "多點位測試流程", primaryModule = "FlowOrchestrator", collaboratingModules = new[] { "DevAdapter" }, interfaceContract = "FlowOrchestrator.RunFlow", acceptanceTest = "成功", coverageStatus = "Covered", remediationProposal = "" }
+        },
+        requiredAtomicOperations = new[] {
+            new { id = "aop_flow", name = "執行多點位測試流程 RunFlow", capabilityId = "cap_flow", description = "執行流程", actorOrRole = "系統", targetModule = "FlowOrchestrator", isCore = true, hasUnresolvedRule = false, sourceEvidence = "需求" }
+        },
+        operationContracts = new[] {
+            new { id = "op_flow", ownerModule = "FlowOrchestrator", name = "RunFlow", actorOrRole = "系統", parameters = Array.Empty<object>(), returnType = "bool", errorCodes = Array.Empty<string>(), idempotencyScope = "Session", isAsync = true, sourceEvidence = "需求", capabilityIds = new[] { "cap_flow" }, atomicOperationId = "aop_flow" }
+        }
+    });
+    var giId = Guid.NewGuid();
+    var giKey = store.Put(pid.Value, iid, giId, ".json", giBytes);
+    var giDig = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(giBytes));
+    var req = new AiAnalysisRequest(iid, pid, AiAnalysisTask.DesignQualityGate, [
+        new(pid, reqId, AiInputKind.Requirement, new("phase1-dev", reqKey), reqDig, "text/plain", "ReadSuccess"),
+        new(pid, giId, AiInputKind.DocumentText, new("phase1-dev", giKey), giDig, "application/json", "ReadSuccess")
+    ]);
+    var staleLlmJson = System.Text.Json.JsonSerializer.Serialize(new {
+        verdict = "NEEDS_REVISION",
+        verdictSummary = "LLM emitted stale Partial claim.",
+        moduleOverlaps = Array.Empty<object>(),
+        answerConsistencyFindings = Array.Empty<object>(),
+        specGaps = new[] {
+            new { category = "Interface", severity = "High", title = "cap_flow 實作邊界不明", blockingReason = "cap_flow 覆蓋狀態為 Partial，未指定負責模組", concreteFix = "指定負責模組", evidenceSource = "舊草稿", isBlocking = true }
+        },
+        capabilityCoverageFindings = Array.Empty<object>(),
+        reuseVerificationAssessment = "僅依授權目錄檢視。",
+        blockingReasons = new[] { "cap_flow 覆蓋狀態為 Partial" },
+        recommendedNextActions = Array.Empty<string>()
+    });
+    var adapter = new DgxOllamaAiAnalysis(store, dgxCfg, new StubHttpHandler(System.Net.HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new {
+        model = "qwen3.8:27b", done = true, done_reason = "stop", message = new { role = "assistant", content = staleLlmJson }
+    })));
+    var res = await adapter.AnalyzeAsync(req, CancellationToken.None);
+    Assert(res.Status == AdapterStatus.Completed);
+    var rep = System.Text.Json.JsonSerializer.Deserialize<AiAnalysisReport>(store.Read(res.Artifacts[0].Location.ObjectKey, res.Artifacts[0].Digest))!;
+    Assert(rep.QualityGate!.CapabilityCoverageFindings.Single().CoverageStatus == "Covered");
+    Assert(!rep.QualityGate.SpecGaps.Single().IsBlocking);
+    Assert(rep.QualityGate.Verdict != "NEEDS_REVISION");
+}));
+
+checks.Add(("Web Form & Sync Fix 3: GuidedDesign single-action form contract, Program.cs conflict guard, DesignPreparation answer-pending ProposalIds sync, and Gate1Workflow SetEquals + bounded remediation", () => {
+    var rootDir = new DirectoryInfo(AppContext.BaseDirectory);
+    while (rootDir is not null && !File.Exists(Path.Combine(rootDir.FullName, "AI-SQG.sln"))) rootDir = rootDir.Parent;
+    Assert(rootDir is not null);
+    var razor = File.ReadAllText(Path.Combine(rootDir!.FullName, "src/AI.SQG.Host/Components/GuidedDesign.razor"));
+    var hostProg = File.ReadAllText(Path.Combine(rootDir.FullName, "src/AI.SQG.Host/Program.cs"));
+    var prepCs = File.ReadAllText(Path.Combine(rootDir.FullName, "src/Modules/Design/Application/DesignPreparation.cs"));
+    var wfCs = File.ReadAllText(Path.Combine(rootDir.FullName, "src/Modules/Reviews/Application/Gate1Workflow.cs"));
+    Assert(razor.Contains("name=\"defaultStepAction\" value=\"save\"") && !razor.Contains("<input type=\"hidden\" name=\"stepAction\" value=\"save\""));
+    Assert(hostProg.Contains("stepActVals.Length>1") && hostProg.Contains("V(\"defaultStepAction\")"));
+    Assert(prepCs.Contains("edit.ProposalIds is {Length:>0}"));
+    Assert(wfCs.Contains(".ToHashSet().SetEquals(") && wfCs.Contains("TryPersistTechnicalRemediationPass") && wfCs.Contains("TechnicalRemediationPersisted"));
+    return Task.CompletedTask;
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {

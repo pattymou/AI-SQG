@@ -921,7 +921,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
 
         // Self-heal stale ProposalIds against current AiReport.DesignBlueprint (prevents historical module/port drift without re-running DGX!)
         Guid[]? reconciledPropIds=edit.ProposalIds;
-        if(remediatedBp.SuggestedModules.Length>0 && (edit.ProposalIds is null || edit.ProposalIds.SequenceEqual(prevPrep.ProposalIds)))
+        if(remediatedBp.SuggestedModules.Length>0 && (edit.ProposalIds is null || edit.ProposalIds.ToHashSet().SetEquals(prevPrep.ProposalIds)))
         {
             var curPropIds=edit.ProposalIds ?? prevPrep.ProposalIds;
             var expectedSeeds=remediatedBp.SuggestedModules.Select(m=>new ProposedModuleInput(
@@ -1064,6 +1064,11 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
                 var sameActor=string.Equals(lastActor,actor.Subject,StringComparison.Ordinal);
                 var designTextDiff=!string.IsNullOrWhiteSpace(edit.DesignText) &&
                     !string.Equals(edit.DesignText.Replace("\r\n","\n").Trim(),(beforePrep.DesignText ?? "").Replace("\r\n","\n").Trim(),StringComparison.Ordinal);
+                if(sameActor && currentStep>=4 && !designTextDiff)
+                {
+                    var alreadyAdv=beforePrep with{Step=currentStep,Next=WizardNext(currentStep,c[1]!),QuestionCatalog=ResolveQuestionCatalog(s,p,i,beforePrep)};
+                    return (alreadyAdv,currentStep,"已進入步驟 4（偵測到重複提交，已沿用最新有效設計，未重複執行分析或品質檢查）。");
+                }
                 if(!sameActor || currentStep!=3 || designTextDiff)
                     throw new StaleVersionException();
                 // Same actor re-submitting Step 3 after an in-page save/Quality Gate without conflicting edits -> sync latest RowVersion cleanly!
@@ -1118,17 +1123,40 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
                 return (savedState,3,$"尚有 {openBlockingBizQs.Length} 項本版核心必要業務問題待確認（{string.Join("；",openBlockingBizQs.Select(q=>q.Question).Take(2))}），因其直接影響核心邏輯實作，請先於下方確認方向後再按「下一步」。");
         }
 
+        // Step 2.5: Ensure any deterministic technical contract remediation (CapabilityMappings, missing device control/export ops,
+        //           result dimensions, state recovery, and stale proposal alignment) is ACTUALLY PERSISTED into the active design snapshot
+        //           before running or reusing Quality Gate (0 full DGX design re-runs!).
+        var preRemediated=TryPersistTechnicalRemediationPass(p,i,out var preRemSummary);
+        if(preRemediated)
+            savedState=Preparation(p,i);
+
         // Step 3: Check existing Quality Gate snapshot — REUSE if still current (0 duplicate DGX calls!)
         var existingQg=ReadDesignQualityGate(p,i);
         if(existingQg is {IsCurrent:true})
         {
-            if(string.Equals(existingQg.Report.QualityGate?.Verdict,"NEEDS_REVISION",StringComparison.OrdinalIgnoreCase))
-                return (savedState,3,"開發設計完整性檢查發現必須修正的問題（已依業務問題與 AI 技術設計分流顯示），請修正後再進入下一步。");
             if(existingQg.Report.QualityGate?.Verdict is "PASS" or "REVIEW_REQUIRED")
             {
                 var latestCase=Read(p,i);
                 var advanced=PrepareStep(p,i,latestCase.RowVersion,new PreparationEdit("navigate",Step:4));
                 return (advanced,4,null);
+            }
+            if(string.Equals(existingQg.Report.QualityGate?.Verdict,"NEEDS_REVISION",StringComparison.OrdinalIgnoreCase))
+            {
+                // Bounded 1-pass auto technical remediation ONLY if blockers are purely technical (not unresolved core business conflicts)
+                // AND persisting remediation actually changes the snapshot!
+                var hasBizConflict=existingQg.Report.QualityGate!.AnswerConsistencyFindings.Any(a=>a.FindingType is "OffTopic" or "Conflict" or "VersionConflict" or "Contradiction");
+                if(!hasBizConflict && !preRemediated && TryPersistTechnicalRemediationPass(p,i,out var postRemSummary))
+                {
+                    savedState=Preparation(p,i);
+                    preRemediated=true;
+                    preRemSummary=postRemSummary;
+                    // Fall through to Step 4/5 to re-run Quality Gate ONCE on the newly persisted snapshot!
+                }
+                else
+                {
+                    var topReasons=string.Join("；",existingQg.Report.QualityGate!.BlockingReasons.Take(2));
+                    return (savedState,3,$"開發設計完整性檢查發現必須修正的問題（已完成技術補正核對，不重複空轉）：{(string.IsNullOrWhiteSpace(topReasons) ? "請檢視下方阻擋項目" : topReasons)}。");
+                }
             }
         }
 
@@ -1139,22 +1167,111 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         if(!ai.Availability.Available || !ai.Availability.IsRealModel)
             return (savedState,3,"目前 DGX AI 離線且無符合目前設計的有效完整性檢查報告；依 Fail-Closed 原則無法略過檢查。");
 
-        // Step 5: Auto-run required Quality Gate (1 call, reusing confirmed scope & remediated blueprint)
+        // Step 5: Auto-run required Quality Gate ONCE on the persisted, reconciled design snapshot
         var newQg=await RunDesignQualityGateAsync(p,i,ct,savedState.DesignScope);
         if(string.Equals(newQg.Report.QualityGate?.Verdict,"NEEDS_REVISION",StringComparison.OrdinalIgnoreCase))
-            return (Preparation(p,i),3,"已完成開發設計完整性檢查：發現必須修正的問題（業務問題請工程師確認，技術缺口已列明 AI 補正方案），修正後即可進入下一步。");
+        {
+            // Bounded at most 1 automatic technical remediation + re-verification pass (NEVER infinite loop, NEVER forced PASS!)
+            var hasBizConflict=newQg.Report.QualityGate!.AnswerConsistencyFindings.Any(a=>a.FindingType is "OffTopic" or "Conflict" or "VersionConflict" or "Contradiction");
+            if(!hasBizConflict && !preRemediated && TryPersistTechnicalRemediationPass(p,i,out var retryRemSummary))
+            {
+                preRemediated=true;
+                preRemSummary=retryRemSummary;
+                newQg=await RunDesignQualityGateAsync(p,i,ct,savedState.DesignScope);
+            }
+        }
+
+        if(string.Equals(newQg.Report.QualityGate?.Verdict,"NEEDS_REVISION",StringComparison.OrdinalIgnoreCase))
+        {
+            var topReasons=string.Join("；",newQg.Report.QualityGate!.BlockingReasons.Take(2));
+            return (Preparation(p,i),3,$"已完成開發設計完整性檢查（自動技術補正已達上限 1 次，仍有實質阻擋項目未解）：{(string.IsNullOrWhiteSpace(topReasons) ? "請檢視下方阻擋項目" : topReasons)}。");
+        }
 
         if(newQg.Report.QualityGate?.Verdict is "PASS" or "REVIEW_REQUIRED")
         {
             var latestCase=Read(p,i);
             var advanced=PrepareStep(p,i,latestCase.RowVersion,new PreparationEdit("navigate",Step:4));
+            var remNote=preRemediated && !string.IsNullOrWhiteSpace(preRemSummary) ? $"（已自動完成並保存技術契約補正：{preRemSummary}）" : "";
             var msg=newQg.Report.QualityGate?.Verdict=="PASS"
-                ? "開發設計完整性檢查已通過，請確認設計並下載 AI-Ready 開發規格書。"
-                : "已完成開發設計完整性檢查（存在可接受之待確認風險），請於步驟 4 檢視並勾選確認。";
+                ? $"開發設計完整性檢查已通過{remNote}，請確認設計並下載 AI-Ready 開發規格書。"
+                : $"已完成開發設計完整性檢查{remNote}（存在可接受之待確認風險），請於步驟 4 檢視並勾選確認。";
             return (advanced,4,msg);
         }
 
         return (Preparation(p,i),3,"開發設計完整性檢查結果無效，已依 Fail-Closed 阻擋進入封存。");
+    }
+
+    private bool TryPersistTechnicalRemediationPass(Guid p,Guid i,out string summary)
+    {
+        summary="";
+        authorization.Require(actor,WorkspaceAction.AuthorDraft);
+        using var s=sessions.Open(actor.Subject);
+        Lock(s,p);
+        var c=Case(s,p,i);
+        if(c[1] is not ("Draft" or "ChangesRequested")) return false;
+        var aiSnap=ReadAiDesignAnalysisInSession(s,p,i);
+        if(aiSnap is not {IsCurrent:true, Report.DesignBlueprint: not null}) return false;
+
+        var curPrep=preparation.Read(s,p,i);
+        var curDraft=design.Read(s,p,i);
+        var catalog=ResolveQuestionCatalog(s,p,i,curPrep);
+        var concreteAnswers=curPrep.Answers
+            .Where(kv=>!string.IsNullOrWhiteSpace(kv.Value) && !IsUncertainAnswer(kv.Value))
+            .Select(kv=>(kv.Key, catalog.TryGetValue(kv.Key,out var qm)?qm.QuestionText:kv.Key, kv.Value))
+            .ToArray();
+
+        var origBp=aiSnap.Report.DesignBlueprint!;
+        var remBp=DesignContractConsistencyValidator.RemediateTechnicalDesign(origBp,curDraft.Text,concreteAnswers);
+        var origJson=JsonSerializer.Serialize(origBp);
+        var remJson=JsonSerializer.Serialize(remBp);
+        var bpChanged=!string.Equals(origJson,remJson,StringComparison.Ordinal);
+
+        // Also check if ProposalIds drifted from current remediated SuggestedModules
+        var propSyncEdit=EnrichAnswerSyncEdit(s,p,i,new PreparationEdit("answer-pending",ProposalIds:curPrep.ProposalIds),curPrep);
+        var propChanged=propSyncEdit.ProposalIds is {Length:>0} && !propSyncEdit.ProposalIds.ToHashSet().SetEquals(curPrep.ProposalIds);
+        if(!bpChanged && !propChanged) return false;
+
+        var nextCapAt=DateTimeOffset.UtcNow > aiSnap.Report.CapturedAt ? DateTimeOffset.UtcNow : aiSnap.Report.CapturedAt.AddSeconds(1);
+        var updatedReport=bpChanged ? aiSnap.Report with{DesignBlueprint=remBp, CapturedAt=nextCapAt} : aiSnap.Report;
+        var newArtifactKey=aiSnap.ArtifactKey;
+        var changes=new List<string>();
+        if(bpChanged)
+        {
+            var bytes=JsonSerializer.SerializeToUtf8Bytes(updatedReport);
+            var dig=Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+            var artId=Guid.NewGuid();
+            newArtifactKey=files.Put(p,i,artId,".json",bytes);
+            design.RecordAiAnalysis(s,p,i,RealDesignAiAuthor,dig,new ArtifactLocation("phase1-dev",newArtifactKey));
+            Event(s,p,i,"TechnicalRemediationPersisted",dig);
+            changes.Add("更新技術契約與功能承接映射");
+        }
+        if(propChanged) changes.Add("對齊最新採納模組與共用介面");
+
+        // Rebuild DesignText cleanly from the persisted remediated report while preserving any manual engineer edits!
+        var prevBaselineDraft=BuildEditableDesignDraft(aiSnap.Report,curPrep,curDraft.Text).Trim();
+        var nextDraft=BuildEditableDesignDraft(updatedReport,curPrep,curDraft.Text).Trim();
+        var curText=(curPrep.DesignText ?? "").Trim();
+        const string manualMarker="## 附錄：先前人工編修保留內容";
+        string finalDesignText=curText;
+        if(string.IsNullOrWhiteSpace(curText) || string.Equals(curText,prevBaselineDraft,StringComparison.Ordinal))
+            finalDesignText=nextDraft;
+        else if(curText.Contains(manualMarker,StringComparison.Ordinal))
+        {
+            var markerIdx=curText.IndexOf(manualMarker,StringComparison.Ordinal);
+            var combined=nextDraft+"\n\n"+curText[markerIdx..];
+            finalDesignText=combined.Length>48000 ? combined[..48000] : combined;
+        }
+        else
+            finalDesignText=nextDraft;
+
+        preparation.Edit(s,p,i,new PreparationEdit("answer-pending",DesignText:finalDesignText,ProposalIds:propSyncEdit.ProposalIds){
+            QuestionCatalogUpdates=propSyncEdit.QuestionCatalogUpdates,
+            ActiveAiQuestionIdsUpdate=propSyncEdit.ActiveAiQuestionIdsUpdate
+        });
+        s.Query("UPDATE reviews.review_case SET row_version=row_version+1 WHERE project_id=$1::uuid AND id=$2::uuid",p.ToString(),c[0]);
+        s.Commit();
+        summary=string.Join("、",changes);
+        return true;
     }
 
     public Guid Attach(Guid p,Guid i,long expected,string kind,string extension,byte[] bytes,Guid? previous,string? originalName=null)
@@ -1303,17 +1420,18 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
                         if(activeModNames.Contains(sm.Name.Trim()) && sm.CoveredCapabilities.Any(cid=>cid.Equals(cap.Id,StringComparison.OrdinalIgnoreCase) || cid.Equals(cap.Name,StringComparison.OrdinalIgnoreCase)))
                             ownerMods.Add(sm.Name.Trim());
                     foreach(var op in sealBp.OperationContracts)
-                        if(activeModNames.Contains(op.OwnerModule.Trim()) && op.CapabilityIds.Any(cid=>cid.Equals(cap.Id,StringComparison.OrdinalIgnoreCase)))
+                        if(activeModNames.Contains(op.OwnerModule.Trim()) && op.CapabilityIds.Any(cid=>cid.Equals(cap.Id,StringComparison.OrdinalIgnoreCase) || cid.Equals(cap.Name,StringComparison.OrdinalIgnoreCase)))
                             ownerMods.Add(op.OwnerModule.Trim());
                     foreach(var cm in sealBp.CapabilityMappings.Where(x=>x.CapabilityId.Equals(cap.Id,StringComparison.OrdinalIgnoreCase)))
                     {
                         if(!string.IsNullOrWhiteSpace(cm.PrimaryModule) && activeModNames.Contains(cm.PrimaryModule.Trim())) ownerMods.Add(cm.PrimaryModule.Trim());
                         foreach(var col in cm.CollaboratingModules) if(!string.IsNullOrWhiteSpace(col) && activeModNames.Contains(col.Trim())) ownerMods.Add(col.Trim());
                     }
-                    var capOps=sealBp.OperationContracts.Where(op=>activeModNames.Contains(op.OwnerModule.Trim()) && op.CapabilityIds.Any(cid=>cid.Equals(cap.Id,StringComparison.OrdinalIgnoreCase))).ToArray();
+                    var capOps=sealBp.OperationContracts.Where(op=>activeModNames.Contains(op.OwnerModule.Trim()) && op.CapabilityIds.Any(cid=>cid.Equals(cap.Id,StringComparison.OrdinalIgnoreCase) || cid.Equals(cap.Name,StringComparison.OrdinalIgnoreCase))).ToArray();
                     var subItems=AiReadySpecBuilder.ExtractCompositeToolSubItems(cap);
-                    var haystack=string.Join(" ",ownerMods.Concat(capOps.Select(o=>$"{o.OwnerModule} {o.Name} {o.SourceEvidence}")));
-                    var missingSub=subItems.Where(si=>!DesignContractConsistencyValidator.MatchesExternalToolSubItem(haystack,si)).ToArray();
+                    var ownerDetails=sealBp.SuggestedModules.Where(sm=>ownerMods.Contains(sm.Name.Trim())).Select(sm=>$"{sm.Name} {sm.Responsibility} {sm.InterfaceContract} {sm.ExternalTechnology}");
+                    var haystack=string.Join(" ",ownerMods.Concat(ownerDetails).Concat(capOps.Select(o=>$"{o.OwnerModule} {o.Name} {o.SourceEvidence}")));
+                    var missingSub=subItems.Length>=2 ? subItems.Where(si=>!DesignContractConsistencyValidator.MatchesExternalToolSubItem(haystack,si)).ToArray() : Array.Empty<string>();
                     if(ownerMods.Count==0 || (sealBp.OperationContracts.Length>0 && capOps.Length==0) || missingSub.Length>0)
                         uncoveredList.Add($"{cap.Id} {cap.Name}");
                 }
