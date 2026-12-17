@@ -4900,6 +4900,20 @@ checks.Add(("Web Form & Sync Fix 3: GuidedDesign single-action form contract, Pr
     return Task.CompletedTask;
 }));
 
+checks.Add(("Step 4 UI/Backend Parity: GuidedDesign Step 4 s4BlockingQs uses BlocksStepAdvanceForScope (matching Step 3 & ConfirmEngineering) and binds both checkboxes to step4BlockedByGate", () => {
+    var rootDir = new DirectoryInfo(AppContext.BaseDirectory);
+    while (rootDir is not null && !File.Exists(Path.Combine(rootDir.FullName, "AI-SQG.sln"))) rootDir = rootDir.Parent;
+    Assert(rootDir is not null);
+    var razor = File.ReadAllText(Path.Combine(rootDir!.FullName, "src/AI.SQG.Host/Components/GuidedDesign.razor"));
+    var s4Idx = razor.IndexOf("var s4BlockingQs =", StringComparison.Ordinal);
+    Assert(s4Idx > 0);
+    var s4Chunk = razor.Substring(s4Idx, 600);
+    Assert(s4Chunk.Contains("BlocksStepAdvanceForScope(q, State.DesignScope, s4Bp!)"));
+    Assert(!s4Chunk.Contains("q.BlocksConfirmation"));
+    Assert(razor.Contains("name=\"acknowledgeRisks\" required disabled=\"@step4BlockedByGate\""));
+    return Task.CompletedTask;
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {

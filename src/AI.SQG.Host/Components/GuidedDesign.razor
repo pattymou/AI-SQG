@@ -1853,10 +1853,10 @@
                             ? DesignContractConsistencyValidator.RemediateTechnicalDesign(rawS4Bp, View.Draft.Text, s4ConfirmedAnswers)
                             : null;
                         var s4ActiveMods = View.Draft.Proposals.Where(m => State.ProposalIds.Contains(m.ProposalId)).ToArray();
-                        var s4ActiveNames = s4ActiveMods.Select(m => m.Responsibility).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        var s4ActiveNames = s4ActiveMods.Select(m => m.Responsibility.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
                         var s4BlockingQs = (s4Bp?.ClarifyingQuestions ?? [])
-                            .Where(q => q.BlocksConfirmation
-                                && (!State.Answers.TryGetValue("ai:" + q.Id, out var a) || AiReadySpecBuilder.IsUncertainText(a))
+                            .Where(q => DesignContractConsistencyValidator.BlocksStepAdvanceForScope(q, State.DesignScope, s4Bp!)
+                                && (!State.Answers.TryGetValue("ai:" + q.Id, out var a) || string.IsNullOrWhiteSpace(a) || AiReadySpecBuilder.IsUncertainText(a))
                                 && !s4ConfirmedAnswers.Any(ca => DesignContractConsistencyValidator.IsSemanticallyOverlapping(q.Question, q.SourceReference, $"{ca.Item2} {ca.Value}", ca.Key)))
                             .ToArray();
                         var s4UncoveredCaps = (s4Bp?.CapabilityMappings ?? [])
@@ -2046,7 +2046,7 @@
                             @if (step4NeedsRiskAck)
                             {
                                 <label class="check-row mt-10">
-                                    <input type="checkbox" name="acknowledgeRisks" required />
+                                    <input type="checkbox" name="acknowledgeRisks" required disabled="@step4BlockedByGate" />
                                     <span><strong>我已檢視上述 REVIEW_REQUIRED 風險項目</strong>，同意納入第 13 節待確認與整合阻擋清單並於開發階段追蹤解決（此非公司獨立品質核准）。</span>
                                 </label>
                             }
@@ -2075,7 +2075,7 @@
                         @if (Mutable)
                         {
                             <button type="submit" form="step4-confirm-form" disabled="@step4BlockedByGate">
-                                @(step4BlockedByGate ? "請先回步驟 3 通過設計品質 Gate 檢查" : "確認設計並產生開發設計文件 →")
+                                @(step4BlockedByGate ? (s4BlockingQs.Length > 0 ? "請先回步驟 3 確認核心業務問題" : s4UncoveredCaps.Length > 0 ? "請先回步驟 3 補齊必要功能承接模組" : "請先回步驟 3 通過設計品質 Gate 檢查") : "確認設計並產生開發設計文件 →")
                             </button>
                         }
                     </div>
