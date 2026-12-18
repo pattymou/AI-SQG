@@ -5124,6 +5124,302 @@ checks.Add(("Exception Plain UI & Supplement Entry: Step 3 renders all 7 plain-C
 }));
 
 
+
+// Task 1 (Non-Indoor Cold-Chain Sensor): StateMachine vs ErrorCode continue-on-single-point consistency
+checks.Add(("Task 1 (Cold-Chain Sensor Non-Indoor): StateMachine continue-vs-fatal transitions, AllowedTransitions & assertions reconciled cleanly", async () =>
+{
+    await Task.Yield();
+    var sensorBp = new AiDesignBlueprint(
+        "冷鏈倉儲溫濕度巡檢自動化系統",
+        "倉管人員啟動多艙點感測器巡檢並彙整冷鏈報表",
+        new AiFlowchartAnalysis(true, "ReadSuccess",
+            ["連線感測器", "讀取艙點溫度", "彙整批次資料", "產出報表"],
+            ["連線->讀溫->彙整->報表"],
+            ["溫度讀取異常時記錄缺測並繼續下一個艙點"],
+            ["感測器 -> 溫度讀值 -> 報表"],
+            ["感測器"],
+            ["溫度感測器讀取失敗或數值異常時的處理"],
+            ["單點異常記錄後繼續，連續故障中止"], []),
+        "巡檢異常記錄缺測並繼續",
+        "ColdChainOrchestrator 透過 ITempSensorPort 與 ReportExporter 分層協作",
+        [
+            new AiSuggestedModule("ColdChainOrchestrator", "協調冷鏈巡檢流程", "RunInspection", "ITempSensorPort, IBatchReporter", "流程控制", "新建", "Core") { ModuleRole = "Orchestrator", CoveredCapabilities = ["cap_01"] },
+            new AiSuggestedModule("TempSensorAdapter", "讀取冷鏈感測器溫度", "ReadTemperature", "", "外部感測隔離", "新建", "Adapter") { ModuleRole = "ExternalAdapter", SharedInterface = "ITempSensorPort", CoveredCapabilities = ["cap_02"] },
+            new AiSuggestedModule("BatchReporter", "輸出冷鏈報表", "ExportBatch", "", "報表處理", "新建", "Core") { ModuleRole = "DataProcessing", SharedInterface = "IBatchReporter", CoveredCapabilities = ["cap_03"] }
+        ],
+        "模組分層清晰", "異常記錄並安全停止", ["實作巡檢流程"], ["溫度異常時記錄並繼續"], [])
+    {
+        RequiredCapabilities = [
+            new("cap_01", "批次巡檢流程", "流程圖", true, "艙點清單 -> 巡檢結果", "無", "單點異常繼續", "完成全部艙點巡檢", false),
+            new("cap_02", "感測器溫度讀取", "流程圖", true, "艙點編號 -> 溫度數值", "感測器", "單點失敗記錄缺測並繼續", "回傳溫度讀值", false),
+            new("cap_03", "冷鏈報表輸出", "流程圖", true, "巡檢結果 -> CSV", "無", "輸出失敗提示", "產出報表", false)
+        ],
+        SharedInterfaces = [
+            new("ITempSensorPort", "抽象化溫度感測器讀取", "ReadTemperature(zoneId: string) -> Result<double>", ["TempSensorAdapter"], "任意感測器實作", []),
+            new("IBatchReporter", "抽象化報表匯出", "ExportBatch(batch: InspectionBatch) -> Result<string>", ["BatchReporter"], "任意報表格式", [])
+        ],
+        CoreDataModels = [
+            new("SensorReading", "ZoneId: string, Temperature: double?, TempValid: bool, TempErrorCode: string?, Unit: string, Timestamp: DateTime", "屬於批次", "Temperature 範圍 -40 到 80")
+        ],
+        OperationContracts = [
+            new("op_01", "ColdChainOrchestrator", "RunInspection", "系統", [new("batchId", "Guid", true)], "Result<bool>", [], "{batchId}:Run", true, "流程圖", ["cap_01"]),
+            new("op_02", "TempSensorAdapter", "ReadTemperature", "系統", [new("zoneId", "string", true)], "Result<double>", ["TEMP_READ_FAILED"], "{zoneId}:ReadTemp", true, "流程圖", ["cap_02"]),
+            new("op_03", "BatchReporter", "ExportBatch", "系統", [new("batchId", "Guid", true)], "Result<string>", [], "{batchId}:Export", false, "流程圖", ["cap_03"])
+        ],
+        ErrorCodeCatalog = [
+            new("TEMP_READ_FAILED", "感測器溫度讀取失敗", "Hardware", true, "將 Temperature 設為 null、標記 TempValid=false 並記錄錯誤碼 `TEMP_READ_FAILED`；單點異常記錄後依策略續跑下一艙點，連續不可恢復錯誤時再轉入 FAILED。", "流程圖")
+        ],
+        StateLifecycles = [
+            new("InspectionBatch",
+                ["IDLE", "TEMP_READING", "BATCH_AGGREGATION", "COMPLETED", "FAILED"],
+                ["IDLE -> TEMP_READING（觸發：Start）", "TEMP_READING -> BATCH_AGGREGATION（觸發：TempReadSuccess）", "TEMP_READING -> FAILED（觸發：TempReadFail）", "BATCH_AGGREGATION -> COMPLETED（觸發：Done）"],
+                "單點局部異常記錄錯誤並續跑後續步驟，僅於不可恢復時轉移至 FAILED。")
+            {
+                Id = "sl_cold",
+                Transitions = [
+                    new("IDLE", "TEMP_READING", "Start", "系統", false),
+                    new("TEMP_READING", "BATCH_AGGREGATION", "TempReadSuccess", "系統", false),
+                    new("TEMP_READING", "FAILED", "TempReadFail", "系統", true),
+                    new("BATCH_AGGREGATION", "COMPLETED", "Done", "系統", false)
+                ]
+            }
+        ],
+        AcceptanceAssertions = [
+            new("ac_01", "cap_02", "感測器單點讀取失敗", "呼叫 TempSensorAdapter.ReadTemperature", "回傳 TEMP_READ_FAILED 並將 Temperature 設為 null", "TEMP_READ_FAILED", "流程圖")
+        ]
+    };
+
+    var preFindings = DesignContractConsistencyValidator.Validate(sensorBp, designScope: "CoreWithMockableExternals");
+    Assert(preFindings.Any(f => f.Category == "StateMachineRecoveryContradiction" && f.IsBlocking),
+        "Unguarded TEMP_READING -> FAILED transition must trigger blocking StateMachineRecoveryContradiction");
+
+    var remBp = DesignContractConsistencyValidator.RemediateTechnicalDesign(sensorBp, "冷鏈倉儲巡檢", []);
+    var sl = remBp.StateLifecycles[0];
+    Assert(sl.Transitions.Any(t => t.FromState == "TEMP_READING" && t.ToState == "BATCH_AGGREGATION" && t.Trigger.Contains("SinglePointAnomalyContinue", StringComparison.OrdinalIgnoreCase)),
+        "Remediated StateLifecycle must include explicit single-point anomaly continue transition");
+    Assert(sl.Transitions.Any(t => t.FromState == "TEMP_READING" && t.ToState == "FAILED" && t.Trigger.Contains("UnrecoverableFail", StringComparison.OrdinalIgnoreCase)),
+        "Remediated StateLifecycle FAILED transition must be guarded as unrecoverable/consecutive");
+    Assert(sl.AllowedTransitions.Any(a => a.Contains("SinglePointAnomalyContinue", StringComparison.OrdinalIgnoreCase)) &&
+           sl.AllowedTransitions.Any(a => a.Contains("UnrecoverableFail", StringComparison.OrdinalIgnoreCase)),
+        "AllowedTransitions must remain 100% synchronized with Transitions");
+    Assert(remBp.AcceptanceAssertions.Any(a => a.ExpectedErrorCode == "TEMP_READ_FAILED" && a.Then.Contains("BATCH_AGGREGATION") && a.Then.Contains("FAILED")),
+        "Remediated assertions must cover both single-point continue and unrecoverable FAILED paths");
+
+    var postFindings = DesignContractConsistencyValidator.Validate(remBp, designScope: "CoreWithMockableExternals");
+    Assert(!postFindings.Any(f => f.Category == "StateMachineRecoveryContradiction"),
+        "StateMachineRecoveryContradiction must be resolved after incremental remediation");
+}));
+
+// Task 2 (Non-Indoor Payment & Logistics Gateway): Boilerplate-only Result DTO & Setup-only Port/Adapter
+checks.Add(("Task 2 (Payment & Logistics Non-Indoor): Boilerplate Result DTO enriched from CoreDataModels & setup-only Port gains abstract execution op", async () =>
+{
+    await Task.Yield();
+    var commerceBp = new AiDesignBlueprint(
+        "跨境電商收款與物流派件整合系統",
+        "系統整合第三方金流扣款與物流派件回傳運單結果",
+        new AiFlowchartAnalysis(true, "ReadSuccess",
+            ["驗證訂單", "呼叫金流扣款", "呼叫物流派件", "記錄交易與運單"],
+            ["驗證->扣款->派件->記錄"], [], ["訂單 -> 扣款金額與運單結果"], ["金流 API", "物流 API"], [], [], []),
+        "訂單扣款後自動派件",
+        "OrderOrchestrator 透過 IPaymentPort 與 ICarrierPort 隔離外部金流與物流 API",
+        [
+            new AiSuggestedModule("OrderOrchestrator", "協調訂單扣款與派件", "ProcessOrder", "IPaymentPort, ICarrierPort", "流程協調", "新建", "Core") { ModuleRole = "Orchestrator", CoveredCapabilities = ["cap_ord"] },
+            new AiSuggestedModule("PaymentGatewayAdapter", "執行外部金流扣款並回傳金額與結果", "ExecuteCharge", "", "金流隔離", "新建", "Adapter") { ModuleRole = "ExternalAdapter", SharedInterface = "IPaymentPort", CoveredCapabilities = ["cap_pay"] },
+            new AiSuggestedModule("CarrierAdapter", "整合外部物流平台執行派件並取得運單數據", "InitializeAndConfigure", "", "物流隔離", "新建", "Adapter") { ModuleRole = "ExternalAdapter", SharedInterface = "ICarrierPort", CoveredCapabilities = ["cap_ship"] }
+        ],
+        "外部金流與物流皆透過 Port 隔離", "失敗時記錄結構化錯誤碼", ["實作收款與派件"], ["扣款回傳有效金額", "派件回傳運單結果"], [])
+    {
+        RequiredCapabilities = [
+            new("cap_ord", "訂單結帳編排", "需求", true, "訂單 -> 結帳狀態", "無", "異常回滾", "完成訂單流程", false),
+            new("cap_pay", "金流扣款與金額回報", "需求", true, "付款參數 -> 扣款金額與交易結果資料", "外部金流 API", "扣款失敗回報", "呼叫 ExecuteCharge 回傳 PaymentResult 且金額數據有效", false),
+            new("cap_ship", "物流平台整合與派件執行", "需求", true, "物流設定與收件資料 -> 派件執行狀態與測試結果數據", "外部物流 API", "派件失敗重試", "能初始化物流介面並執行派件作業回傳運單結果", false)
+        ],
+        SharedInterfaces = [
+            new("IPaymentPort", "抽象化金流扣款介面", "ExecuteCharge(orderId: Guid) -> Result<PaymentResult>", ["PaymentGatewayAdapter"], "任意金流服務", ["實機金流簽章格式待補"]),
+            new("ICarrierPort", "抽象化物流派件介面", "InitializeAndConfigure(apiVersion: string, merchantId: string) -> Result<bool>", ["CarrierAdapter"], "任意物流平台", ["實機物流端點格式待補"])
+        ],
+        CoreDataModels = [
+            new("PaymentRecord", "Id: Guid, Amount: decimal, Currency: string, Unit: string, IsValid: bool, ErrorCode: string?, Timestamp: DateTime", "屬於訂單", "Amount 必須大於 0")
+        ],
+        DtoContracts = [
+            new("dto_pay", "PaymentResult", [
+                new("Success", "Boolean", true, "執行是否成功"),
+                new("Message", "String", false, "回傳訊息")
+            ], "舊版僅含狀態欄位之 DTO")
+        ],
+        OperationContracts = [
+            new("op_ord", "OrderOrchestrator", "ProcessOrder", "系統", [new("orderId", "Guid", true)], "Result<bool>", [], "{orderId}:Process", true, "需求", ["cap_ord"]),
+            new("op_pay", "PaymentGatewayAdapter", "ExecuteCharge", "系統", [new("orderId", "Guid", true)], "Result<PaymentResult>", ["PAYMENT_FAILED"], "{orderId}:Charge", true, "需求", ["cap_pay"]),
+            new("op_ship", "CarrierAdapter", "InitializeAndConfigure", "系統", [new("apiVersion", "string", true), new("merchantId", "string", true)], "Result<bool>", ["CARRIER_INIT_FAILED"], "{merchantId}:Init", true, "需求", ["cap_ship"])
+        ],
+        ErrorCodeCatalog = [
+            new("PAYMENT_FAILED", "金流扣款失敗", "ExternalTool", true, "記錄錯誤並提示重試", "需求"),
+            new("CARRIER_INIT_FAILED", "物流初始化失敗", "ExternalTool", false, "記錄錯誤並停止派件", "需求")
+        ],
+        AcceptanceAssertions = [
+            new("ac_pay", "cap_pay", "金流參數有效", "呼叫 PaymentGatewayAdapter.ExecuteCharge", "返回 PaymentResult 且扣款金額數據有效", "", "需求"),
+            new("ac_ship", "cap_ship", "物流設定有效", "呼叫 CarrierAdapter.InitializeAndConfigure", "返回 true 且初始化成功", "", "需求")
+        ]
+    };
+
+    var preFindings = DesignContractConsistencyValidator.Validate(commerceBp, designScope: "CoreWithMockableExternals");
+    Assert(preFindings.Any(f => f.Category == "IncompleteOperationResultDto" && f.IsBlocking && f.Location.Contains("PaymentResult")),
+        "Boilerplate-only PaymentResult DTO must trigger blocking IncompleteOperationResultDto");
+    Assert(preFindings.Any(f => f.Category == "SetupOnlyInterfaceMissingExecutionOp" && f.IsBlocking && f.Location.Contains("CarrierAdapter")),
+        "Setup-only CarrierAdapter/ICarrierPort owning cap_ship must trigger blocking SetupOnlyInterfaceMissingExecutionOp");
+
+    var remBp = DesignContractConsistencyValidator.RemediateTechnicalDesign(commerceBp, "跨境電商收款與物流派件", []);
+    var payDto = remBp.DtoContracts.First(d => d.Name == "PaymentResult");
+    Assert(payDto.Fields.Any(f => f.Name.Equals("Amount", StringComparison.OrdinalIgnoreCase)),
+        "PaymentResult must inherit verified Amount field from CoreDataModels.PaymentRecord");
+    Assert(payDto.Fields.Any(f => f.Name.Equals("Unit", StringComparison.OrdinalIgnoreCase)) && payDto.Fields.Any(f => f.Name.Equals("IsValid", StringComparison.OrdinalIgnoreCase)),
+        "PaymentResult must include Unit and IsValid fields");
+
+    var carrierOps = remBp.OperationContracts.Where(o => o.OwnerModule == "CarrierAdapter").ToArray();
+    Assert(carrierOps.Any(o => o.Name == "InitializeAndConfigure") && carrierOps.Length >= 2,
+        "CarrierAdapter must preserve InitializeAndConfigure AND gain an abstract core execution operation");
+    var carrierPort = remBp.SharedInterfaces.First(si => si.InterfaceName == "ICarrierPort");
+    var newCarrierOp = carrierOps.First(o => o.Name != "InitializeAndConfigure");
+    Assert(carrierPort.ContractOperations.Contains(newCarrierOp.Name, StringComparison.Ordinal),
+        "ICarrierPort.ContractOperations must stay synced with new abstract execution operation");
+    Assert(remBp.AcceptanceAssertions.Any(a => a.When.Contains($"CarrierAdapter.{newCarrierOp.Name}", StringComparison.Ordinal)),
+        "New core execution operation must have an executable Mock acceptance assertion");
+
+    var postFindings = DesignContractConsistencyValidator.Validate(remBp, designScope: "CoreWithMockableExternals");
+    Assert(!postFindings.Any(f => f.Category is "IncompleteOperationResultDto" or "SetupOnlyInterfaceMissingExecutionOp"),
+        "Both Task 2 blocking findings must clear after incremental remediation");
+}));
+
+// Task 3 (Non-Indoor Telemetry Aggregator): Assertion Module.Method validation + Internal Standardization vs External Raw Output Format
+checks.Add(("Task 3 (Telemetry Aggregator Non-Indoor): Invalid Module.Method assertion blocked & repaired, internal vs external standardization separated", async () =>
+{
+    await Task.Yield();
+    var telemetryBp = new AiDesignBlueprint(
+        "工廠設備多協定遙測彙整平台",
+        "同時收集 Modbus 與 OPC-UA 設備數據並由 DataAggregator 輸出統一標準化報表",
+        new AiFlowchartAnalysis(true, "ReadSuccess",
+            ["讀取 Modbus", "讀取 OPC-UA", "彙整標準化輸出"],
+            ["讀取->彙整"], [], ["設備原始數值 -> 統一報表"], ["Modbus", "OPC-UA"],
+            ["Modbus 與 OPC-UA 設備回傳結果的標準化格式定義"], [], []),
+        "多協定收集後統一標準化",
+        "DataAggregator 彙整 IModbusPort 與 IOpcUaPort 數據",
+        [
+            new AiSuggestedModule("DataAggregator", "標準化並產出彙整報表", "GenerateSummary", "IModbusPort, IOpcUaPort", "報表彙整", "新建", "Core") { ModuleRole = "DataProcessing", SharedInterface = "IDataAggregator", CoveredCapabilities = ["cap_agg"] },
+            new AiSuggestedModule("ModbusAdapter", "連線並讀取 Modbus 設備", "InitializeAndConfigure", "", "外部協定隔離", "新建", "Adapter") { ModuleRole = "ExternalAdapter", SharedInterface = "IModbusPort", CoveredCapabilities = ["cap_mod"] },
+            new AiSuggestedModule("OpcUaAdapter", "連線並讀取 OPC-UA 設備", "ReadNode", "", "外部協定隔離", "新建", "Adapter") { ModuleRole = "ExternalAdapter", SharedInterface = "IOpcUaPort", CoveredCapabilities = ["cap_opc"] }
+        ],
+        "介面隔離良好", "異常記錄錯誤碼", ["實作彙整模組"], ["標準化輸出格式一致"], [])
+    {
+        RequiredCapabilities = [
+            new("cap_agg", "多協定數據標準化與彙整", "流程圖", true, "設備數值 -> 標準化報表", "無", "記錄錯誤", "統一輸出格式", false),
+            new("cap_mod", "Modbus 設備連線初始化", "流程圖", true, "連線設定 -> 連線狀態", "Modbus 設備", "連線失敗報錯", "完成連線初始化", false),
+            new("cap_opc", "OPC-UA 節點讀取", "流程圖", true, "節點 ID -> 數值", "OPC-UA 設備", "讀取失敗報錯", "回傳節點讀值", false)
+        ],
+        SharedInterfaces = [
+            new("IDataAggregator", "抽象化報表彙整介面", "GenerateSummary(records: List<TelemetryRecord>) -> Result<string>", ["DataAggregator"], "任意報表輸出器", ["Modbus 與 OPC-UA 設備回傳結果的標準化格式定義"]),
+            new("IModbusPort", "抽象化 Modbus 介面", "InitializeAndConfigure(host: string) -> Result<bool>", ["ModbusAdapter"], "任意 Modbus 實作", ["實機暫存器位址待補"]),
+            new("IOpcUaPort", "抽象化 OPC-UA 介面", "ReadNode(nodeId: string) -> Result<double>", ["OpcUaAdapter"], "任意 OPC-UA 實作", ["實機節點命名空間待補"])
+        ],
+        CoreDataModels = [
+            new("TelemetryRecord", "SourceTool: string, Value: double, Unit: string, IsValid: bool, ErrorCode: string?, SchemaVersion: string", "統一遙測模型", "所有來源須標準化為統一 Unit 與 SchemaVersion")
+        ],
+        OperationContracts = [
+            new("op_agg", "DataAggregator", "GenerateSummary", "系統", [new("records", "List<TelemetryRecord>", true)], "Result<string>", ["AGG_FAILED"], "{batchId}:Summary", false, "流程圖", ["cap_agg"]),
+            new("op_mod", "ModbusAdapter", "InitializeAndConfigure", "系統", [new("host", "string", true)], "Result<bool>", ["MODBUS_FAILED"], "{host}:Init", true, "流程圖", ["cap_mod"]),
+            new("op_opc", "OpcUaAdapter", "ReadNode", "系統", [new("nodeId", "string", true)], "Result<double>", ["OPC_FAILED"], "{nodeId}:Read", true, "流程圖", ["cap_opc"])
+        ],
+        ErrorCodeCatalog = [
+            new("AGG_FAILED", "彙整失敗", "System", false, "記錄錯誤並通知管理員", "流程圖"),
+            new("MODBUS_FAILED", "ExternalTool", "Modbus 連線異常且重試耗盡之錯誤描述", true, "受控重試 3 次後回傳結構化錯誤", "流程圖"),
+            new("OPC_FAILED", "OPC-UA 讀取失敗", "ExternalTool", true, "記錄錯誤並標記缺測", "流程圖")
+        ],
+        AcceptanceAssertions = [
+            new("ac_ex_01", "ExceptionPath:EX-01", "多協定來源回傳數據", "呼叫 DataAggregator.InitializeAndConfigure 執行標準化與彙整輸出", "輸出結果符合 SchemaVersion、SourceTool、Unit 與 IsValid/ErrorCode", "", "Flowchart.MissingOrExceptionPaths[1]")
+        ]
+    };
+
+    var preFindings = DesignContractConsistencyValidator.Validate(telemetryBp, designScope: "CoreWithMockableExternals");
+    Assert(preFindings.Any(f => f.Category == "AssertionInvalidOperationRef" && f.IsBlocking && f.Description.Contains("DataAggregator.InitializeAndConfigure")),
+        "Broken cross-module assertion ref DataAggregator.InitializeAndConfigure must trigger blocking AssertionInvalidOperationRef");
+    var preEx = DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(telemetryBp, ["DataAggregator", "ModbusAdapter", "OpcUaAdapter"], null, "CoreWithMockableExternals");
+    Assert(preEx.Length == 1 && preEx[0].StatusCode == "TechnicalGapPending" && preEx[0].BlocksProgression,
+        "ExceptionPath EX-01 must NOT be marked AiResolved when its only assertion references a wrong module method");
+
+    var remBp = DesignContractConsistencyValidator.RemediateTechnicalDesign(telemetryBp, "工廠多協定遙測彙整", []);
+    var fixedAsrt = remBp.AcceptanceAssertions.First(a => a.Id == "ac_ex_01");
+    Assert(fixedAsrt.When.Contains("DataAggregator.GenerateSummary", StringComparison.Ordinal) && !fixedAsrt.When.Contains("InitializeAndConfigure", StringComparison.Ordinal),
+        $"Expected DataAggregator.GenerateSummary, got: {fixedAsrt.When}");
+    var fixedErr = remBp.ErrorCodeCatalog.First(e => e.Code == "MODBUS_FAILED");
+    Assert(fixedErr.Category == "ExternalTool" && fixedErr.Meaning.Contains("Modbus"),
+        $"Swapped Meaning/Category should be sanitized: Category={fixedErr.Category}, Meaning={fixedErr.Meaning}");
+    var aggPort = remBp.SharedInterfaces.First(si => si.InterfaceName == "IDataAggregator");
+    Assert(aggPort.UnverifiedCapabilities.Length == 0, "Resolved internal standardization must be cleared from internal IDataAggregator.UnverifiedCapabilities");
+    var modPort = remBp.SharedInterfaces.First(si => si.InterfaceName == "IModbusPort");
+    Assert(modPort.UnverifiedCapabilities.Any(u => u.Contains("原始輸出", StringComparison.Ordinal)),
+        "External IModbusPort must track external raw output format pending live spec separately");
+
+    var postFindings = DesignContractConsistencyValidator.Validate(remBp, designScope: "CoreWithMockableExternals");
+    Assert(!postFindings.Any(f => f.Category == "AssertionInvalidOperationRef"), "AssertionInvalidOperationRef must clear after remediation");
+    var postEx = DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(remBp, ["DataAggregator", "ModbusAdapter", "OpcUaAdapter"], null, "CoreWithMockableExternals");
+    Assert(postEx.Length == 1 && postEx[0].StatusCode == "AiResolved" && !postEx[0].BlocksProgression, "EX-01 must now be cleanly AiResolved");
+
+    var md = AiReadySpecBuilder.Build(new AiReadySpecInput(
+        "Telemetry", 1, "EngineerConfirmedDEV", "v1", "b1", "sha1", "eng", "2026-12-18",
+        "工廠設備多協定遙測彙整平台", "", "CoreWithMockableExternals", DateTimeOffset.UtcNow,
+        new AiAnalysisReport("ai-analysis-output/1.0", "d1", "dgx", "qwen3.8:27b", AiAnalysisTask.Design, DateTimeOffset.UtcNow, []) { DesignBlueprint = remBp },
+        "ai-sha1", false, null, null, null,
+        [
+            new AdoptedModuleSpec("DataAggregator", "Core", "IDataAggregator", "彙整報表", "高", "獨立"),
+            new AdoptedModuleSpec("ModbusAdapter", "Adapter", "IModbusPort", "Modbus", "高", "獨立"),
+            new AdoptedModuleSpec("OpcUaAdapter", "Adapter", "IOpcUaPort", "OPC-UA", "高", "獨立")
+        ],
+        [], [], []));
+    var sec13Idx = md.IndexOf("## 13.", StringComparison.Ordinal);
+    var sec14Idx = md.IndexOf("## 14.", StringComparison.Ordinal);
+    var sec13 = md[sec13Idx..sec14Idx];
+    Assert(!sec13.Contains("IDataAggregator：Modbus 與 OPC-UA", StringComparison.Ordinal),
+        "MD Section 13 must NOT emit resolved internal IDataAggregator standardization gap");
+    Assert(sec13.Contains("[外部工具原始輸出／實機規格待補]", StringComparison.Ordinal),
+        "MD Section 13 must cleanly label external raw tool output format as separate ExternalSpecPending");
+}));
+
+// Task 4: Formal 14-Section MD Structure Cleanup (NO embedded ## 1..10 inside Section 4, manual notes preserved with demoted headings)
+checks.Add(("Task 4 (Formal 14-Chapter MD Cleanup): Strictly 14 top-level ## chapters, zero nested 10-section draft, ReuseAndModularityAssessment & manual appendix preserved", async () =>
+{
+    await Task.Yield();
+    var sampleBp = new AiDesignBlueprint(
+        "自動倉儲盤點系統", "倉管員執行條碼掃描盤點",
+        new AiFlowchartAnalysis(true, "ReadSuccess",
+            ["啟動掃描", "比對庫存", "產出盤點單"], ["掃描->比對->產出"], ["條碼模糊時手動重掃"], ["條碼 -> 盤點單"], [], [], [], []),
+        "簡化盤點流程", "InventoryService 協調 BarcodeScannerAdapter",
+        [new AiSuggestedModule("InventoryService", "執行庫存盤點核心邏輯", "RunAudit", "", "核心", "新建", "Core") { ModuleRole = "CoreImplementation", CoveredCapabilities = ["cap_inv"] }],
+        "單一核心模組重用既有掃描規格", "條碼異常提示重掃", ["開發盤點模組"], ["掃描成功產出盤點單"], [])
+    {
+        RequiredCapabilities = [new("cap_inv", "條碼盤點", "需求", true, "條碼 -> 盤點單", "無", "提示重掃", "盤點單正確", false)]
+    };
+    var report = new AiAnalysisReport("ai-analysis-output/1.0", "d2", "dgx", "qwen3.8:27b", AiAnalysisTask.Design, DateTimeOffset.UtcNow, []) { DesignBlueprint = sampleBp };
+    var autoTenSectionDraft = DesignMaturityGateEvaluator.BuildEditableDesignDraft(report, "CoreWithMockableExternals", null, "自動倉儲盤點系統")
+        + "\n\n## 附錄：先前人工編修保留內容\n\n## 倉管補充規則\n- 盤點差異超過 5% 須高亮顯示。";
+
+    var md = AiReadySpecBuilder.Build(new AiReadySpecInput(
+        "WarehouseAudit", 1, "EngineerConfirmedDEV", "v1", "b1", "sha2", "eng", "2026-12-18",
+        "自動倉儲盤點系統", autoTenSectionDraft, "CoreWithMockableExternals", DateTimeOffset.UtcNow,
+        report, "ai-sha2", false, null, null, null,
+        [new AdoptedModuleSpec("InventoryService", "Core", "RunAudit", "核心", "高", "獨立")],
+        [], [], []));
+
+    var h2Matches = System.Text.RegularExpressions.Regex.Matches(md, @"(?m)^## .*$")
+        .Select(m => m.Value.Trim()).ToArray();
+    Assert(h2Matches.Length == 14, $"Formal MD must have EXACTLY 14 top-level ## chapters, found {h2Matches.Length}: {string.Join(" | ", h2Matches)}");
+    for (var n = 1; n <= 14; n++)
+        Assert(h2Matches[n - 1].StartsWith($"## {n}. ", StringComparison.Ordinal), $"Chapter {n} heading mismatch: {h2Matches[n - 1]}");
+    Assert(!md.Contains("## 1. 需求及功能範圍", StringComparison.Ordinal) && !md.Contains("## 4. 模組職責分工", StringComparison.Ordinal),
+        "Auto-generated 10-section draft headings must NEVER be embedded inside Section 4");
+    Assert(md.Contains("單一核心模組重用既有掃描規格", StringComparison.Ordinal),
+        "ReuseAndModularityAssessment from blueprint must be preserved in Section 4");
+    Assert(md.Contains("盤點差異超過 5% 須高亮顯示", StringComparison.Ordinal) && md.Contains("#### 倉管補充規則", StringComparison.Ordinal),
+        "Genuine manual appendix notes must be preserved with inner ## headings demoted to ####");
+}));
 var failed = 0;
 foreach (var check in checks)
 {

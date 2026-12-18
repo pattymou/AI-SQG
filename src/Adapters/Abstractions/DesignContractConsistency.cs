@@ -2059,7 +2059,7 @@ public static class DesignContractConsistencyValidator
                 foreach (var (fromSt, toSt, trigger, isRb) in transList)
                 {
                     if (isRb || autoInitRegex.IsMatch(trigger ?? "")) continue;
-                    var isManualOrScheduled = Regex.IsMatch(trigger ?? "", @"(?:人工|手動|延時|延長|斷電|解鎖|解除|強制|停用|恢復|核准|駁回|取消|簽到|簽退|排程|逾時|超時|超過|manual|extend|power|unlock|cancel|approve|reject|schedule|timeout|overtime)", RegexOptions.IgnoreCase);
+                    var isManualOrScheduled = Regex.IsMatch(trigger ?? "", @"(?:人工|手動|延時|延長|斷電|解鎖|解除|強制|停用|(?<!可|不可)恢復|核准|駁回|取消|簽到|簽退|排程|逾時|超時|超過|manual|extend|power|unlock|cancel|approve|reject|schedule|timeout|overtime)", RegexOptions.IgnoreCase);
                     if (!isManualOrScheduled) continue;
 
                     var normTrigger = NormalizeForSourceMatch(trigger ?? "");
@@ -2593,6 +2593,100 @@ public static class DesignContractConsistencyValidator
                         $"已確認決策 {key}（{qText}）",
                         $"已確認的關鍵業務決策「{key}」未完成實質條款覆蓋（不得僅因泛用關鍵字出現即判通過）：{detail}。",
                         $"於 acceptanceAssertions 新增具明確 targetId='{key}' 且完整驗證每一條規則、數值門檻與安全禁止條件的 Given/When/Then 斷言。",
+                        isBlocking: true);
+                }
+            }
+        }
+
+        // CHECK 9B (Task 1): StateLifecycle vs ErrorCodeCatalog Continue-on-Single-Point Recovery Consistency (Global)
+        if (bp.StateLifecycles.Length > 0 && bp.ErrorCodeCatalog.Length > 0)
+        {
+            foreach (var ec in bp.ErrorCodeCatalog)
+            {
+                if (!IsContinueOnSinglePointRecovery(ec.RecoveryAction)) continue;
+                var stateCheck = DetectContinueVsAbortContradiction(bp, [ec], $"{ec.Code} {ec.Meaning}");
+                if (stateCheck.HasContradiction)
+                {
+                    Add("StateMachineRecoveryContradiction", "DesignContradiction", "High",
+                        $"ErrorCode:{ec.Code} vs StateLifecycles",
+                        $"錯誤碼 {ec.Code} 與狀態機轉移一致性",
+                        stateCheck.Detail,
+                        "於狀態機 Transitions 與 AllowedTransitions 明確區分單點可恢復異常續跑轉移與連續／不可恢復失敗轉移至 FAILED，並補齊對應驗收斷言。",
+                        isBlocking: true);
+                }
+            }
+        }
+
+        // CHECK 9C (Task 2): Core Operation Completeness — Setup-Only Port/Adapter & Boilerplate-Only Result DTO
+        if (!isSmall && bp.OperationContracts.Length > 0)
+        {
+            var retDtoByName = bp.DtoContracts
+                .Where(d => !string.IsNullOrWhiteSpace(d.Name))
+                .GroupBy(d => d.Name.Trim(), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+            // 9C-1: Boilerplate-only *Result DTO returned by an operation whose capability/assertion requires substantive output data
+            foreach (var op in bp.OperationContracts)
+            {
+                if (moduleNames.Count > 0 && !moduleNames.Contains(op.OwnerModule.Trim())) continue;
+                foreach (var retType in ExtractCustomTypeNames(op.ReturnType))
+                {
+                    if (!retDtoByName.TryGetValue(retType, out var dto)) continue;
+                    if (IsBoilerplateOnlyResultDto(dto) && OperationRequiresSubstantiveOutput(op, bp))
+                    {
+                        var curFields = dto.Fields.Length > 0 ? string.Join("、", dto.Fields.Select(f => f.Name)) : "無欄位";
+                        Add("IncompleteOperationResultDto", "MissingContract", "High",
+                            $"Dto:{dto.Name} (returned by {op.OwnerModule}.{op.Name})",
+                            $"操作輸出模型 {dto.Name}",
+                            $"操作「{op.OwnerModule}.{op.Name}」的回傳資料模型「{dto.Name}」僅含通用狀態欄位（{curFields}），缺少原始需求要求之量測／結果輸出欄位。",
+                            $"依既有核心資料模型補齊「{dto.Name}」的必要輸出數據、單位與有效狀態欄位（禁止捏造實機 CLI／API 協定）。",
+                            isBlocking: true);
+                    }
+                }
+            }
+
+            // 9C-2: ExternalAdapter / Port module owns a core execution capability but only defines setup/init/config operations
+            foreach (var mod in bp.SuggestedModules)
+            {
+                if (moduleNames.Count > 0 && !moduleNames.Contains(mod.Name.Trim())) continue;
+                var modPorts = bp.SharedInterfaces.Where(si =>
+                    si.ConcreteAdapters.Any(a => a.Equals(mod.Name, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrWhiteSpace(mod.SharedInterface) && mod.SharedInterface.Contains(si.InterfaceName, StringComparison.OrdinalIgnoreCase))).ToArray();
+                var isPortBacked = mod.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) || modPorts.Length > 0;
+                if (!isPortBacked) continue;
+
+                var modOps = bp.OperationContracts.Where(o => o.OwnerModule.Equals(mod.Name, StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (modOps.Length == 0 || !modOps.All(o => IsSetupOrConfigOnlyOpName(o.Name))) continue;
+
+                var linkedCaps = FindMappedCoreCapabilitiesForModule(mod, modOps, bp);
+                var execCap = linkedCaps.FirstOrDefault(CapabilityRequiresCoreExecution);
+                if (execCap is not null)
+                {
+                    var portLabel = modPorts.Length > 0 ? string.Join("、", modPorts.Select(p => p.InterfaceName)) : mod.Name;
+                    var opLabels = string.Join("、", modOps.Select(o => o.Name));
+                    Add("SetupOnlyInterfaceMissingExecutionOp", "MissingContract", "High",
+                        $"Module:{mod.Name} / Interface:{portLabel} / Capability:{execCap.Id}",
+                        $"必要功能 {execCap.Id}（{execCap.Name}）核心執行契約",
+                        $"模組「{mod.Name}」（介面「{portLabel}」）承接核心功能「{execCap.Id} {execCap.Name}」，但目前僅定義初始化／設定類操作（{opLabels}），缺少實際執行與輸出結果之抽象操作契約。",
+                        $"於「{portLabel}」與「{mod.Name}」補齊核心抽象執行操作契約、結構化輸出模型與 Mock 驗收斷言（不更換既有模組與介面架構，亦不捏造實機指令）。",
+                        isBlocking: true);
+                }
+            }
+        }
+
+        // CHECK 9D (Task 3): AcceptanceAssertion Module.Method Reference Integrity
+        if (bp.AcceptanceAssertions.Length > 0 && bp.OperationContracts.Length > 0)
+        {
+            foreach (var a in bp.AcceptanceAssertions)
+            {
+                var invalidRef = FindInvalidModuleOperationRef(a, bp, moduleNames);
+                if (invalidRef.HasInvalidRef)
+                {
+                    Add("AssertionInvalidOperationRef", "DesignContradiction", "High",
+                        $"AcceptanceAssertion:{a.Id} ({invalidRef.ReferencedModule}.{invalidRef.ReferencedMethod})",
+                        $"驗收斷言 {a.Id} 方法引用一致性",
+                        invalidRef.Detail,
+                        $"將驗收斷言「{a.Id}」更正為「{invalidRef.ReferencedModule}」實際存在之操作契約，並對齊其輸入輸出型別。",
                         isBlocking: true);
                 }
             }
@@ -3760,7 +3854,132 @@ public static class DesignContractConsistencyValidator
         }
 
         // -----------------------------------------------------------------
+        // 5c (Task 2B): Add Missing Abstract Core Execution Operation for Setup-Only Port/Adapter Modules
+        // (Preserves existing modules, interfaces, and setup ops; ZERO fabricated live API/CLI flags!)
+        // -----------------------------------------------------------------
+        {
+            var preStep5cBp = bp with
+            {
+                SuggestedModules = mods.ToArray(),
+                SharedInterfaces = sharedIfs.ToArray(),
+                CoreDataModels = models.ToArray(),
+                EnumContracts = enums.ToArray(),
+                DtoContracts = dtos.ToArray(),
+                OperationContracts = ops.ToArray(),
+                ErrorCodeCatalog = errs.ToArray(),
+                AcceptanceAssertions = assertions.ToArray()
+            };
+            foreach (var mod in mods)
+            {
+                var siIdx = sharedIfs.FindIndex(si =>
+                    si.ConcreteAdapters.Any(a => a.Equals(mod.Name, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrWhiteSpace(mod.SharedInterface) && mod.SharedInterface.Contains(si.InterfaceName, StringComparison.OrdinalIgnoreCase)));
+                var isPortBacked = mod.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) || siIdx >= 0;
+                if (!isPortBacked) continue;
+
+                var modOps = ops.Where(o => o.OwnerModule.Equals(mod.Name, StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (modOps.Length == 0 || !modOps.All(o => IsSetupOrConfigOnlyOpName(o.Name))) continue;
+
+                var linkedCaps = FindMappedCoreCapabilitiesForModule(mod, modOps, preStep5cBp);
+                var execCap = linkedCaps.FirstOrDefault(CapabilityRequiresCoreExecution);
+                if (execCap is null) continue;
+
+                var capHay = $"{execCap.Name} {execCap.InputsAndOutputs} {execCap.AcceptanceCriteria}";
+                var execOpName = Regex.IsMatch(capHay, @"(?:測試|吞吐|頻寬|test|throughput|bandwidth)", RegexOptions.IgnoreCase)
+                    ? "ExecuteTest"
+                    : (Regex.IsMatch(capHay, @"(?:量測|採集|讀取|measure|collect|read)", RegexOptions.IgnoreCase) ? "RunMeasurement" : "ExecuteOperation");
+                if (ops.Any(o => o.OwnerModule.Equals(mod.Name, StringComparison.OrdinalIgnoreCase) && o.Name.Equals(execOpName, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+
+                // Derive abstract parameters strictly from existing blueprint DTOs/Enums (never fabricate vendor CLI/API params)
+                var opParams = new List<AiParameterSpec> { new("sessionId", "Guid", true) };
+                var modStem = Regex.Replace(mod.Name, @"(?:Adapter|Service|Client|Handler|Manager)$", "", RegexOptions.IgnoreCase);
+                var configDto = dtos.FirstOrDefault(d => Regex.IsMatch(d.Name, @"(?:Config|Request)Dto$", RegexOptions.IgnoreCase))
+                    ?? dtos.FirstOrDefault(d => Regex.IsMatch(d.Name, @"(?:Config|Request)$", RegexOptions.IgnoreCase));
+                if (configDto is not null)
+                {
+                    opParams.Add(new AiParameterSpec("config", configDto.Name, true));
+                }
+                else
+                {
+                    var dirEnum = enums.FirstOrDefault(e => Regex.IsMatch(e.Name, @"(?:Direction|Mode|Action|Type)", RegexOptions.IgnoreCase));
+                    if (dirEnum is not null)
+                        opParams.Add(new AiParameterSpec("mode", dirEnum.Name, true));
+                }
+
+                // Reuse existing structured result DTO if present, otherwise synthesize a structured abstract result DTO
+                var existingResDto = dtos.FirstOrDefault(d => Regex.IsMatch(d.Name, @"^(?:Test|Measurement|Execution|Operation)ResultDto$", RegexOptions.IgnoreCase) && !IsBoilerplateOnlyResultDto(d));
+                string resultInnerType;
+                if (existingResDto is not null)
+                {
+                    resultInnerType = existingResDto.Name;
+                }
+                else
+                {
+                    var shortPrefix = string.IsNullOrWhiteSpace(modStem) ? mod.Name : modStem;
+                    resultInnerType = $"{shortPrefix}ExecutionResult";
+                }
+
+                var errPrefix = Regex.Replace(mod.Name, @"[^A-Za-z0-9]+", "_").Trim('_').ToUpperInvariant();
+                if (errPrefix.Length > 20) errPrefix = errPrefix[..20];
+                var execErrCode = $"{errPrefix}_EXECUTION_FAILED";
+                if (!errs.Any(e => e.Code.Equals(execErrCode, StringComparison.OrdinalIgnoreCase)))
+                {
+                    errs.Add(new AiErrorCodeSpec(
+                        execErrCode,
+                        $"{mod.Name} 核心執行操作失敗（核心抽象契約以 Mock 驗證，實機 API／協定細節待補）",
+                        mod.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) ? "ExternalTool" : "System",
+                        true,
+                        $"記錄結構化錯誤 `{execErrCode}` 並安全收尾；核心流程透過抽象介面與 Mock 驗證，實機 API／指令細節留待實機整合補齊",
+                        $"AI 內部技術設計補齊（依必要功能 {execCap.Id} {execCap.Name} 核心執行契約推導）"));
+                }
+
+                var newOpId = $"op_{ops.Count + 1:D2}";
+                var newOp = new AiOperationContract(
+                    newOpId,
+                    mod.Name,
+                    execOpName,
+                    "操作者／系統",
+                    opParams.ToArray(),
+                    $"Result<{resultInnerType}>",
+                    [execErrCode],
+                    $"{{sessionId}}:{execOpName}",
+                    true,
+                    $"AI 內部技術設計補齊（必要功能 {execCap.Id} 僅有初始化操作，補齊核心抽象執行契約；實機 API／指令不捏造）",
+                    [execCap.Id]);
+                ops.Add(newOp);
+
+                // Sync SharedInterface.ContractOperations cleanly
+                if (siIdx >= 0)
+                {
+                    var sigParams = string.Join(", ", opParams.Select(p => $"{p.Name}: {p.Type}"));
+                    var sig = $"{execOpName}({sigParams}) -> Result<{resultInnerType}>";
+                    var curOpsText = sharedIfs[siIdx].ContractOperations ?? "";
+                    if (!curOpsText.Contains(execOpName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        curOpsText = string.IsNullOrWhiteSpace(curOpsText) ? sig : $"{curOpsText.TrimEnd('；', ';', ' ')}；{sig}";
+                        sharedIfs[siIdx] = sharedIfs[siIdx] with { ContractOperations = curOpsText };
+                    }
+                }
+
+                // Add executable Mock-compatible AcceptanceAssertion for this core execution operation
+                if (!assertions.Any(a => a.When.Contains($"{mod.Name}.{execOpName}", StringComparison.OrdinalIgnoreCase)))
+                {
+                    assertions.Add(new AiAcceptanceAssertionSpec(
+                        $"ac_{assertions.Count + 1:D2}",
+                        execCap.Id,
+                        $"透過抽象介面注入可測試模擬實作且 {mod.Name} 已完成初始化設定",
+                        $"呼叫 {mod.Name}.{execOpName} 執行核心操作",
+                        $"回傳 Result<{resultInnerType}> 且包含有效之結構化結果數據與單位欄位；若模擬失敗則回傳結構化錯誤 `{execErrCode}`（實機 API 細節依開發範圍由 Port 隔離）",
+                        "",
+                        $"AI 內部技術設計補齊（必要功能 {execCap.Id} 核心執行契約驗收）"));
+                }
+            }
+        }
+
+        // -----------------------------------------------------------------
         // 6. Synthesize Missing Internal DTO Skeletons referenced by OperationContracts (CC-006, CC-007)
+        //    AND enrich boilerplate-only *Result DTOs from verified CoreDataModels / DtoContracts / Enums (Task 2A)
         // -----------------------------------------------------------------
         var definedTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var d in dtos) if (!string.IsNullOrWhiteSpace(d.Name)) definedTypes.Add(d.Name.Trim());
@@ -3798,6 +4017,17 @@ public static class DesignContractConsistencyValidator
                         new AiFieldSpec("Summary", "String", true, "彙整摘要")
                     ];
                 }
+                else if (Regex.IsMatch(t, @"(?:Result|Output|Response|Measurement|Reading|Data|Summary)$", RegexOptions.IgnoreCase)
+                         && !Regex.IsMatch(t, @"(?:Status|Ack|Health|Ping|Unlock|Reset|ControlResult)$", RegexOptions.IgnoreCase))
+                {
+                    var tmpBp = bp with { CoreDataModels = models.ToArray(), DtoContracts = dtos.ToArray(), EnumContracts = enums.ToArray(), OperationContracts = ops.ToArray(), AcceptanceAssertions = assertions.ToArray() };
+                    fields = OperationRequiresSubstantiveOutput(op, tmpBp)
+                        ? BuildSubstantiveResultDtoFields(op, t, models, dtos, enums, bp.RequiredCapabilities, assertions)
+                        : [
+                            new AiFieldSpec("Success", "Boolean", true, "執行是否成功"),
+                            new AiFieldSpec("Message", "String", false, "回傳說明或錯誤訊息")
+                          ];
+                }
                 else
                 {
                     fields =
@@ -3812,6 +4042,33 @@ public static class DesignContractConsistencyValidator
                     fields,
                     $"AI 內部技術設計補齊（依操作 {op.OwnerModule}.{op.Name} 契約推導）"));
                 definedTypes.Add(t);
+            }
+        }
+
+        // 6a-2 (Task 2A): Upgrade any existing boilerplate-only *Result DTO returned by a substantive measurement/execution op
+        {
+            var dtoCheckBp = bp with
+            {
+                CoreDataModels = models.ToArray(),
+                DtoContracts = dtos.ToArray(),
+                EnumContracts = enums.ToArray(),
+                OperationContracts = ops.ToArray(),
+                AcceptanceAssertions = assertions.ToArray()
+            };
+            for (var di = 0; di < dtos.Count; di++)
+            {
+                var dto = dtos[di];
+                if (!IsBoilerplateOnlyResultDto(dto)) continue;
+                var ownerOp = ops.FirstOrDefault(o => ExtractCustomTypeNames(o.ReturnType).Contains(dto.Name, StringComparer.OrdinalIgnoreCase));
+                if (ownerOp is null || !OperationRequiresSubstantiveOutput(ownerOp, dtoCheckBp)) continue;
+                var enrichedFields = BuildSubstantiveResultDtoFields(ownerOp, dto.Name, models, dtos, enums, bp.RequiredCapabilities, assertions);
+                if (enrichedFields.Length > dto.Fields.Length)
+                {
+                    var ev = string.IsNullOrWhiteSpace(dto.SourceEvidence)
+                        ? $"AI 內部技術設計補齊（依操作 {ownerOp.OwnerModule}.{ownerOp.Name} 與既有核心資料模型補齊輸出欄位）"
+                        : (dto.SourceEvidence.Contains("核心資料模型補齊", StringComparison.Ordinal) ? dto.SourceEvidence : $"{dto.SourceEvidence}｜已依既有核心資料模型補齊結構化輸出欄位（未捏造實機協定）");
+                    dtos[di] = dto with { Fields = enrichedFields, SourceEvidence = ev };
+                }
             }
         }
 
@@ -4462,6 +4719,52 @@ public static class DesignContractConsistencyValidator
             reconciledMappings = rebuiltMappings;
         }
 
+        // 6c-2: Sanitize any swapped ErrorCodeSpec (Category vs Meaning) from earlier snapshots
+        var knownErrCategories = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "ExternalTool", "System", "Hardware", "Network", "Domain", "Validation", "Security", "External" };
+        for (var ei = 0; ei < errs.Count; ei++)
+        {
+            var ec = errs[ei];
+            if (knownErrCategories.Contains(ec.Meaning.Trim()) && !knownErrCategories.Contains(ec.Category.Trim()) && ec.Category.Trim().Length > 10)
+            {
+                errs[ei] = ec with { Meaning = ec.Category.Trim(), Category = ec.Meaning.Trim() };
+            }
+        }
+
+        // 6c-3 (Task 3): Repair invalid Module.Method references in existing AcceptanceAssertions
+        {
+            var repairModNames = mods.Select(m => m.Name.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var checkBpForAsrt = bp with
+            {
+                SuggestedModules = mods.ToArray(),
+                CoreDataModels = models.ToArray(),
+                DtoContracts = dtos.ToArray(),
+                EnumContracts = enums.ToArray(),
+                StateLifecycles = lifecycles.ToArray(),
+                OperationContracts = ops.ToArray(),
+                AcceptanceAssertions = assertions.ToArray()
+            };
+            for (var ai = 0; ai < assertions.Count; ai++)
+            {
+                var a = assertions[ai];
+                var inv = FindInvalidModuleOperationRef(a, checkBpForAsrt, repairModNames);
+                if (!inv.HasInvalidRef) continue;
+                var ownerOpsForMod = ops.Where(o => o.OwnerModule.Equals(inv.ReferencedModule, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (ownerOpsForMod.Count == 0) continue;
+                var preferredOp = ownerOpsForMod.FirstOrDefault(o =>
+                    !string.IsNullOrWhiteSpace(a.ExpectedErrorCode) && o.ErrorCodes.Contains(a.ExpectedErrorCode, StringComparer.OrdinalIgnoreCase))
+                    ?? ownerOpsForMod.FirstOrDefault(o => !IsSetupOrConfigOnlyOpName(o.Name))
+                    ?? ownerOpsForMod[0];
+                var badRef = $"{inv.ReferencedModule}.{inv.ReferencedMethod}";
+                var goodRef = $"{preferredOp.OwnerModule}.{preferredOp.Name}";
+                assertions[ai] = a with
+                {
+                    Given = a.Given.Replace(badRef, goodRef, StringComparison.OrdinalIgnoreCase),
+                    When = a.When.Replace(badRef, goodRef, StringComparison.OrdinalIgnoreCase),
+                    Then = a.Then.Replace(badRef, goodRef, StringComparison.OrdinalIgnoreCase)
+                };
+            }
+        }
+
         // 6d. Incremental Exception & Missing Path Technical Remediation (ONLY touches genuinely missing/contradictory exception paths;
         //     NEVER alters already-complete items, NEVER fabricates missing modules or business decisions, ZERO domain hardcoding!)
         if (bp.Flowchart.MissingOrExceptionPaths.Length > 0 && mods.Count > 0)
@@ -4482,6 +4785,92 @@ public static class DesignContractConsistencyValidator
             };
             RemediateMissingOrExceptionPathsIncremental(
                 workingBp, mods, sharedIfs, models, lifecycles, ops, errs, invariants, assertions, confirmedDecisions);
+        }
+
+        // 6e (Task 1): Global StateLifecycle vs Continue-on-Single-Point Recovery Reconciliation
+        if (lifecycles.Count > 0 && errs.Count > 0)
+        {
+            ReconcileContinueVsAbortStateLifecycles(lifecycles, errs, assertions, ops, "StateMachineRecoveryReconciliation");
+        }
+
+        // 6f (Task 3): Keep SharedInterface.UnverifiedCapabilities consistent with resolved internal standardization gaps
+        if (bp.Flowchart.MissingOrExceptionPaths.Length > 0 && sharedIfs.Count > 0)
+        {
+            var postExBp = bp with
+            {
+                SuggestedModules = mods.ToArray(),
+                SharedInterfaces = sharedIfs.ToArray(),
+                CoreDataModels = models.ToArray(),
+                StateLifecycles = lifecycles.ToArray(),
+                OperationContracts = ops.ToArray(),
+                ErrorCodeCatalog = errs.ToArray(),
+                BusinessInvariants = invariants.ToArray(),
+                AcceptanceAssertions = assertions.ToArray()
+            };
+            var postRes = EvaluateExceptionPathResolutions(postExBp, mods.Select(m => m.Name.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase), confirmedDecisions, "CoreWithMockableExternals");
+            var resolvedStdGaps = postRes.Where(r => r.StatusCode == "AiResolved" && IsStandardizationGap(r.OriginalGap)).ToArray();
+            if (resolvedStdGaps.Length > 0)
+            {
+                var extAdapterSet = mods.Where(m => m.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase))
+                    .Select(m => m.Name.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                for (var siIdx = 0; siIdx < sharedIfs.Count; siIdx++)
+                {
+                    var si = sharedIfs[siIdx];
+                    var isExternalPort = si.ConcreteAdapters.Any(a => extAdapterSet.Contains(a.Trim()))
+                        || mods.Any(m => extAdapterSet.Contains(m.Name.Trim()) && (m.SharedInterface ?? "").Contains(si.InterfaceName, StringComparison.OrdinalIgnoreCase));
+                    if (!isExternalPort && si.UnverifiedCapabilities.Length > 0)
+                    {
+                        var filtered = si.UnverifiedCapabilities.Where(u => !IsStandardizationGap(u)).ToArray();
+                        if (filtered.Length != si.UnverifiedCapabilities.Length)
+                            sharedIfs[siIdx] = si with { UnverifiedCapabilities = filtered };
+                    }
+                }
+
+                foreach (var rsg in resolvedStdGaps)
+                {
+                    var stdOwners = MatchOwnerModulesForExceptionGap(postExBp, mods.Select(m => m.Name.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase), rsg.OriginalGap);
+                    foreach (var extMod in stdOwners.Where(m => extAdapterSet.Contains(m.Name.Trim())))
+                    {
+                        var extSiIdx = sharedIfs.FindIndex(si =>
+                            si.ConcreteAdapters.Any(a => a.Equals(extMod.Name, StringComparison.OrdinalIgnoreCase)) ||
+                            (extMod.SharedInterface ?? "").Contains(si.InterfaceName, StringComparison.OrdinalIgnoreCase));
+                        if (extSiIdx < 0) continue;
+                        var si = sharedIfs[extSiIdx];
+                        if (!si.UnverifiedCapabilities.Any(u => u.Contains("原始輸出", StringComparison.Ordinal) || u.Contains("解析規格", StringComparison.Ordinal)))
+                        {
+                            sharedIfs[extSiIdx] = si with
+                            {
+                                UnverifiedCapabilities = [.. si.UnverifiedCapabilities, "外部工具原始輸出格式與欄位解析規格（待實機驗證；內部統一結果模型已由標準化契約隔離）"]
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6g: Sync CapabilityMappings InterfaceContract & AcceptanceTest with final remediated operations and assertions
+        if (reconciledMappings.Count > 0)
+        {
+            for (var mi = 0; mi < reconciledMappings.Count; mi++)
+            {
+                var cm = reconciledMappings[mi];
+                var capOps = ops.Where(o => o.CapabilityIds.Contains(cm.CapabilityId, StringComparer.OrdinalIgnoreCase)).ToArray();
+                var capAsrts = assertions.Where(a => a.CapabilityOrDecisionRef.Equals(cm.CapabilityId, StringComparison.OrdinalIgnoreCase)).ToArray();
+                var nextIf = cm.InterfaceContract;
+                if (capOps.Length > 0)
+                {
+                    var opRefs = capOps.Select(o => $"{o.OwnerModule}.{o.Name}").Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                    nextIf = string.Join("；", opRefs);
+                }
+                var nextAcc = cm.AcceptanceTest;
+                if (capAsrts.Length > 0)
+                {
+                    nextAcc = string.Join("；", capAsrts.Select(a => $"{a.When} -> {a.Then}").Distinct(StringComparer.Ordinal).Take(4));
+                }
+                if (nextIf != cm.InterfaceContract || nextAcc != cm.AcceptanceTest)
+                    reconciledMappings[mi] = cm with { InterfaceContract = nextIf, AcceptanceTest = nextAcc };
+            }
         }
 
         return bp with
@@ -4620,33 +5009,369 @@ public static class DesignContractConsistencyValidator
         return (false, "", "", 0, 0, 0, "");
     }
 
+    public static bool IsStandardizationGapText(string? gap) => !string.IsNullOrWhiteSpace(gap) && IsStandardizationGap(gap);
+
+    private static readonly Regex FailureTerminalStateRx = new(@"^(?:FAILED|ERROR|FAULT_LOCKED|ABORTED|FAILED_FINAL)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex FatalTriggerGuardRx = new(@"(?:Unrecoverable|Fatal|Consecutive|Exhausted|Critical|不可恢復|連續|重試耗盡|嚴重)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex SinglePointContinueTriggerRx = new(@"(?:Anomaly|Missing|Invalid|Degraded|Continue|Skip|SinglePoint|異常|缺測|降級|續跑|可恢復)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex BoilerplateFieldNameRx = new(@"^(?:Success|IsSuccess|Ok|Status|Message|ErrorMessage|ErrorCode|Code|Timestamp|TimestampUtc)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex SetupOnlyOpRx = new(@"^(?:Init|Initialize|Config|Configure|Setup|Connect|Open|Prepare|Bootstrap|Register|Bind|Attach|StartSession|CreateClient|InitializeAndConfigure)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex ExecutionVerbInOpRx = new(@"(?:Run|Execute|Measure|Test|Transfer|Send|Read|Fetch|Process|Collect|Charge|Submit|Invoke|Dispatch|Compute|Generate|Export|SetTestAngle|Rotate|Move)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex SubstantiveOutputRx = new(@"(?:測試結果|量測結果|頻寬|吞吐|數據|數值|指標|金額|明細|紀錄|清單|報告|結果資料|throughput|bandwidth|metric|measurement|reading|value|amount|score|payload|records|data)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex CapabilityExecRx = new(@"(?:執行.{0,12}(?:測試|任務|量測|請求|作業|操作)|測試結果|吞吐|頻寬|量測|採集|扣款|出貨|發送|execute|run\s+.*(?:test|job|task)|measure|throughput|bandwidth|collect|process|transfer|dispatch|charge|submit)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex QualifiedCallRx = new(@"\b([A-Z][A-Za-z0-9_]{1,})\.([A-Z][A-Za-z0-9_]{1,})\b", RegexOptions.Compiled);
+
+    private static bool IsContinueOnSinglePointRecovery(string? recovery)
+    {
+        if (string.IsNullOrWhiteSpace(recovery)) return false;
+        var hasContinue = recovery.Contains("繼續", StringComparison.Ordinal) || recovery.Contains("續跑", StringComparison.Ordinal)
+            || recovery.Contains("continue", StringComparison.OrdinalIgnoreCase);
+        if (!hasContinue) return false;
+        if (recovery.Contains("單點", StringComparison.Ordinal) || recovery.Contains("局部", StringComparison.Ordinal) || recovery.Contains("缺測", StringComparison.Ordinal))
+            return true;
+        return !recovery.Contains("終止", StringComparison.Ordinal) && !recovery.Contains("中止", StringComparison.Ordinal);
+    }
+
+    private static bool IsBoilerplateOnlyResultDto(AiDtoContract dto)
+    {
+        if (string.IsNullOrWhiteSpace(dto.Name)) return false;
+        if (!Regex.IsMatch(dto.Name, @"(?:Result|Output|Response|Measurement|Reading|Data|Summary)$", RegexOptions.IgnoreCase)) return false;
+        if (Regex.IsMatch(dto.Name, @"(?:Status|Ack|Health|Ping|Unlock|Reset|ControlResult)$", RegexOptions.IgnoreCase)) return false;
+        return dto.Fields.Length == 0 || dto.Fields.All(f => BoilerplateFieldNameRx.IsMatch(f.Name.Trim()));
+    }
+
+    private static bool IsSetupOrConfigOnlyOpName(string? opName)
+    {
+        if (string.IsNullOrWhiteSpace(opName)) return false;
+        return SetupOnlyOpRx.IsMatch(opName.Trim()) && !ExecutionVerbInOpRx.IsMatch(opName.Trim());
+    }
+
+    private static bool CapabilityRequiresCoreExecution(AiRequiredCapability cap)
+    {
+        var hay = $"{cap.Name} {cap.InputsAndOutputs} {cap.AcceptanceCriteria}";
+        if (Regex.IsMatch(cap.Name, @"^(?:參數|設定|配置|校驗|驗證|連線)(?:檢核|配置|設定)?$", RegexOptions.IgnoreCase))
+            return false;
+        return CapabilityExecRx.IsMatch(hay);
+    }
+
+    private static AiRequiredCapability[] FindMappedCoreCapabilitiesForModule(
+        AiSuggestedModule mod,
+        IReadOnlyList<AiOperationContract> modOps,
+        AiDesignBlueprint bp)
+    {
+        var capIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var op in modOps)
+            foreach (var cid in op.CapabilityIds.Where(x => !string.IsNullOrWhiteSpace(x)))
+                capIds.Add(cid.Trim());
+        foreach (var cm in bp.CapabilityMappings)
+        {
+            if (cm.PrimaryModule.Equals(mod.Name, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(cm.CapabilityId))
+                capIds.Add(cm.CapabilityId.Trim());
+        }
+        return bp.RequiredCapabilities
+            .Where(c => c.IsCore && (capIds.Contains(c.Id.Trim())
+                || mod.CoveredCapabilities.Any(mc => mc.Contains(c.Id, StringComparison.OrdinalIgnoreCase) || mc.Contains(c.Name, StringComparison.OrdinalIgnoreCase))))
+            .ToArray();
+    }
+
+    private static bool OperationRequiresSubstantiveOutput(AiOperationContract op, AiDesignBlueprint bp)
+    {
+        var capTexts = new List<string>();
+        foreach (var cid in op.CapabilityIds)
+        {
+            var cap = bp.RequiredCapabilities.FirstOrDefault(c => c.Id.Equals(cid, StringComparison.OrdinalIgnoreCase));
+            if (cap is not null) capTexts.Add($"{cap.Name} {cap.InputsAndOutputs} {cap.AcceptanceCriteria}");
+        }
+        foreach (var cm in bp.CapabilityMappings.Where(m => m.PrimaryModule.Equals(op.OwnerModule, StringComparison.OrdinalIgnoreCase) || m.InterfaceContract.Contains(op.Name, StringComparison.OrdinalIgnoreCase)))
+        {
+            var cap = bp.RequiredCapabilities.FirstOrDefault(c => c.Id.Equals(cm.CapabilityId, StringComparison.OrdinalIgnoreCase));
+            if (cap is not null) capTexts.Add($"{cap.Name} {cap.InputsAndOutputs} {cap.AcceptanceCriteria}");
+        }
+        foreach (var a in bp.AcceptanceAssertions.Where(x => x.When.Contains(op.Name, StringComparison.OrdinalIgnoreCase) || x.Then.Contains(op.Name, StringComparison.OrdinalIgnoreCase)))
+            capTexts.Add($"{a.When} {a.Then}");
+
+        var combined = string.Join(" ", capTexts);
+        if (string.IsNullOrWhiteSpace(combined)) return false;
+        return SubstantiveOutputRx.IsMatch(combined);
+    }
+
+    private static AiFieldSpec[] BuildSubstantiveResultDtoFields(
+        AiOperationContract op,
+        string dtoName,
+        IReadOnlyList<AiDataModelSpec> models,
+        IReadOnlyList<AiDtoContract> existingDtos,
+        IReadOnlyList<AiEnumContract> enums,
+        IReadOnlyList<AiRequiredCapability> caps,
+        IReadOnlyList<AiAcceptanceAssertionSpec> assertions)
+    {
+        var fields = new List<AiFieldSpec>
+        {
+            new("Success", "Boolean", true, "執行是否成功")
+        };
+        var addedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Success" };
+
+        void TryAddField(string name, string type, bool required, string constraint)
+        {
+            if (string.IsNullOrWhiteSpace(name) || addedNames.Contains(name.Trim())) return;
+            addedNames.Add(name.Trim());
+            fields.Add(new AiFieldSpec(name.Trim(), type.Trim(), required, constraint));
+        }
+
+        var contextParts = new List<string> { op.OwnerModule, op.Name, dtoName, op.SourceEvidence };
+        foreach (var cid in op.CapabilityIds)
+        {
+            var c = caps.FirstOrDefault(x => x.Id.Equals(cid, StringComparison.OrdinalIgnoreCase));
+            if (c is not null) contextParts.Add($"{c.Name} {c.InputsAndOutputs} {c.AcceptanceCriteria}");
+        }
+        foreach (var a in assertions.Where(x => x.When.Contains(op.Name, StringComparison.OrdinalIgnoreCase) || x.Then.Contains(dtoName, StringComparison.OrdinalIgnoreCase)))
+            contextParts.Add($"{a.Given} {a.When} {a.Then}");
+        var contextHay = string.Join(" ", contextParts);
+
+        // 1. Project verified domain measurement/output fields from existing CoreDataModels
+        var resultModel = models.FirstOrDefault(dm => Regex.IsMatch(dm.EntityName, @"(?:Result|Measurement|Reading|Record|Transaction|Sample|Output)$", RegexOptions.IgnoreCase));
+        if (resultModel is not null && !string.IsNullOrWhiteSpace(resultModel.KeyFields))
+        {
+            var parsedFields = Regex.Matches(resultModel.KeyFields, @"([A-Za-z][A-Za-z0-9_]*)\s*:\s*([A-Za-z0-9_<>?\(\)]+)");
+            foreach (Match fm in parsedFields)
+            {
+                var fName = fm.Groups[1].Value.Trim();
+                var fType = fm.Groups[2].Value.Trim();
+                if (fType.StartsWith("List<", StringComparison.OrdinalIgnoreCase)) continue;
+                if (fName.Equals("Id", StringComparison.OrdinalIgnoreCase) || fName.Equals("SessionId", StringComparison.OrdinalIgnoreCase)) continue;
+                if (fName.EndsWith("Valid", StringComparison.OrdinalIgnoreCase) && !fName.Equals("IsValid", StringComparison.OrdinalIgnoreCase)) continue;
+                if (fName.EndsWith("ErrorCode", StringComparison.OrdinalIgnoreCase) && !fName.Equals("ErrorCode", StringComparison.OrdinalIgnoreCase)) continue;
+
+                var enumMatch = Regex.Match(fType, @"^Enum\(([A-Za-z0-9_]+)\)$", RegexOptions.IgnoreCase);
+                if (enumMatch.Success && enums.Any(e => e.Name.Equals(enumMatch.Groups[1].Value, StringComparison.OrdinalIgnoreCase)))
+                    fType = enumMatch.Groups[1].Value;
+
+                var isMetricOrUnitOrMeta = Regex.IsMatch(fName, @"^(?:Bandwidth|Throughput|Value|MeasuredValue|Amount|TotalAmount|Temperature|Humidity|Latency|Score|Quantity|Count|Rate|Unit|Direction|Band|Mode|Status|IsValid|ErrorCode|Timestamp|TimestampUtc|SourceTool|Currency)$", RegexOptions.IgnoreCase);
+                var explicitlyMentioned = contextHay.Contains(fName, StringComparison.OrdinalIgnoreCase);
+                if (isMetricOrUnitOrMeta || explicitlyMentioned)
+                {
+                    var isReq = !fType.EndsWith("?", StringComparison.Ordinal) && !fName.Equals("ErrorCode", StringComparison.OrdinalIgnoreCase);
+                    TryAddField(fName, fType, isReq, $"沿用核心資料模型 {resultModel.EntityName}.{fName} 契約");
+                }
+            }
+        }
+
+        // 2. Also project verified fields from any existing non-boilerplate *ResultDto in DtoContracts
+        var refResultDto = existingDtos.FirstOrDefault(d =>
+            !d.Name.Equals(dtoName, StringComparison.OrdinalIgnoreCase) &&
+            Regex.IsMatch(d.Name, @"(?:Result|Measurement|Reading|Output)Dto$", RegexOptions.IgnoreCase) &&
+            !IsBoilerplateOnlyResultDto(d));
+        if (refResultDto is not null && fields.Count <= 2)
+        {
+            foreach (var f in refResultDto.Fields)
+                TryAddField(f.Name, f.Type, f.Required, string.IsNullOrWhiteSpace(f.Constraints) ? $"沿用 {refResultDto.Name}.{f.Name} 契約" : f.Constraints);
+        }
+
+        // 3. Fallback when blueprint has no CoreDataModel/ResultDto yet: add generic abstract payload fields
+        if (fields.All(f => BoilerplateFieldNameRx.IsMatch(f.Name)))
+        {
+            TryAddField("MeasuredValue", "double?", false, "核心量測／執行輸出數值（失敗或無資料時為 null）");
+            TryAddField("Unit", "string", true, "輸出數值單位（如 Mbps、ms、°C、TWD）");
+        }
+
+        TryAddField("IsValid", "Boolean", true, "量測／輸出結果是否有效");
+        TryAddField("ErrorCode", "String?", false, "失敗或異常時之結構化錯誤碼");
+        TryAddField("Message", "String?", false, "回傳說明或錯誤訊息");
+        TryAddField("Timestamp", "DateTime", true, "結果產生時間（UTC）");
+        return fields.ToArray();
+    }
+
+    private static (bool HasInvalidRef, string ReferencedModule, string ReferencedMethod, string Detail) FindInvalidModuleOperationRef(
+        AiAcceptanceAssertionSpec a,
+        AiDesignBlueprint bp,
+        IReadOnlyCollection<string>? activeModuleNames = null)
+    {
+        var modNames = new HashSet<string>(bp.SuggestedModules.Select(m => m.Name.Trim()), StringComparer.OrdinalIgnoreCase);
+        if (activeModuleNames is not null)
+            foreach (var am in activeModuleNames) modNames.Add(am.Trim());
+
+        var nonModTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var dm in bp.CoreDataModels) if (!string.IsNullOrWhiteSpace(dm.EntityName)) nonModTypes.Add(dm.EntityName.Trim());
+        foreach (var d in bp.DtoContracts) if (!string.IsNullOrWhiteSpace(d.Name)) nonModTypes.Add(d.Name.Trim());
+        foreach (var e in bp.EnumContracts) if (!string.IsNullOrWhiteSpace(e.Name)) nonModTypes.Add(e.Name.Trim());
+        foreach (var sl in bp.StateLifecycles) if (!string.IsNullOrWhiteSpace(sl.EntityName)) nonModTypes.Add(sl.EntityName.Trim());
+
+        var opsByMod = bp.OperationContracts
+            .GroupBy(o => o.OwnerModule.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.Select(x => x.Name.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase);
+        var ownersByOp = bp.OperationContracts
+            .GroupBy(o => o.Name.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.Select(x => x.OwnerModule.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), StringComparer.OrdinalIgnoreCase);
+
+        var combined = $"{a.Given}\n{a.When}\n{a.Then}";
+        foreach (Match m in QualifiedCallRx.Matches(combined))
+        {
+            var left = m.Groups[1].Value.Trim();
+            var right = m.Groups[2].Value.Trim();
+            if (!modNames.Contains(left) || nonModTypes.Contains(left)) continue;
+
+            if (opsByMod.TryGetValue(left, out var validMethods) && validMethods.Contains(right))
+                continue;
+
+            var realOwnerNote = ownersByOp.TryGetValue(right, out var realOwners) && realOwners.Length > 0
+                ? $"（方法 `{right}` 實際屬於 `{string.Join("、", realOwners)}`，不屬於 `{left}`）"
+                : $"（`{left}` 之 OperationContracts 中查無 `{right}`）";
+            return (true, left, right, $"驗收斷言 `{a.Id}` 引用 `{left}.{right}`，但該方法不屬於 `{left}` {realOwnerNote}。");
+        }
+        return (false, "", "", "");
+    }
+
     private static (bool HasContradiction, string Detail) DetectContinueVsAbortContradiction(AiDesignBlueprint bp, AiErrorCodeSpec[] matchedErrors, string gap)
     {
-        var continueErr = matchedErrors.FirstOrDefault(e =>
-            (e.RecoveryAction ?? "").Contains("繼續", StringComparison.Ordinal) &&
-            !(e.RecoveryAction ?? "").Contains("終止", StringComparison.Ordinal) &&
-            !(e.RecoveryAction ?? "").Contains("中止", StringComparison.Ordinal));
+        var continueErr = matchedErrors.FirstOrDefault(e => IsContinueOnSinglePointRecovery(e.RecoveryAction));
         if (continueErr is null) return (false, "");
 
         var errTokens = ExtractExceptionDomainTokens($"{gap} {continueErr.Code} {continueErr.Meaning}");
         foreach (var sl in bp.StateLifecycles)
         {
-            var errStateText = sl.ErrorOrFallbackStates ?? "";
-            if (errStateText.Contains("單點異常", StringComparison.Ordinal) || errStateText.Contains("局部異常", StringComparison.Ordinal))
-                continue;
             foreach (var tr in sl.Transitions)
             {
-                if (!tr.ToState.Equals("FAILED", StringComparison.OrdinalIgnoreCase) && !tr.ToState.Equals("ERROR", StringComparison.OrdinalIgnoreCase))
+                if (!FailureTerminalStateRx.IsMatch(tr.ToState.Trim()))
                     continue;
                 var trHay = $"{tr.FromState} {tr.Trigger}";
-                if (errTokens.Any(t => t.Length >= 2 && trHay.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                if (!errTokens.Any(t => t.Length >= 2 && trHay.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+
+                var hasFatalGuard = FatalTriggerGuardRx.IsMatch(tr.Trigger ?? "");
+                var hasContinuePath = sl.Transitions.Any(t =>
+                    t.FromState.Equals(tr.FromState, StringComparison.OrdinalIgnoreCase) &&
+                    !FailureTerminalStateRx.IsMatch(t.ToState.Trim()) &&
+                    SinglePointContinueTriggerRx.IsMatch(t.Trigger ?? ""));
+                var allowedSynced = sl.AllowedTransitions.Length == 0 ||
+                    (sl.AllowedTransitions.Any(a => a.Contains(tr.FromState, StringComparison.OrdinalIgnoreCase) && FatalTriggerGuardRx.IsMatch(a)) &&
+                     sl.AllowedTransitions.Any(a => a.Contains(tr.FromState, StringComparison.OrdinalIgnoreCase) && SinglePointContinueTriggerRx.IsMatch(a)));
+
+                if (!hasFatalGuard || !hasContinuePath || !allowedSynced)
                 {
                     return (true,
-                        $"錯誤碼 `{continueErr.Code}` 的恢復策略為「{continueErr.RecoveryAction}」（繼續執行），但狀態機 `{sl.EntityName}` 定義 `{tr.FromState} -> {tr.ToState}`（觸發：`{tr.Trigger}`），未區分單次異常降級續跑與不可恢復失敗中止，存在語意矛盾。");
+                        $"錯誤碼 `{continueErr.Code}` 的恢復策略為「{continueErr.RecoveryAction}」（允許單點可恢復異常記錄後繼續），但狀態機 `{sl.EntityName}` 定義 `{tr.FromState} -> {tr.ToState}`（觸發：`{tr.Trigger}`），未於狀態轉移規則中明確區分單點可恢復續跑路徑與連續／不可恢復失敗轉移，存在語意矛盾。");
                 }
             }
         }
         return (false, "");
+    }
+
+    private static void ReconcileContinueVsAbortStateLifecycles(
+        List<AiStateLifecycleSpec> lifecycles,
+        List<AiErrorCodeSpec> errs,
+        List<AiAcceptanceAssertionSpec> assertions,
+        List<AiOperationContract> ops,
+        string trace)
+    {
+        var continueErrs = errs.Where(e => IsContinueOnSinglePointRecovery(e.RecoveryAction)).ToArray();
+        if (continueErrs.Length == 0 || lifecycles.Count == 0) return;
+
+        foreach (var continueErr in continueErrs)
+        {
+            var errTokens = ExtractExceptionDomainTokens($"{continueErr.Code} {continueErr.Meaning}");
+            for (var si = 0; si < lifecycles.Count; si++)
+            {
+                var sl = lifecycles[si];
+                var updatedTransitions = new List<AiStateTransition>();
+                var changed = false;
+                var affectedFromStates = new List<(string FromState, string NextNormalState, string FatalState)>();
+
+                foreach (var tr in sl.Transitions)
+                {
+                    if (FailureTerminalStateRx.IsMatch(tr.ToState.Trim()) &&
+                        errTokens.Any(t => t.Length >= 2 && $"{tr.FromState} {tr.Trigger}".Contains(t, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        var normalNext = sl.Transitions.FirstOrDefault(t =>
+                            t.FromState.Equals(tr.FromState, StringComparison.OrdinalIgnoreCase) &&
+                            !FailureTerminalStateRx.IsMatch(t.ToState.Trim()))?.ToState ?? tr.FromState;
+
+                        var baseTrig = Regex.Replace(tr.Trigger ?? "Anomaly", @"(?:Unrecoverable)?(?:Fail|Failure|Error)(?:（.*）)?$", "", RegexOptions.IgnoreCase).Trim();
+                        if (string.IsNullOrWhiteSpace(baseTrig)) baseTrig = tr.FromState;
+
+                        var hasContinueAlready = sl.Transitions.Any(t =>
+                            t.FromState.Equals(tr.FromState, StringComparison.OrdinalIgnoreCase) &&
+                            !FailureTerminalStateRx.IsMatch(t.ToState.Trim()) &&
+                            SinglePointContinueTriggerRx.IsMatch(t.Trigger ?? ""))
+                            || updatedTransitions.Any(t =>
+                                t.FromState.Equals(tr.FromState, StringComparison.OrdinalIgnoreCase) &&
+                                !FailureTerminalStateRx.IsMatch(t.ToState.Trim()) &&
+                                SinglePointContinueTriggerRx.IsMatch(t.Trigger ?? ""));
+
+                        if (!hasContinueAlready)
+                        {
+                            updatedTransitions.Add(new AiStateTransition(
+                                tr.FromState,
+                                normalNext,
+                                $"{baseTrig}SinglePointAnomalyContinue（單點局部異常／缺測標記無效後繼續）",
+                                string.IsNullOrWhiteSpace(tr.AllowedRoles) ? "系統" : tr.AllowedRoles,
+                                false));
+                            changed = true;
+                        }
+
+                        if (!FatalTriggerGuardRx.IsMatch(tr.Trigger ?? ""))
+                        {
+                            updatedTransitions.Add(tr with
+                            {
+                                Trigger = $"{baseTrig}UnrecoverableFail（連續或不可恢復之故障／連線中斷）",
+                                IsRollback = true
+                            });
+                            changed = true;
+                        }
+                        else
+                        {
+                            updatedTransitions.Add(tr);
+                        }
+                        affectedFromStates.Add((tr.FromState, normalNext, tr.ToState));
+                    }
+                    else
+                    {
+                        updatedTransitions.Add(tr);
+                    }
+                }
+
+                var rebuiltAllowed = updatedTransitions
+                    .Select(t => $"{t.FromState} -> {t.ToState}（觸發：{t.Trigger}）")
+                    .Distinct(StringComparer.Ordinal)
+                    .ToArray();
+
+                var errFallback = sl.ErrorOrFallbackStates ?? "";
+                if (affectedFromStates.Count > 0 && !errFallback.Contains("單點異常", StringComparison.Ordinal) && !errFallback.Contains("局部異常", StringComparison.Ordinal))
+                {
+                    errFallback = $"{errFallback.TrimEnd('。')}；單點局部異常若屬可恢復／可標記缺測（如欄位設為 null 與 Valid=false）則記錄錯誤並續跑後續步驟，僅於不可恢復之系統／連線中斷時轉移至 FAILED。";
+                    changed = true;
+                }
+
+                if (changed || !rebuiltAllowed.SequenceEqual(sl.AllowedTransitions, StringComparer.Ordinal))
+                {
+                    lifecycles[si] = sl with
+                    {
+                        Transitions = updatedTransitions.ToArray(),
+                        AllowedTransitions = rebuiltAllowed,
+                        ErrorOrFallbackStates = errFallback
+                    };
+                }
+
+                foreach (var (fromSt, nextSt, fatalSt) in affectedFromStates)
+                {
+                    var alreadyVerified = assertions.Any(a =>
+                        a.ExpectedErrorCode.Equals(continueErr.Code, StringComparison.OrdinalIgnoreCase) &&
+                        a.Then.Contains(nextSt, StringComparison.OrdinalIgnoreCase) &&
+                        a.Then.Contains(fatalSt, StringComparison.OrdinalIgnoreCase));
+                    if (!alreadyVerified)
+                    {
+                        var ownerOp = ops.FirstOrDefault(o => o.ErrorCodes.Contains(continueErr.Code, StringComparer.OrdinalIgnoreCase));
+                        var callDesc = ownerOp is not null ? $"呼叫 {ownerOp.OwnerModule}.{ownerOp.Name} 並分別注入單點可恢復異常與連續不可恢復故障" : $"於 {sl.EntityName} 狀態 `{fromSt}` 分別注入單點可恢復異常與連續不可恢復故障";
+                        assertions.Add(new AiAcceptanceAssertionSpec(
+                            $"ac_sm_{assertions.Count + 1:D2}",
+                            ownerOp?.CapabilityIds.FirstOrDefault() ?? $"StateMachine:{sl.EntityName}",
+                            $"{sl.EntityName} 處於 `{fromSt}` 狀態且錯誤碼 `{continueErr.Code}` 定義單點異常記錄後繼續",
+                            callDesc,
+                            $"單點可恢復異常時記錄 `{continueErr.Code}` 並轉移 `{fromSt} -> {nextSt}` 續跑（不進入 `{fatalSt}`）；僅於連續或不可恢復故障時轉移 `{fromSt} -> {fatalSt}`",
+                            continueErr.Code,
+                            $"AI 狀態機與異常處理一致性補正（{trace}）"));
+                    }
+                }
+            }
+        }
     }
 
     private static List<AiSuggestedModule> MatchOwnerModulesForExceptionGap(
@@ -4705,7 +5430,7 @@ public static class DesignContractConsistencyValidator
             bool IsDataProc(AiSuggestedModule mod) =>
                 mod.ModuleRole.Equals("DataProcessing", StringComparison.OrdinalIgnoreCase)
                 || Regex.IsMatch($"{mod.Name} {mod.Responsibility}", @"(?:Report|Record|Format|Normaliz|Export|Parser|報表|報告|記錄|格式)", RegexOptions.IgnoreCase);
-            return scored.Where(x => IsDataProc(x.Mod) || x.Score >= Math.Max(3, maxScore - 4))
+            return scored.Where(x => IsDataProc(x.Mod) || (x.Mod.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) && x.Score >= 3) || x.Score >= Math.Max(3, maxScore - 4))
                 .OrderByDescending(x => IsDataProc(x.Mod) ? 100 : x.Score)
                 .ThenByDescending(x => x.Score)
                 .Select(x => x.Mod)
@@ -4890,6 +5615,10 @@ public static class DesignContractConsistencyValidator
             var matchedOpNames = matchedOps.Select(o => o.Name.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var matchedAssertions = bp.AcceptanceAssertions.Where(a =>
             {
+                if (string.IsNullOrWhiteSpace(a.Given) || string.IsNullOrWhiteSpace(a.When) || string.IsNullOrWhiteSpace(a.Then))
+                    return false;
+                if (FindInvalidModuleOperationRef(a, bp, activeModuleNames).HasInvalidRef)
+                    return false;
                 var aHay = $"{a.CapabilityOrDecisionRef} {a.Given} {a.When} {a.Then} {a.ExpectedErrorCode} {a.SourceEvidence}";
                 if (a.CapabilityOrDecisionRef.Equals($"ExceptionPath:{exId}", StringComparison.OrdinalIgnoreCase)
                     || a.SourceEvidence.Contains(gap, StringComparison.OrdinalIgnoreCase))
@@ -4920,17 +5649,18 @@ public static class DesignContractConsistencyValidator
             if (matchedOps.Length == 0)
                 missingDeficits.Add($"負責模組（{ownerDisplay}）缺少對應 OperationContract");
 
+            var validMatchedErrors = matchedErrors.Where(e => !string.IsNullOrWhiteSpace(e.RecoveryAction) && e.RecoveryAction.Trim().Length >= 4 && e.RecoveryAction.Trim() is not ("無" or "None" or "N/A")).ToArray();
             if (isStdGap)
             {
                 if (!hasStdModelContract)
                     missingDeficits.Add("結果資料模型缺少統一標準化欄位（來源工具識別、明確單位／SchemaVersion／有效狀態約束）");
                 if (matchedAssertions.Length == 0)
-                    missingDeficits.Add("缺少驗證多來源結果轉換為一致標準化結構與單位之可執行 AcceptanceAssertion");
+                    missingDeficits.Add("缺少驗證多來源結果轉換為一致標準化結構與單位且引用有效模組方法之可執行 AcceptanceAssertion");
             }
             else
             {
-                if (matchedErrors.Length == 0)
-                    missingDeficits.Add("ErrorCodeCatalog 缺少與負責操作綁定的具體錯誤碼與恢復策略");
+                if (validMatchedErrors.Length == 0)
+                    missingDeficits.Add("ErrorCodeCatalog 缺少與負責操作綁定且具備具體恢復策略之錯誤碼");
                 if (isRetryGap && !matchedErrors.Any(e => e.Retryable || (e.RecoveryAction ?? "").Contains("重試", StringComparison.Ordinal) || (e.RecoveryAction ?? "").Contains("retry", StringComparison.OrdinalIgnoreCase)))
                     missingDeficits.Add("缺少可重試（Retryable=true）之中斷／斷線錯誤碼與受控重試上限策略");
                 if (matchedAssertions.Length == 0)
@@ -4996,8 +5726,11 @@ public static class DesignContractConsistencyValidator
             }
             else
             {
+                var hasExtSources = isStdGap && ownerMods.Any(m => m.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase));
                 var handling = isStdGap
-                    ? $"已於 `{ownerDisplay}` 與標準化結果模型定義統一欄位、單位與有效狀態約束，並建立可執行驗收斷言（{string.Join("、", linkedAsrtIds)}）。"
+                    ? (hasExtSources
+                        ? $"內部統一結果模型與標準化彙整契約已於 `{primaryOwner.Name}` 完成補齊（SchemaVersion、SourceTool、Unit、IsValid/ErrorCode，驗收斷言：{string.Join("、", linkedAsrtIds)}）；各外部工具之原始輸出格式解析細節已獨立列管於外部實機規格待補，與內部標準化契約互不衝突。"
+                        : $"已於 `{ownerDisplay}` 與標準化結果模型定義統一欄位、單位與有效狀態約束，並建立可執行驗收斷言（{string.Join("、", linkedAsrtIds)}）。")
                     : $"已於 `{ownerDisplay}` 補齊具體錯誤契約（{string.Join("、", linkedErrCodes)}）與可執行驗收斷言（{string.Join("、", linkedAsrtIds)}），資料模型與狀態機一致無矛盾。";
                 results.Add(new ExceptionPathResolution(
                     exId, gap, "AiTechnical", "AiResolved", "AI 已補齊",
@@ -5076,12 +5809,16 @@ public static class DesignContractConsistencyValidator
             var isRetryGap = IsRetryRequiredGap(gap);
             var isStuckGap = IsStuckOrTimeoutGap(gap);
 
-            var ownerOps = ops.Where(o => ownerSet.Contains(o.OwnerModule.Trim())).ToList();
+            var primaryOwnerOps = ops.Where(o => o.OwnerModule.Equals(primaryOwner.Name, StringComparison.OrdinalIgnoreCase)).ToList();
+            var ownerOps = primaryOwnerOps.Count > 0
+                ? primaryOwnerOps
+                : ops.Where(o => ownerSet.Contains(o.OwnerModule.Trim())).ToList();
             if (ownerOps.Count == 0) continue; // Do not fabricate operations from scratch if module has none
 
             var targetOp = ownerOps.FirstOrDefault(o =>
             {
                 var oHay = $"{o.OwnerModule} {o.Name} {string.Join(" ", o.ErrorCodes)}";
+                if (isStdGap) return Regex.IsMatch(o.Name, @"(?:Report|Record|Export|Normaliz|Format|Generate)", RegexOptions.IgnoreCase);
                 if (isStuckGap && Regex.IsMatch(o.Name, @"(?:Angle|Rotate|Move|Position|Control|Set)", RegexOptions.IgnoreCase)) return true;
                 return tokens.Any(t => oHay.Contains(t, StringComparison.OrdinalIgnoreCase));
             }) ?? ownerOps[0];
@@ -5116,16 +5853,23 @@ public static class DesignContractConsistencyValidator
                     invariants.Add(new AiBusinessInvariantSpec($"inv_ex_{idx + 1:D2}", stdInvText, primaryOwner.Name, "無需額外鎖定（唯讀映射與序列化）", false, trace));
 
                 var asrtId = $"ac_ex_{idx + 1:D2}";
-                if (!assertions.Any(a => a.CapabilityOrDecisionRef.Equals($"ExceptionPath:{exId}", StringComparison.OrdinalIgnoreCase)))
+                var existingStdAsrtIdx = assertions.FindIndex(a => a.CapabilityOrDecisionRef.Equals($"ExceptionPath:{exId}", StringComparison.OrdinalIgnoreCase));
+                var stdWhen = $"呼叫 {targetOp.OwnerModule}.{targetOp.Name}（回傳型別 `{targetOp.ReturnType}`）執行多來源結果標準化與彙整輸出";
+                var stdThen = "輸出結果完全符合統一結果模型之 SchemaVersion、SourceTool、Unit 與 IsValid/ErrorCode 欄位契約，且不同來源之數值單位與欄位結構一致";
+                if (existingStdAsrtIdx < 0)
                 {
                     assertions.Add(new AiAcceptanceAssertionSpec(
                         asrtId,
                         $"ExceptionPath:{exId}",
                         $"多個外部來源模組回傳各自原始格式數據（對應缺口：{gap}）",
-                        $"呼叫 {primaryOwner.Name}.{targetOp.Name} 執行標準化與彙整輸出",
-                        "輸出結果完全符合統一結果模型之 SchemaVersion、SourceTool、Unit 與 IsValid/ErrorCode 欄位契約，且不同來源之數值單位與欄位結構一致",
+                        stdWhen,
+                        stdThen,
                         "",
                         trace));
+                }
+                else if (FindInvalidModuleOperationRef(assertions[existingStdAsrtIdx], curBp, activeNames).HasInvalidRef)
+                {
+                    assertions[existingStdAsrtIdx] = assertions[existingStdAsrtIdx] with { When = stdWhen, Then = stdThen };
                 }
                 continue;
             }
@@ -5183,17 +5927,7 @@ public static class DesignContractConsistencyValidator
                 stateContradiction = DetectContinueVsAbortContradiction(curBp, refreshedErrs, gap);
             if (stateContradiction.HasContradiction)
             {
-                for (var si = 0; si < lifecycles.Count; si++)
-                {
-                    var sl = lifecycles[si];
-                    if (!(sl.ErrorOrFallbackStates ?? "").Contains("單點異常", StringComparison.Ordinal))
-                    {
-                        lifecycles[si] = sl with
-                        {
-                            ErrorOrFallbackStates = $"{(sl.ErrorOrFallbackStates ?? "").TrimEnd('。')}；單點局部異常若屬可恢復／可標記缺測（如欄位設為 null 與 Valid=false）則記錄錯誤並續跑後續步驟，僅於不可恢復之系統／連線中斷時轉移至 FAILED。"
-                        };
-                    }
-                }
+                ReconcileContinueVsAbortStateLifecycles(lifecycles, errs, assertions, ops, trace);
             }
 
             // --- INCREMENTAL FIX C: Ensure concrete ErrorCode (and Retryable=true when gap specifies retry) + Executable Assertion ---
@@ -5216,8 +5950,8 @@ public static class DesignContractConsistencyValidator
                             ? "（核心重試邏輯透過抽象介面與 Mock 驗證；實機中斷訊號細節留待實機整合補齊）" : "";
                         errs.Add(new AiErrorCodeSpec(
                             boundErrCode,
-                            primaryOwner.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) ? "ExternalTool" : "System",
                             $"執行中斷或連線中斷且受控重試耗盡（對應：{gap}）",
+                            primaryOwner.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) ? "ExternalTool" : "System",
                             true,
                             $"中斷時執行受控重試（最多 3 次並記錄每次重試日誌）；若仍失敗則回傳結構化錯誤 `{boundErrCode}` 並安全收尾{extNote}",
                             $"AI 增量技術契約補正（{trace}）"));
@@ -5248,8 +5982,8 @@ public static class DesignContractConsistencyValidator
                             ? "（核心逾時／異常處理透過抽象介面與 Mock 驗證；實機設備回應細節留待實機整合補齊）" : "";
                         errs.Add(new AiErrorCodeSpec(
                             boundErrCode,
-                            primaryOwner.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) ? "ExternalTool" : "System",
                             $"操作異常或未於時限內完成（對應：{gap}）",
+                            primaryOwner.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) ? "ExternalTool" : "System",
                             isStuckGap,
                             $"偵測異常或逾時後記錄結構化錯誤 `{boundErrCode}`，安全停止當前步驟並維持一致狀態{extNote}",
                             $"AI 增量技術契約補正（{trace}）"));

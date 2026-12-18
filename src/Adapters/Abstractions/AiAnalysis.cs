@@ -1635,11 +1635,19 @@ public static class AiReadySpecBuilder
         sb.AppendLine("## 4. 系統架構與模組設計");
         sb.AppendLine();
         var aiArch = bp?.SystemArchitectureAndDataFlow?.Trim() ?? "";
+        var aiReuse = bp?.ReuseAndModularityAssessment?.Trim() ?? "";
         var engDesign = input.EngineerDesignText?.Trim() ?? "";
-        if (!string.IsNullOrWhiteSpace(aiArch) && !engDesign.Contains(aiArch, StringComparison.Ordinal))
+        var (manualEngineerNotes, wasAutoStructuredDraft) = ExtractManualEngineerNotesForFormalSpec(engDesign);
+        if (!string.IsNullOrWhiteSpace(aiArch))
         {
             sb.AppendLine("### 系統架構與資料流");
             sb.AppendLine(aiArch);
+            sb.AppendLine();
+        }
+        if (!string.IsNullOrWhiteSpace(aiReuse))
+        {
+            sb.AppendLine("### 模組化與重用評估");
+            sb.AppendLine(aiReuse);
             sb.AppendLine();
         }
         if (bp?.ResolvedTechnicalItems is { Length: > 0 })
@@ -1659,10 +1667,15 @@ public static class AiReadySpecBuilder
             }
             sb.AppendLine();
         }
-        if (!string.IsNullOrWhiteSpace(engDesign))
+        if (!string.IsNullOrWhiteSpace(manualEngineerNotes))
         {
-            sb.AppendLine("### 工程師確認與人工編修之設計說明（完整保留）");
-            sb.AppendLine(engDesign);
+            sb.AppendLine("### 工程師人工編修與補充說明（完整保留）");
+            sb.AppendLine(manualEngineerNotes);
+            sb.AppendLine();
+        }
+        else if (wasAutoStructuredDraft)
+        {
+            sb.AppendLine("> 步驟 3 結構化初稿內容已依最新有效採納契約統一整合至本規格書第 1～14 節單一權威章節，避免嵌入重複章節與跨節契約衝突。");
             sb.AppendLine();
         }
 
@@ -2175,9 +2188,39 @@ public static class AiReadySpecBuilder
         if (modulesMissingOpContracts.Length > 0)
             blockers.Add($"- **[操作契約缺口]** 採納模組 {string.Join("、", modulesMissingOpContracts.Select(x => $"`{x}`"))} 尚缺少結構化 `OperationContract` 定義，禁止自行捏造額外 API 參數或錯誤碼。");
 
+        // Pre-compute ExceptionPathResolutions so 13e and 13e-2 stay 100% consistent with Step 3 / Quality Gate / Step 4
+        var exRes13 = (bp is not null && bp.Flowchart.MissingOrExceptionPaths.Length > 0)
+            ? DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(
+                bp, activeModNames, confirmedQas.Select(x => (x.Key, x.QuestionText, x.Answer)).ToArray(), input.ConfirmedDesignScope, input.Answers.GroupBy(a => a.Key, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First().Answer, StringComparer.Ordinal))
+            : [];
+        var hasResolvedInternalStd = exRes13.Any(er => er.StatusCode == "AiResolved" && DesignContractConsistencyValidator.IsStandardizationGapText(er.OriginalGap));
+        var extAdapterNames13 = (bp?.SuggestedModules ?? [])
+            .Where(m => m.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase))
+            .Select(m => m.Name.Trim())
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
         // 13e. Unverified external integration capabilities + ConfirmedPendingLiveSpec live-hardware tracking
-        foreach (var ue in unverifiedExternals)
-            blockers.Add($"- **[外部整合規格缺口]** {ue}（未取得實際 API／通訊規格前，禁止捏造真實設備指令）。");
+        // Separate internal unified result contract (AiResolved) from external tool raw output / live hardware specs
+        foreach (var si in bp?.SharedInterfaces ?? [])
+        {
+            var isExternalPort = si.ConcreteAdapters.Any(a => extAdapterNames13.Contains(a.Trim()))
+                || (bp?.SuggestedModules ?? []).Any(m => extAdapterNames13.Contains(m.Name.Trim()) && (m.SharedInterface ?? "").Contains(si.InterfaceName, StringComparison.OrdinalIgnoreCase));
+            foreach (var rawU in si.UnverifiedCapabilities ?? [])
+            {
+                var u = (rawU ?? "").Trim();
+                if (string.IsNullOrWhiteSpace(u) || u is "無" or "None" or "N/A") continue;
+                // Do not emit an internal interface's already-resolved standardization gap as an external blocker
+                if (!isExternalPort && hasResolvedInternalStd && DesignContractConsistencyValidator.IsStandardizationGapText(u))
+                    continue;
+                var isRawOutputFormat = u.Contains("原始輸出", StringComparison.Ordinal) || u.Contains("解析規格", StringComparison.Ordinal);
+                var label = isRawOutputFormat ? "外部工具原始輸出／實機規格待補" : "外部整合規格缺口";
+                var suffix = isRawOutputFormat
+                    ? "（內部統一結果模型已由 AI 標準化契約完成，僅保留外部工具原始輸出格式待實機驗證，禁止捏造外部格式）。"
+                    : "（未取得實際 API／通訊規格前，禁止捏造真實設備指令）。";
+                var line = $"- **[{label}]** {si.InterfaceName}：{u}{suffix}";
+                if (!blockers.Contains(line, StringComparer.Ordinal)) blockers.Add(line);
+            }
+        }
         foreach (var qa in confirmedQas)
         {
             var (ansCode, _, _) = DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus(qa.Answer);
@@ -2186,24 +2229,19 @@ public static class AiReadySpecBuilder
         }
 
         // 13e-2. Exception & missing path items requiring engineer decision, technical completion, or live external spec
-        if (bp is not null && bp.Flowchart.MissingOrExceptionPaths.Length > 0)
+        foreach (var er in exRes13)
         {
-            var exRes13 = DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(
-                bp, activeModNames, confirmedQas.Select(x => (x.Key, x.QuestionText, x.Answer)).ToArray(), input.ConfirmedDesignScope, input.Answers.GroupBy(a => a.Key, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First().Answer, StringComparer.Ordinal));
-            foreach (var er in exRes13)
+            if (er.StatusCode == "AiResolved") continue;
+            if (!string.IsNullOrWhiteSpace(er.LinkedQuestionId) && (emittedQKeys.Contains(er.LinkedQuestionId) || emittedQKeys.Contains($"ai:{er.LinkedQuestionId}"))) continue;
+            var tag = er.StatusCode switch
             {
-                if (er.StatusCode == "AiResolved") continue;
-                if (!string.IsNullOrWhiteSpace(er.LinkedQuestionId) && (emittedQKeys.Contains(er.LinkedQuestionId) || emittedQKeys.Contains($"ai:{er.LinkedQuestionId}"))) continue;
-                var tag = er.StatusCode switch
-                {
-                    "CoreBusinessPending" => "異常缺口／核心業務待確認",
-                    "TechnicalGapPending" => "異常缺口／技術設計尚未完成",
-                    "ExternalSpecPending" => "異常缺口／外部實機規格待補",
-                    _ => "異常缺口待處理"
-                };
-                var line = $"- **[{tag}｜`{er.Id}`｜`{er.OwnerModule}`]** {er.OriginalGap} — {er.ProposedHandling}（{er.EngineerActionNeeded}；來源：`{er.SourceTrace}`）";
-                if (!blockers.Contains(line, StringComparer.Ordinal)) blockers.Add(line);
-            }
+                "CoreBusinessPending" => "異常缺口／核心業務待確認",
+                "TechnicalGapPending" => "異常缺口／技術設計尚未完成",
+                "ExternalSpecPending" => "異常缺口／外部實機規格待補",
+                _ => "異常缺口待處理"
+            };
+            var line = $"- **[{tag}｜`{er.Id}`｜`{er.OwnerModule}`]** {er.OriginalGap} — {er.ProposedHandling}（{er.EngineerActionNeeded}；來源：`{er.SourceTrace}`）";
+            if (!blockers.Contains(line, StringComparer.Ordinal)) blockers.Add(line);
         }
 
         // 13f. Missing structured acceptance assertions
@@ -2289,6 +2327,78 @@ public static class AiReadySpecBuilder
         sb.AppendLine("---");
         sb.AppendLine("完成開發後，請提交受控原始碼 ZIP 或 Git 來源與完整 Commit，並附執行說明與自測紀錄進行 AI 程式碼品質審查與獨立人工核准。本平台不會自動部署正式環境。");
         return sb.ToString();
+    }
+
+    private static readonly string[] StructuredDraftStandardHeadings =
+    [
+        "## 1. 需求及功能範圍",
+        "## 2. 操作流程",
+        "## 3. 系統架構與資料流",
+        "## 4. 模組職責分工",
+        "## 5. 共用介面及 Adapter",
+        "## 6. 模組依賴關係",
+        "## 7. 輸入輸出、操作契約與資料流",
+        "## 8. 例外處理與安全邊界",
+        "## 9. 驗收條件",
+        "## 10. 尚待確認事項"
+    ];
+
+    private static (string ManualNotes, bool WasAutoStructuredDraft) ExtractManualEngineerNotesForFormalSpec(string? engineerDesignText)
+    {
+        var raw = (engineerDesignText ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(raw)) return ("", false);
+
+        var norm = raw.Replace("\r\n", "\n");
+        var matchedStdCount = StructuredDraftStandardHeadings.Count(h => norm.Contains(h, StringComparison.Ordinal));
+        var isAutoDraft = matchedStdCount >= 3;
+
+        static string DemoteTopLevelHeadings(string block)
+        {
+            var lines = block.Replace("\r\n", "\n").Split('\n');
+            var sb = new System.Text.StringBuilder();
+            foreach (var l in lines)
+            {
+                if (l.StartsWith("## ", StringComparison.Ordinal))
+                    sb.AppendLine("#### " + l[3..].TrimStart());
+                else if (l.StartsWith("# ", StringComparison.Ordinal))
+                    sb.AppendLine("#### " + l[2..].TrimStart());
+                else
+                    sb.AppendLine(l);
+            }
+            return sb.ToString().Trim();
+        }
+
+        if (!isAutoDraft)
+        {
+            return (DemoteTopLevelHeadings(norm), false);
+        }
+
+        // Auto-generated 10-section draft: NEVER re-embed the duplicate 10 sections inside Section 4!
+        // Extract ONLY genuine manual engineer notes:
+        // 1) Anything under "## 附錄：先前人工編修保留內容"
+        // 2) Any custom non-template "## ..." section added by the engineer
+        var extracted = new List<string>();
+        var sections = System.Text.RegularExpressions.Regex.Split(norm, @"(?m)^(?=## )");
+        foreach (var sec in sections)
+        {
+            var trimmed = sec.Trim();
+            if (string.IsNullOrWhiteSpace(trimmed)) continue;
+            var firstLine = trimmed.Split('\n')[0].Trim();
+            if (firstLine.StartsWith("## 附錄：先前人工編修保留內容", StringComparison.Ordinal))
+            {
+                var body = trimmed.Contains('\n') ? trimmed[(trimmed.IndexOf('\n') + 1)..].Trim() : "";
+                if (!string.IsNullOrWhiteSpace(body))
+                    extracted.Add(DemoteTopLevelHeadings(body));
+                continue;
+            }
+            if (firstLine.StartsWith("## ", StringComparison.Ordinal))
+            {
+                var isStdHeading = StructuredDraftStandardHeadings.Any(h => firstLine.StartsWith(h, StringComparison.Ordinal));
+                if (!isStdHeading)
+                    extracted.Add(DemoteTopLevelHeadings(trimmed));
+            }
+        }
+        return (string.Join("\n\n", extracted).Trim(), true);
     }
 
     private static void AppendBullets(System.Text.StringBuilder sb, string heading, string[] items)

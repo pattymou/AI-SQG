@@ -642,12 +642,60 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
         var currentReq=BuildDesignAiRequest(s,p,i,persistContext:false);
         var prep=preparation.Read(s,p,i);
         var validDigests=ComputeRequirementVersionCompatibleDigests(s,p,i,currentReq,prep);
+        var baseContentDigests=currentReq.Inputs
+            .Where(x=>!(x.Kind==AiInputKind.DocumentText && string.Equals(x.MediaType,"application/json",StringComparison.OrdinalIgnoreCase)))
+            .Select(x=>x.ContentDigest)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var curDocContentSig=JsonSerializer.Serialize(
+            prep.Documents.Where(d=>!d.IsSystemGenerated).OrderBy(d=>d.Digest,StringComparer.OrdinalIgnoreCase).Select(d=>new{
+                digest=d.Digest,status=d.Status,
+                humanSummary=d.HumanSummary ?? "",
+                unrecognized=d.Unrecognized
+            }).ToArray());
+        var compatibleCtxDigests=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach(var cr in s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),DesignAiContextAuthor))
+        {
+            try
+            {
+                using var jdoc=JsonDocument.Parse(files.Read(cr[0]!,cr[1]!));
+                if(!jdoc.RootElement.TryGetProperty("documents",out var docsEl) || docsEl.ValueKind!=JsonValueKind.Array) continue;
+                var savedDocs=new List<(string digest,string status,string humanSummary,string[] unrecognized)>();
+                foreach(var dEl in docsEl.EnumerateArray())
+                {
+                    var dDig=dEl.TryGetProperty("digest",out var digP) ? digP.GetString() ?? "" : "";
+                    var dStat=dEl.TryGetProperty("status",out var stP) ? stP.GetString() ?? "" : "";
+                    var dSum=dEl.TryGetProperty("humanSummary",out var hsP) ? hsP.GetString() ?? "" : "";
+                    var dUnr=dEl.TryGetProperty("unrecognized",out var urP) && urP.ValueKind==JsonValueKind.Array
+                        ? urP.EnumerateArray().Select(x=>x.GetString() ?? "").ToArray()
+                        : Array.Empty<string>();
+                    savedDocs.Add((dDig,dStat,dSum,dUnr));
+                }
+                var savedSig=JsonSerializer.Serialize(savedDocs.OrderBy(x=>x.digest,StringComparer.OrdinalIgnoreCase).Select(x=>new{x.digest,x.status,x.humanSummary,x.unrecognized}).ToArray());
+                if(string.Equals(savedSig,curDocContentSig,StringComparison.Ordinal))
+                    compatibleCtxDigests.Add(cr[1]!);
+            }
+            catch { }
+        }
         var rows=s.Query("SELECT object_key,content_digest FROM design.design_artifact WHERE project_id=$1::uuid AND intake_id=$2::uuid AND author_subject=$3",p.ToString(),i.ToString(),RealDesignAiAuthor);
         if(rows.Count==0)return null;
         return rows.Select(r=>{
             var key=r[0]!;var dig=r[1]!;
             var rep=JsonSerializer.Deserialize<AiAnalysisReport>(files.Read(key,dig))!;
-            return new AiAnalysisSnapshot(rep,key,dig,validDigests.Contains(rep.InputDigest));
+            var isCur=validDigests.Contains(rep.InputDigest);
+            if(!isCur && baseContentDigests.Length>0 && rep.InputDigests is {Length:>0})
+            {
+                // Post-seal revision preserves identical requirement/attachment bytes even when sealing cloned artifact row IDs.
+                // Remains strictly Fail-Closed if ANY requirement byte, attachment digest, or human document summary changes!
+                var repSet=rep.InputDigests.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if(baseContentDigests.All(d=>repSet.Contains(d))
+                   && repSet.Overlaps(compatibleCtxDigests)
+                   && repSet.Count == baseContentDigests.Length + 1)
+                {
+                    isCur=true;
+                }
+            }
+            return new AiAnalysisSnapshot(rep,key,dig,isCur);
         }).OrderByDescending(x=>x.Report.CapturedAt).First();
     }
 
