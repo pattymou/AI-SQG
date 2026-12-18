@@ -1111,3 +1111,12 @@ button.danger-solid:hover:not(:disabled) { background: #991b1b; }
 .scope-pill p { margin: 0; font-size: 0.88rem; color: #334155; }
 .cap-table-card { margin-bottom: 16px; }
 .sr-only-copy { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; }
+
+/* Exception & missing path plain-language supplement drawer */
+.ex-supplement-drawer { border: 1px solid #d5deea; border-radius: 8px; padding: 6px 10px; background: #f8fafd; min-width: 190px; }
+.ex-supplement-drawer > summary { cursor: pointer; font-weight: 600; color: #1d4ed8; font-size: 0.9rem; }
+.ex-supplement-body { margin-top: 8px; padding-top: 8px; border-top: 1px dashed #cbd5e1; min-width: 240px; }
+.ex-supplement-form textarea { width: 100%; font-size: 0.88rem; }
+.ex-supplement-form input[type="file"] { max-width: 100%; font-size: 0.85rem; }
+.ex-saved-note { margin-top: 4px; padding: 4px 8px; border-left: 3px solid #2563eb; background: #eff6ff; color: #1e3a8a; font-size: 0.85rem; border-radius: 4px; }
+.ex-cell-note { font-size: 0.84rem; color: #475569; line-height: 1.45; }

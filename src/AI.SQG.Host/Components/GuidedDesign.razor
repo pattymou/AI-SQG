@@ -761,18 +761,19 @@
                                     exBpS3, exActiveNamesS3, exConfirmedS3, State.DesignScope, State.Answers);
                                 if (exRowsS3.Length > 0)
                                 {
-                                    var exResolvedCnt = exRowsS3.Count(x => x.StatusCode == "AiResolved");
-                                    var exExtCnt = exRowsS3.Count(x => x.StatusCode == "ExternalSpecPending");
-                                    var exBlockCnt = exRowsS3.Count(x => x.BlocksProgression);
+                                    var plainRowsS3 = ExceptionPathPlainGuide.BuildRows(exRowsS3, exBpS3, State.DesignScope, State.Answers);
+                                    var exResolvedCnt = plainRowsS3.Count(x => x.StatusCode == "AiResolved");
+                                    var exExtCnt = plainRowsS3.Count(x => x.StatusCode == "ExternalSpecPending");
+                                    var exBlockCnt = plainRowsS3.Count(x => x.BlocksProgression);
                                     <div id="step3-exception-resolution-section" class="mt-16">
                                         <div class="card-head">
                                             <div>
-                                                <h4 class="m-0">異常與缺漏處理對照表（共 @exRowsS3.Length 項）</h4>
-                                                <small>AI 已逐項對應負責模組、錯誤契約與驗收條件；一般工程師僅須處理標示為「核心業務待確認」的項目。</small>
+                                                <h4 class="m-0">異常與缺漏處理對照表（共 @plainRowsS3.Length 項）</h4>
+                                                <small>以下以白話說明各項異常的處理規劃與待補實機資料；標示「外部實機規格待補」者於核心模擬開發範圍下<strong>不阻擋進入步驟 4 封存</strong>，可於取得資料後隨時補充。程式技術證據預設收折於表格下方。</small>
                                             </div>
                                             <div class="finding-badges">
                                                 <span class="badge success">AI 已補齊 @exResolvedCnt</span>
-                                                @if (exExtCnt > 0) { <span class="badge amber">外部實機待補 @exExtCnt</span> }
+                                                @if (exExtCnt > 0) { <span class="badge amber">外部實機規格待補 @exExtCnt</span> }
                                                 @if (exBlockCnt > 0) { <span class="badge danger">尚須處理 @exBlockCnt</span> }
                                             </div>
                                         </div>
@@ -780,47 +781,105 @@
                                             <table id="step3-exception-resolution-table" class="data-table">
                                                 <thead>
                                                     <tr>
-                                                        <th>原始缺口</th>
-                                                        <th>AI 建議處理方式</th>
-                                                        <th>負責模組</th>
-                                                        <th>處理狀態</th>
-                                                        <th>尚需工程師確認事項</th>
+                                                        <th>原始異常情境</th>
+                                                        <th>AI 建議的實際處理方式</th>
+                                                        <th>目前完成狀態</th>
+                                                        <th>尚需提供哪些資料</th>
+                                                        <th>應由誰提供</th>
+                                                        <th>何時需要提供</th>
+                                                        <th>補充規格／上傳文件</th>
                                                     </tr>
                                                 </thead>
                                                 <tbody>
-                                                    @foreach (var er in exRowsS3)
+                                                    @foreach (var row in plainRowsS3)
                                                     {
-                                                        var badgeCss = er.StatusCode switch
-                                                        {
-                                                            "AiResolved" => "success",
-                                                            "ExternalSpecPending" => er.BlocksProgression ? "danger" : "amber",
-                                                            _ => "danger"
-                                                        };
                                                         <tr>
-                                                            <td><code>@er.Id</code> @er.OriginalGap</td>
-                                                            <td>@er.ProposedHandling</td>
-                                                            <td><code>@er.OwnerModule</code></td>
-                                                            <td><span class="badge @badgeCss">@er.StatusLabel</span></td>
-                                                            <td>@er.EngineerActionNeeded</td>
+                                                            <td><strong>@row.Id</strong> @row.OriginalScenario</td>
+                                                            <td>@row.PlainHandling</td>
+                                                            <td><span class="badge @row.BadgeCss">@row.StatusLabel</span></td>
+                                                            <td>
+                                                                @row.DataNeeded
+                                                                @if (!string.IsNullOrWhiteSpace(row.SavedSupplementNote))
+                                                                {
+                                                                    <div class="ex-saved-note">已補充紀錄：@(row.SavedSupplementNote.Length > 90 ? row.SavedSupplementNote[..90] + "…" : row.SavedSupplementNote)</div>
+                                                                }
+                                                            </td>
+                                                            <td>@row.ProviderRole</td>
+                                                            <td>@row.WhenNeeded</td>
+                                                            <td>
+                                                                @if (row.NeedsBusinessDecision)
+                                                                {
+                                                                    <a class="btn-link" href="#step3-pending-items">前往下方業務問題確認 ↓</a>
+                                                                }
+                                                                else if (row.CanSupplementSpec)
+                                                                {
+                                                                    @if (Mutable)
+                                                                    {
+                                                                        <details class="ex-supplement-drawer" id="ex-supplement-@row.Id">
+                                                                            <summary>@(string.IsNullOrWhiteSpace(row.SavedSupplementNote) ? "補充規格／上傳文件" : "檢視或更新補充資料")</summary>
+                                                                            <div class="ex-supplement-body">
+                                                                                <form method="post" action="/work-actions/prepare" class="ex-supplement-form">
+                                                                                    <AntiforgeryToken />
+                                                                                    <ContextFields Case="View" />
+                                                                                    <input type="hidden" name="stepAction" value="answer-pending" />
+                                                                                    <label class="field m-0">
+                                                                                        <span class="field-label">補充文字說明（@row.Id）</span>
+                                                                                        <textarea name="answer.@row.SupplementAnswerKey" rows="2" placeholder="可填寫已知的通訊協定、指令參數、逾時條件或聯絡窗口（尚未取得實機規格時可留空）">@(row.SavedSupplementNote ?? "")</textarea>
+                                                                                    </label>
+                                                                                    <button type="submit" class="secondary mt-6">儲存補充說明</button>
+                                                                                </form>
+                                                                                <form method="post" enctype="multipart/form-data" action="/work-actions/attachment" class="ex-supplement-form mt-8">
+                                                                                    <AntiforgeryToken />
+                                                                                    <ContextFields Case="View" />
+                                                                                    <input type="hidden" name="kind" value="Other" />
+                                                                                    <label class="field m-0">
+                                                                                        <span class="field-label">上傳實機規格文件（PDF／DOCX／TXT／MD／圖片，上限 5MB）</span>
+                                                                                        <input type="file" name="files" required accept=".txt,.md,.mmd,.pdf,.docx,.png,.jpg,.jpeg" />
+                                                                                    </label>
+                                                                                    <button type="submit" class="secondary mt-6">上傳規格附件</button>
+                                                                                </form>
+                                                                                <p class="ex-cell-note mt-6 mb-0">說明：補充文字或上傳文件會完整保存並沿用既有版本與品質檢查規則，<strong>不會在未確認實機規格前自動標示為已完成</strong>；核心模擬開發範圍下不強迫立即提供。</p>
+                                                                            </div>
+                                                                        </details>
+                                                                    }
+                                                                    else if (View.State == "EngineerConfirmed")
+                                                                    {
+                                                                        <form method="post" action="/work-actions/new-design-version" class="m-0">
+                                                                            <AntiforgeryToken />
+                                                                            <ContextFields Case="View" />
+                                                                            <button type="submit" class="secondary">建立新版本補充規格</button>
+                                                                        </form>
+                                                                    }
+                                                                    else
+                                                                    {
+                                                                        <span class="muted">請於可編輯版本補充</span>
+                                                                    }
+                                                                }
+                                                                else
+                                                                {
+                                                                    <span class="muted">無需操作</span>
+                                                                }
+                                                            </td>
                                                         </tr>
                                                     }
                                                 </tbody>
                                             </table>
                                         </div>
-                                        <details class="drawer mt-8">
-                                            <summary>展開技術契約、錯誤碼與驗收追溯證據（供架構師／審查員核對，一般工程師可略過）</summary>
+                                        <details class="drawer mt-8" id="step3-exception-tech-evidence">
+                                            <summary>展開進階技術檢視：負責模組、介面（Port／Adapter）、錯誤碼與驗收追溯證據（供架構師／審查員核對，一般工程師可略過）</summary>
                                             <ul class="bullet-list mt-6 mb-0">
                                                 @foreach (var er in exRowsS3)
                                                 {
                                                     <li>
-                                                        <strong><code>@er.Id</code>（@er.StatusLabel · 來源 <code>@er.SourceTrace</code>）</strong>：
+                                                        <strong><code>@er.Id</code>（@er.StatusLabel · 負責模組 <code>@er.OwnerModule</code> · 來源 <code>@er.SourceTrace</code>）</strong>：
                                                         操作契約：@(er.LinkedOperationIds.Length > 0 ? string.Join("、", er.LinkedOperationIds) : "無")｜
                                                         錯誤碼：@(er.LinkedErrorCodes.Length > 0 ? string.Join("、", er.LinkedErrorCodes) : "無")｜
                                                         驗收斷言：@(er.LinkedAssertionIds.Length > 0 ? string.Join("、", er.LinkedAssertionIds) : "無")
                                                         @if (er.LinkedModelOrStateEvidence.Length > 0)
                                                         {
-                                                            <text>｜模型／狀態：@string.Join("、", er.LinkedModelOrStateEvidence)</text>
+                                                            <text>｜模型／狀態／介面：@string.Join("、", er.LinkedModelOrStateEvidence)</text>
                                                         }
+                                                        <div class="ex-cell-note">技術摘要：@er.ProposedHandling</div>
                                                     </li>
                                                 }
                                             </ul>
@@ -1892,6 +1951,69 @@
                             <button type="submit" class="secondary">修改需求／建立新版本（保留 v@(verNum) 不可變紀錄）</button>
                         </form>
                     </div>
+
+                    @{
+                        var sealedBpRaw = AiReport?.Report?.DesignBlueprint;
+                        var sealedExtRows = Array.Empty<ExceptionPathPlainRow>();
+                        if (sealedBpRaw is not null && sealedBpRaw.Flowchart.MissingOrExceptionPaths.Length > 0)
+                        {
+                            var sealedConfirmed = State.Answers
+                                .Where(kv => !string.IsNullOrWhiteSpace(kv.Value) && !AiReadySpecBuilder.IsUncertainText(kv.Value))
+                                .Select(kv => (kv.Key, State.QuestionCatalog.TryGetValue(kv.Key, out var qm) ? qm.QuestionText : kv.Key, kv.Value))
+                                .ToArray();
+                            var sealedBp = DesignContractConsistencyValidator.RemediateTechnicalDesign(sealedBpRaw, View.Draft.Text, sealedConfirmed);
+                            var sealedActiveNames = View.Draft.Proposals
+                                .Where(m => State.ProposalIds.Contains(m.ProposalId))
+                                .Select(m => m.Responsibility.Trim())
+                                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                            var sealedExAll = DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(
+                                sealedBp, sealedActiveNames, sealedConfirmed, State.DesignScope, State.Answers);
+                            sealedExtRows = ExceptionPathPlainGuide.BuildRows(sealedExAll, sealedBp, State.DesignScope, State.Answers)
+                                .Where(r => r.StatusCode == "ExternalSpecPending")
+                                .ToArray();
+                        }
+                    }
+                    @if (sealedExtRows.Length > 0)
+                    {
+                        <div id="sealed-external-spec-followup" class="banner warn mt-12 mb-16">
+                            <strong>尚有 @sealedExtRows.Length 項外部實機規格待補（不影響 v@(verNum) 核心模擬開發；取得實機文件後可建立新版本補充）</strong>
+                            <p class="mt-6 mb-8">目前封存的 <code>v@(verNum)</code> 已不可變保留；當設備工程師或供應商提供實機通訊規格／指令手冊後，請點選下方「建立新版本補充實機規格」，系統會保留 <code>v@(verNum)</code> 完整紀錄並進入可編輯版本重新執行品質檢查。</p>
+                            <div class="table-wrap">
+                                <table class="data-table">
+                                    <thead>
+                                        <tr>
+                                            <th>原始異常情境</th>
+                                            <th>尚需提供哪些資料</th>
+                                            <th>應由誰提供</th>
+                                            <th>何時需要提供</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        @foreach (var sr in sealedExtRows)
+                                        {
+                                            <tr>
+                                                <td><strong>@sr.Id</strong> @sr.OriginalScenario</td>
+                                                <td>
+                                                    @sr.DataNeeded
+                                                    @if (!string.IsNullOrWhiteSpace(sr.SavedSupplementNote))
+                                                    {
+                                                        <div class="ex-saved-note">已補充紀錄：@(sr.SavedSupplementNote.Length > 90 ? sr.SavedSupplementNote[..90] + "…" : sr.SavedSupplementNote)</div>
+                                                    }
+                                                </td>
+                                                <td>@sr.ProviderRole</td>
+                                                <td>@sr.WhenNeeded</td>
+                                            </tr>
+                                        }
+                                    </tbody>
+                                </table>
+                            </div>
+                            <form method="post" action="/work-actions/new-design-version" class="mt-10 m-0">
+                                <AntiforgeryToken />
+                                <ContextFields Case="View" />
+                                <button type="submit" class="secondary">取得實機規格後建立新版本補充（保留 v@(verNum) 原封存版本）</button>
+                            </form>
+                        </div>
+                    }
 
                     @if (!string.IsNullOrWhiteSpace(confirmedSpecMd))
                     {

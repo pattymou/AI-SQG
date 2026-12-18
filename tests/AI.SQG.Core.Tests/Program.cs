@@ -5096,6 +5096,34 @@ checks.Add(("Exception Closure 3: Anti-fake-complete guardrails keep unowned gap
     Assert(razor.Contains("id=\"step3-exception-resolution-table\"") && razor.Contains("s4BlockingExPaths"), "GuidedDesign.razor must render Step 3 table and enforce Step 4 exception-closure parity");
 }));
 
+checks.Add(("Exception Plain UI & Supplement Entry: Step 3 renders all 7 plain-Chinese columns, hides Port/Adapter/ErrorCode inside collapsed technical drawer, provides pre-seal text+attachment supplement forms, and post-seal new-version entry", async () => {
+    await Task.Yield();
+    var rootDir = new DirectoryInfo(AppContext.BaseDirectory);
+    while (rootDir is not null && !File.Exists(Path.Combine(rootDir.FullName, "AI-SQG.sln"))) rootDir = rootDir.Parent;
+    Assert(rootDir is not null);
+    var razor = File.ReadAllText(Path.Combine(rootDir!.FullName, "src/AI.SQG.Host/Components/GuidedDesign.razor"));
+    var guide = File.ReadAllText(Path.Combine(rootDir.FullName, "src/AI.SQG.Host/ExceptionPathPlainGuide.cs"));
+
+    // All 7 required plain-Chinese columns in Step 3 table
+    foreach (var col in new[] { "原始異常情境", "AI 建議的實際處理方式", "目前完成狀態", "尚需提供哪些資料", "應由誰提供", "何時需要提供", "補充規格／上傳文件" })
+        Assert(razor.Contains($"<th>{col}</th>"), $"Step 3 exception table missing column: {col}");
+
+    // Technical evidence stays inside default-collapsed <details> (NOT open)
+    Assert(razor.Contains("<details class=\"drawer mt-8\" id=\"step3-exception-tech-evidence\">"), "Technical evidence drawer must be collapsed by default");
+
+    // Pre-seal supplement reuses existing /work-actions/prepare (answer-pending) and /work-actions/attachment
+    Assert(razor.Contains("id=\"ex-supplement-@row.Id\"") && razor.Contains("answer.@row.SupplementAnswerKey"), "Pre-seal text supplement must reuse existing answer-pending");
+    Assert(razor.Contains("不會在未確認實機規格前自動標示為已完成"), "Supplement drawer must honestly state it does not auto-mark complete");
+
+    // Post-seal follow-up card reuses existing /work-actions/new-design-version
+    Assert(razor.Contains("id=\"sealed-external-spec-followup\"") && razor.Contains("取得實機規格後建立新版本補充"), "Post-seal view must provide new-design-version entry for pending external specs");
+
+    // Zero Indoor hardcoding in ExceptionPathPlainGuide.cs
+    foreach (var bad in new[] { "Indoor", "IxChariot", "Iperf3", "Turntable", "RSSI" })
+        Assert(!guide.Contains(bad, StringComparison.OrdinalIgnoreCase), $"ExceptionPathPlainGuide.cs must NOT hardcode {bad}");
+}));
+
+
 var failed = 0;
 foreach (var check in checks)
 {
