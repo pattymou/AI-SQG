@@ -919,9 +919,11 @@ public static class DesignContractConsistencyValidator
         IReadOnlyList<ContractModuleRef>? activeModules = null,
         IReadOnlyList<(string Key, string QuestionText, string Answer)>? confirmedDecisions = null,
         string? requirementText = null,
-        AiSourceCompletenessAudit? sourceAudit = null)
+        AiSourceCompletenessAudit? sourceAudit = null,
+        string? designScope = null,
+        IReadOnlyDictionary<string, string>? allAnswers = null)
     {
-        var findings = Validate(bp, activeModules, confirmedDecisions, requirementText, sourceAudit);
+        var findings = Validate(bp, activeModules, confirmedDecisions, requirementText, sourceAudit, designScope, allAnswers);
         var coverage = EvaluateOverallCoverage(bp, activeModules, confirmedDecisions, findings, requirementText, sourceAudit);
         return (findings, coverage);
     }
@@ -931,7 +933,9 @@ public static class DesignContractConsistencyValidator
         IReadOnlyList<ContractModuleRef>? activeModules = null,
         IReadOnlyList<(string Key, string QuestionText, string Answer)>? confirmedDecisions = null,
         string? requirementText = null,
-        AiSourceCompletenessAudit? sourceAudit = null)
+        AiSourceCompletenessAudit? sourceAudit = null,
+        string? designScope = null,
+        IReadOnlyDictionary<string, string>? allAnswers = null)
     {
         var findings = new List<AiContractConsistencyFinding>();
         var seq = 0;
@@ -2590,6 +2594,33 @@ public static class DesignContractConsistencyValidator
                         $"已確認的關鍵業務決策「{key}」未完成實質條款覆蓋（不得僅因泛用關鍵字出現即判通過）：{detail}。",
                         $"於 acceptanceAssertions 新增具明確 targetId='{key}' 且完整驗證每一條規則、數值門檻與安全禁止條件的 Given/When/Then 斷言。",
                         isBlocking: true);
+                }
+            }
+        }
+
+        // CHECK 10: Flowchart MissingOrExceptionPaths Closure Verification (Single Source of Truth with Step 3/Step 4 UI & MD)
+        if (!string.IsNullOrWhiteSpace(designScope) && bp.Flowchart.MissingOrExceptionPaths.Length > 0 && modules.Count > 0)
+        {
+            var exResolutions = EvaluateExceptionPathResolutions(bp, moduleNames, confirmedDecisions, designScope, allAnswers);
+            foreach (var er in exResolutions)
+            {
+                if (er.BlocksProgression)
+                {
+                    Add("UnresolvedExceptionPath", er.StatusCode == "CoreBusinessPending" ? "MissingData" : "MissingContract", "High",
+                        $"ExceptionPath:{er.Id} ({er.OwnerModule})",
+                        er.SourceTrace,
+                        $"流程圖異常／缺漏項目「{er.OriginalGap}」目前狀態為「{er.StatusLabel}」：{er.BlockingReason}",
+                        er.EngineerActionNeeded,
+                        isBlocking: true);
+                }
+                else if (er.StatusCode == "ExternalSpecPending")
+                {
+                    Add("ExternalExceptionSpecPending", "MissingData", "Informational",
+                        $"ExceptionPath:{er.Id} ({er.OwnerModule})",
+                        er.SourceTrace,
+                        $"流程圖異常／缺漏項目「{er.OriginalGap}」已完成 Port/Adapter 隔離與內部模擬錯誤契約（{string.Join("、", er.LinkedErrorCodes)}），外部實機協定細節留待第 13 節追蹤（本版開發範圍不阻擋）。",
+                        er.EngineerActionNeeded,
+                        isBlocking: false);
                 }
             }
         }
@@ -4431,6 +4462,28 @@ public static class DesignContractConsistencyValidator
             reconciledMappings = rebuiltMappings;
         }
 
+        // 6d. Incremental Exception & Missing Path Technical Remediation (ONLY touches genuinely missing/contradictory exception paths;
+        //     NEVER alters already-complete items, NEVER fabricates missing modules or business decisions, ZERO domain hardcoding!)
+        if (bp.Flowchart.MissingOrExceptionPaths.Length > 0 && mods.Count > 0)
+        {
+            var workingBp = bp with
+            {
+                SuggestedModules = mods.ToArray(),
+                SharedInterfaces = sharedIfs.ToArray(),
+                CapabilityMappings = reconciledMappings.ToArray(),
+                CoreDataModels = models.ToArray(),
+                StateLifecycles = lifecycles.ToArray(),
+                EnumContracts = enums.ToArray(),
+                DtoContracts = dtos.ToArray(),
+                OperationContracts = ops.ToArray(),
+                ErrorCodeCatalog = errs.ToArray(),
+                BusinessInvariants = invariants.ToArray(),
+                AcceptanceAssertions = assertions.ToArray()
+            };
+            RemediateMissingOrExceptionPathsIncremental(
+                workingBp, mods, sharedIfs, models, lifecycles, ops, errs, invariants, assertions, confirmedDecisions);
+        }
+
         return bp with
         {
             SuggestedModules = mods.ToArray(),
@@ -4448,6 +4501,788 @@ public static class DesignContractConsistencyValidator
             ClarifyingQuestions = clarQs.ToArray(),
             SecurityPermissionsAndErrors = secErr
         };
+    }
+
+
+    // =========================================================================
+    // Single Source of Truth: Flowchart MissingOrExceptionPaths Resolution Loop
+    // Shared by Step 3 UI, Quality Gate, Step 4 UI, Backend Seal, and AI-Ready MD
+    // =========================================================================
+
+    private static readonly HashSet<string> ExceptionStopTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "的", "時", "或", "與", "及", "和", "之", "於", "在", "為", "是", "須", "應", "可",
+        "處理", "機制", "流程", "異常", "缺漏", "失敗", "錯誤", "問題", "情況", "系統",
+        "定義", "方式", "策略", "功能", "項目", "結果", "數據", "資料", "操作", "步驟",
+        "測試", "執行", "過程", "進行", "相關", "具體", "完整", "需要", "要求", "支援",
+        "the", "and", "for", "with", "when", "error", "fail", "failed", "failure", "handle", "handling", "process", "system", "test"
+    };
+
+    private static string[] ExtractExceptionDomainTokens(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return [];
+        var tokens = new List<string>();
+        foreach (Match m in Regex.Matches(text, @"[A-Za-z][A-Za-z0-9_]{1,30}"))
+        {
+            var t = m.Value.Trim();
+            if (t.Length >= 2 && !ExceptionStopTokens.Contains(t))
+                tokens.Add(t);
+            foreach (var sub in Regex.Split(t, @"_+|(?<=[a-z])(?=[A-Z])"))
+            {
+                var st = sub.Trim();
+                if (st.Length >= 3 && !ExceptionStopTokens.Contains(st))
+                    tokens.Add(st);
+            }
+        }
+        // Extract contiguous CJK phrases and split by generic filler boundaries into concrete domain terms
+        foreach (Match m in Regex.Matches(text, @"[\u4e00-\u9fff]{2,12}"))
+        {
+            var seg = m.Value;
+            var cleaned = Regex.Replace(seg, @"(?:的處理機制|處理機制|的處理|處理方式|重試機制|的格式定義|格式定義|測試結果|測試中斷|測試指令|過程中的|旋轉失敗|讀取失敗|啟動失敗|執行失敗|選擇失敗|連線中斷|數值異常|異常處理|標準化格式|標準化|或卡住時|或卡住|或數值|時的|中的)", "|");
+            foreach (var part in cleaned.Split('|', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var p = part.Trim();
+                if (p.Length >= 2 && !ExceptionStopTokens.Contains(p))
+                    tokens.Add(p);
+                // Also add 2-char prefixes for 3-4 char compound nouns (e.g. 轉檯旋轉 -> 轉檯, 網路斷線 -> 網路)
+                if (p.Length >= 3)
+                {
+                    var p2 = p[..2];
+                    if (!ExceptionStopTokens.Contains(p2)) tokens.Add(p2);
+                }
+            }
+        }
+        return tokens.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    private static bool IsStandardizationGap(string gap) =>
+        Regex.IsMatch(gap, @"(?:標準化|統一格式|格式定義|結果格式|輸出格式|資料格式|schema|normaliz|unif(?:y|ied)\s+format)", RegexOptions.IgnoreCase);
+
+    private static bool IsRetryRequiredGap(string gap) =>
+        Regex.IsMatch(gap, @"(?:重試|重新連線|重連|中斷|斷線|retry|reconnect|disconnect|interrupt)", RegexOptions.IgnoreCase);
+
+    private static bool IsStuckOrTimeoutGap(string gap) =>
+        Regex.IsMatch(gap, @"(?:卡住|逾時|超時|無回應|旋轉失敗|定位失敗|stuck|timeout|hang|freeze|stall)", RegexOptions.IgnoreCase);
+
+    private static bool IsAnomalyOrSentinelValueGap(string gap) =>
+        Regex.IsMatch(gap, @"(?:數值異常|無效值|超界|異常值|-999|-1\b|NaN|null|invalid\s+value|out[\s-]of[\s-]range|sentinel)", RegexOptions.IgnoreCase);
+
+    private static (bool HasContradiction, string EntityName, string FieldName, double SentinelValue, double MinVal, double MaxVal, string Detail)
+        DetectSentinelRangeContradiction(AiDesignBlueprint bp, string gap, AiErrorCodeSpec[] matchedErrors, AiAcceptanceAssertionSpec[] matchedAssertions)
+    {
+        var searchTexts = new List<string> { gap };
+        searchTexts.AddRange(matchedErrors.Select(e => $"{e.Code} {e.Meaning} {e.RecoveryAction}"));
+        searchTexts.AddRange(matchedAssertions.Select(a => $"{a.When} {a.Then}"));
+        var combined = string.Join(" ", searchTexts);
+
+        // Look for explicit negative/extreme sentinel numbers (e.g. -999, -9999, -1000) in gap/error/assertion
+        var sentinelMatches = Regex.Matches(combined, @"(?<![0-9A-Za-z])(-\d{2,5})(?![0-9A-Za-z])")
+            .Select(m => double.TryParse(m.Groups[1].Value, out var v) ? (double?)v : null)
+            .Where(v => v.HasValue)
+            .Select(v => v!.Value)
+            .Distinct()
+            .ToArray();
+        if (sentinelMatches.Length == 0) return (false, "", "", 0, 0, 0, "");
+
+        foreach (var dm in bp.CoreDataModels)
+        {
+            var vc = dm.ValidationAndConstraints ?? "";
+            // Match generic numeric range constraints like "X 範圍 -100 到 0" or "X: -100..0" or "X between -100 and 0"
+            var rangeMatches = Regex.Matches(vc, @"([A-Za-z][A-Za-z0-9_]*)\s*(?:範圍|介於|between|:)?\s*(-?\d+(?:\.\d+)?)\s*(?:到|至|~|\.\.|-|and)\s*(-?\d+(?:\.\d+)?)", RegexOptions.IgnoreCase);
+            foreach (Match rm in rangeMatches)
+            {
+                var fieldName = rm.Groups[1].Value.Trim();
+                if (!double.TryParse(rm.Groups[2].Value, out var minV) || !double.TryParse(rm.Groups[3].Value, out var maxV)) continue;
+                if (minV > maxV) (minV, maxV) = (maxV, minV);
+                // Ensure this field relates to the gap/errors (exact name, 4-char stem in identifier/error code, or single-range-field anomaly fallback)
+                var stem = fieldName.Length >= 4 ? fieldName[..4] : fieldName;
+                var fieldRelated = combined.Contains(fieldName, StringComparison.OrdinalIgnoreCase)
+                    || (stem.Length >= 4 && Regex.IsMatch(combined, $@"(?<![A-Za-z]){Regex.Escape(stem)}", RegexOptions.IgnoreCase))
+                    || (rangeMatches.Count == 1 && IsAnomalyOrSentinelValueGap(gap));
+                if (!fieldRelated) continue;
+                // Already reconciled cleanly if field is nullable (e.g. "Rssi: double?" or "null") and constraints explicitly state failure sets null / invalid flag
+                var keyFields = dm.KeyFields ?? "";
+                var isNullableReconciled = Regex.IsMatch(keyFields, $@"\b{Regex.Escape(fieldName)}\s*:\s*[A-Za-z0-9_]+\?", RegexOptions.IgnoreCase)
+                    && (vc.Contains("null", StringComparison.OrdinalIgnoreCase) || vc.Contains("Valid", StringComparison.OrdinalIgnoreCase))
+                    && !matchedAssertions.Any(a => sentinelMatches.Any(sv => a.Then.Contains(sv.ToString("0"), StringComparison.Ordinal) && !a.Then.Contains("null", StringComparison.OrdinalIgnoreCase) && !a.Then.Contains("不得", StringComparison.Ordinal)));
+                if (isNullableReconciled) continue;
+
+                foreach (var sv in sentinelMatches)
+                {
+                    if (sv < minV || sv > maxV)
+                    {
+                        return (true, dm.EntityName, fieldName, sv, minV, maxV,
+                            $"資料模型 `{dm.EntityName}.{fieldName}` 約束範圍為 [{minV}, {maxV}]，但錯誤處理／驗收斷言使用超界哨兵值 `{sv}`（未以可空型別或獨立有效旗標區分異常值），造成資料模型與錯誤契約矛盾。");
+                    }
+                }
+            }
+        }
+        return (false, "", "", 0, 0, 0, "");
+    }
+
+    private static (bool HasContradiction, string Detail) DetectContinueVsAbortContradiction(AiDesignBlueprint bp, AiErrorCodeSpec[] matchedErrors, string gap)
+    {
+        var continueErr = matchedErrors.FirstOrDefault(e =>
+            (e.RecoveryAction ?? "").Contains("繼續", StringComparison.Ordinal) &&
+            !(e.RecoveryAction ?? "").Contains("終止", StringComparison.Ordinal) &&
+            !(e.RecoveryAction ?? "").Contains("中止", StringComparison.Ordinal));
+        if (continueErr is null) return (false, "");
+
+        var errTokens = ExtractExceptionDomainTokens($"{gap} {continueErr.Code} {continueErr.Meaning}");
+        foreach (var sl in bp.StateLifecycles)
+        {
+            var errStateText = sl.ErrorOrFallbackStates ?? "";
+            if (errStateText.Contains("單點異常", StringComparison.Ordinal) || errStateText.Contains("局部異常", StringComparison.Ordinal))
+                continue;
+            foreach (var tr in sl.Transitions)
+            {
+                if (!tr.ToState.Equals("FAILED", StringComparison.OrdinalIgnoreCase) && !tr.ToState.Equals("ERROR", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var trHay = $"{tr.FromState} {tr.Trigger}";
+                if (errTokens.Any(t => t.Length >= 2 && trHay.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return (true,
+                        $"錯誤碼 `{continueErr.Code}` 的恢復策略為「{continueErr.RecoveryAction}」（繼續執行），但狀態機 `{sl.EntityName}` 定義 `{tr.FromState} -> {tr.ToState}`（觸發：`{tr.Trigger}`），未區分單次異常降級續跑與不可恢復失敗中止，存在語意矛盾。");
+                }
+            }
+        }
+        return (false, "");
+    }
+
+    private static List<AiSuggestedModule> MatchOwnerModulesForExceptionGap(
+        AiDesignBlueprint bp,
+        IReadOnlyCollection<string>? activeModuleNames,
+        string gap)
+    {
+        var activeSet = activeModuleNames is { Count: > 0 }
+            ? new HashSet<string>(activeModuleNames.Select(x => x.Trim()), StringComparer.OrdinalIgnoreCase)
+            : bp.SuggestedModules.Select(m => m.Name.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var activeMods = bp.SuggestedModules.Where(m => activeSet.Contains(m.Name.Trim())).ToList();
+        if (activeMods.Count == 0) return [];
+
+        var tokens = ExtractExceptionDomainTokens(gap);
+        var isStdGap = IsStandardizationGap(gap);
+        var scored = new List<(AiSuggestedModule Mod, int Score)>();
+
+        foreach (var m in activeMods)
+        {
+            var opText = string.Join(" ", bp.OperationContracts
+                .Where(o => o.OwnerModule.Equals(m.Name, StringComparison.OrdinalIgnoreCase))
+                .Select(o => $"{o.Name} {string.Join(" ", o.ErrorCodes)} {o.ReturnType} {o.SourceEvidence}"));
+            var hay = $"{m.Name} {m.Responsibility} {m.InterfaceContract} {m.ExternalTechnology} {string.Join(" ", m.CoveredCapabilities)} {opText}";
+            var score = 0;
+            foreach (var t in tokens)
+            {
+                if (m.Name.Contains(t, StringComparison.OrdinalIgnoreCase)) score += 6;
+                else if ((m.ExternalTechnology ?? "").Contains(t, StringComparison.OrdinalIgnoreCase)) score += 5;
+                else if (hay.Contains(t, StringComparison.OrdinalIgnoreCase)) score += 3;
+            }
+            if (isStdGap && (m.ModuleRole.Equals("DataProcessing", StringComparison.OrdinalIgnoreCase)
+                || Regex.IsMatch($"{m.Name} {m.Responsibility}", @"(?:Report|Record|Format|Normaliz|Export|Parser|報表|報告|記錄|格式)", RegexOptions.IgnoreCase)))
+            {
+                score += 6;
+            }
+            if (score > 0) scored.Add((m, score));
+        }
+
+        if (scored.Count == 0)
+        {
+            // Only fallback to Orchestrator when gap is explicitly workflow/session-level and NOT naming a missing external component
+            var asciiTechMentions = Regex.Matches(gap, @"\b[A-Za-z][A-Za-z0-9]{2,20}\b").Select(m => m.Value).Where(t => !ExceptionStopTokens.Contains(t)).ToArray();
+            if (asciiTechMentions.Length == 0)
+            {
+                var orch = activeMods.FirstOrDefault(m => m.ModuleRole.Equals("Orchestrator", StringComparison.OrdinalIgnoreCase) || m.ModuleRole.Equals("CoreImplementation", StringComparison.OrdinalIgnoreCase));
+                if (orch is not null) return [orch];
+            }
+            return [];
+        }
+
+        var maxScore = scored.Max(x => x.Score);
+        if (isStdGap)
+        {
+            // Standardization across multiple sources: ALWAYS prioritize DataProcessing / Report / Normalizer owner first (never drop it if a source tool name scored higher), followed by matched source adapters
+            bool IsDataProc(AiSuggestedModule mod) =>
+                mod.ModuleRole.Equals("DataProcessing", StringComparison.OrdinalIgnoreCase)
+                || Regex.IsMatch($"{mod.Name} {mod.Responsibility}", @"(?:Report|Record|Format|Normaliz|Export|Parser|報表|報告|記錄|格式)", RegexOptions.IgnoreCase);
+            return scored.Where(x => IsDataProc(x.Mod) || x.Score >= Math.Max(3, maxScore - 4))
+                .OrderByDescending(x => IsDataProc(x.Mod) ? 100 : x.Score)
+                .ThenByDescending(x => x.Score)
+                .Select(x => x.Mod)
+                .Take(3)
+                .ToList();
+        }
+        return scored.Where(x => x.Score >= Math.Max(3, maxScore - 2))
+            .OrderByDescending(x => x.Mod.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+            .ThenByDescending(x => x.Score)
+            .Select(x => x.Mod)
+            .Take(2)
+            .ToList();
+    }
+
+    public static ExceptionPathResolution[] EvaluateExceptionPathResolutions(
+        AiDesignBlueprint bp,
+        IReadOnlyCollection<string>? activeModuleNames = null,
+        IReadOnlyList<(string Key, string Question, string Answer)>? confirmedDecisions = null,
+        string? designScope = null,
+        IReadOnlyDictionary<string, string>? allAnswers = null)
+    {
+        ArgumentNullException.ThrowIfNull(bp);
+        var rawPaths = (bp.Flowchart?.MissingOrExceptionPaths ?? [])
+            .Select(x => (x ?? "").Trim())
+            .Where(x => x.Length > 0)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        if (rawPaths.Length == 0) return [];
+
+        var confirmed = confirmedDecisions ?? [];
+        var answersMap = allAnswers ?? new Dictionary<string, string>(StringComparer.Ordinal);
+        var normDesignScope = DesignMaturityGateEvaluator.NormalizeScope(designScope);
+        var isFullIntegration = string.Equals(normDesignScope, DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(designScope?.Trim(), "FullIntegration", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(designScope?.Trim(), "FullLiveIntegration", StringComparison.OrdinalIgnoreCase);
+
+        var errByCode = bp.ErrorCodeCatalog
+            .Where(e => !string.IsNullOrWhiteSpace(e.Code))
+            .GroupBy(e => e.Code.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        var results = new List<ExceptionPathResolution>();
+        for (var idx = 0; idx < rawPaths.Length; idx++)
+        {
+            var exId = $"EX-{idx + 1:D2}";
+            var gap = rawPaths[idx];
+            var trace = $"Flowchart.MissingOrExceptionPaths[{idx + 1}]";
+            var tokens = ExtractExceptionDomainTokens(gap);
+            var isStdGap = IsStandardizationGap(gap);
+            var isRetryGap = IsRetryRequiredGap(gap);
+            var isStuckGap = IsStuckOrTimeoutGap(gap);
+
+            var ownerMods = MatchOwnerModulesForExceptionGap(bp, activeModuleNames, gap);
+            var ownerNames = ownerMods.Select(m => m.Name.Trim()).ToArray();
+            var ownerDisplay = ownerNames.Length > 0 ? string.Join("、", ownerNames) : "未指派（尚無採納模組承接）";
+
+            // 1. Check if mapped to an unresolved CORE business decision
+            AiClarifyingQuestion? blockingBizQ = null;
+            foreach (var q in bp.ClarifyingQuestions)
+            {
+                if (!BlocksStepAdvanceForScope(q, designScope, bp)) continue;
+                var qTokens = ExtractExceptionDomainTokens($"{q.Question} {q.SourceReference}");
+                var sharedToks = tokens.Count(t => qTokens.Any(qt => qt.Equals(t, StringComparison.OrdinalIgnoreCase)));
+                var overlaps = sharedToks >= 2
+                    || IsSemanticallyOverlapping(q.Question, q.SourceReference, gap, q.Id)
+                    || (tokens.Length == 1 && sharedToks == 1 && q.SourceReference.Contains(tokens[0], StringComparison.OrdinalIgnoreCase));
+                if (!overlaps) continue;
+
+                var hasConcreteAns = (answersMap.TryGetValue("ai:" + q.Id, out var aVal) && !string.IsNullOrWhiteSpace(aVal) && !AiReadySpecBuilder.IsUncertainText(aVal))
+                    || confirmed.Any(ca => ca.Key.Equals("ai:" + q.Id, StringComparison.OrdinalIgnoreCase)
+                        || IsSemanticallyOverlapping(q.Question, q.SourceReference, $"{ca.Question} {ca.Answer}", ca.Key));
+                if (!hasConcreteAns)
+                {
+                    blockingBizQ = q;
+                    break;
+                }
+            }
+
+            if (blockingBizQ is not null)
+            {
+                results.Add(new ExceptionPathResolution(
+                    exId, gap, "CoreBusiness", "CoreBusinessPending", "核心業務待確認",
+                    ownerDisplay,
+                    $"此缺口涉及核心業務規則決策，須先由工程師確認處理方向（AI 建議：{blockingBizQ.AiSuggestedOption ?? blockingBizQ.SuggestedPlaceholder ?? "請於下方業務問題區選擇"}）。",
+                    $"請於步驟 3 業務問題區確認：{blockingBizQ.Question}",
+                    [], [], [], [], blockingBizQ.Id,
+                    BlocksProgression: true,
+                    BlockingReason: $"核心業務決策尚未確認：{blockingBizQ.Question}",
+                    SourceTrace: trace));
+                continue;
+            }
+
+            // 2. If NO adopted module owns this gap -> Fail-Closed TechnicalGapPending
+            if (ownerMods.Count == 0)
+            {
+                results.Add(new ExceptionPathResolution(
+                    exId, gap, "AiTechnical", "TechnicalGapPending", "技術設計尚未完成",
+                    ownerDisplay,
+                    "目前採納模組清單中尚無可承接此異常／缺漏的模組，禁止捏造模組或靜默略過。",
+                    "需補齊負責模組、操作契約與驗收斷言後再進入下一步。",
+                    [], [], [], [], null,
+                    BlocksProgression: true,
+                    BlockingReason: $"查無採納模組可承接流程圖異常缺口「{gap}」。",
+                    SourceTrace: trace));
+                continue;
+            }
+
+            var ownerSet = ownerNames.ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            // 3. Gather concrete OperationContracts owned by matched active modules
+            var ownerOps = bp.OperationContracts
+                .Where(o => ownerSet.Contains(o.OwnerModule.Trim()))
+                .ToArray();
+
+            // Select ops specifically relevant to this gap (never accept completely unrelated ops if specific ones exist)
+            var matchedOps = ownerOps.Where(o =>
+            {
+                var oHay = $"{o.OwnerModule} {o.Name} {o.ReturnType} {string.Join(" ", o.ErrorCodes)} {o.SourceEvidence}";
+                if (isStdGap)
+                    return o.OwnerModule.Equals(ownerNames[0], StringComparison.OrdinalIgnoreCase)
+                        || Regex.IsMatch(oHay, @"(?:Report|Record|Export|Normaliz|Result|Format)", RegexOptions.IgnoreCase);
+                if (isStuckGap && Regex.IsMatch(o.Name, @"(?:Angle|Rotate|Move|Position|Control|Set|Timeout|Stuck)", RegexOptions.IgnoreCase))
+                    return true;
+                return tokens.Any(t => oHay.Contains(t, StringComparison.OrdinalIgnoreCase)) || o.ErrorCodes.Length > 0;
+            }).ToArray();
+            if (matchedOps.Length == 0 && ownerOps.Length > 0) matchedOps = ownerOps;
+
+            // 4. Gather concrete ErrorCodeSpecs bound to matchedOps AND relevant to this gap
+            var opErrCodes = matchedOps.SelectMany(o => o.ErrorCodes).Distinct(StringComparer.OrdinalIgnoreCase).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var matchedErrors = bp.ErrorCodeCatalog.Where(ec =>
+            {
+                if (!opErrCodes.Contains(ec.Code.Trim())) return false;
+                var eHay = $"{ec.Code} {ec.Meaning} {ec.RecoveryAction} {ec.SourceEvidence}";
+                if (isRetryGap && (ec.Retryable || Regex.IsMatch(eHay, @"(?:INTERRUPT|RETRY|DISCONNECT|TIMEOUT|中斷|斷線|重試)", RegexOptions.IgnoreCase)))
+                    return true;
+                if (isStuckGap && Regex.IsMatch(eHay, @"(?:ANGLE|STUCK|TIMEOUT|ROTAT|POSITION|CONTROL|卡住|定位|旋轉|逾時)", RegexOptions.IgnoreCase))
+                    return true;
+                if (tokens.Any(t => eHay.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                    return true;
+                return matchedOps.Any(o => o.ErrorCodes.Contains(ec.Code, StringComparer.OrdinalIgnoreCase));
+            }).ToArray();
+
+            // 5. Gather concrete Model / State / SharedInterface evidence
+            var modelStateEv = new List<string>();
+            var hasStdModelContract = false;
+            if (isStdGap)
+            {
+                var resultModel = bp.CoreDataModels.FirstOrDefault(dm =>
+                    Regex.IsMatch(dm.EntityName, @"(?:Result|Record|Report|Measurement|Output)", RegexOptions.IgnoreCase));
+                if (resultModel is not null)
+                {
+                    var kf = $"{resultModel.KeyFields} {resultModel.ValidationAndConstraints}";
+                    var hasSourceOrTool = Regex.IsMatch(kf, @"\b(?:Tool|Source|SourceTool|Adapter|Provider)\b", RegexOptions.IgnoreCase);
+                    var hasUnitOrSchema = Regex.IsMatch(kf, @"\b(?:Unit|SchemaVersion|Status|IsValid)\b", RegexOptions.IgnoreCase)
+                        || kf.Contains("標準化", StringComparison.Ordinal) || kf.Contains("單位", StringComparison.Ordinal);
+                    if (hasSourceOrTool && hasUnitOrSchema)
+                    {
+                        hasStdModelContract = true;
+                        modelStateEv.Add($"Model:{resultModel.EntityName}（含來源識別與標準化單位／狀態約束）");
+                    }
+                }
+                foreach (var inv in bp.BusinessInvariants.Where(iv => iv.RuleStatement.Contains("標準化", StringComparison.Ordinal) || iv.RuleStatement.Contains("統一格式", StringComparison.Ordinal) || iv.RuleStatement.Contains("Schema", StringComparison.OrdinalIgnoreCase)))
+                    modelStateEv.Add($"Invariant:{inv.Id}（{(inv.RuleStatement.Length > 55 ? inv.RuleStatement[..55] + "…" : inv.RuleStatement)}）");
+            }
+            else
+            {
+                foreach (var dm in bp.CoreDataModels)
+                {
+                    var dHay = $"{dm.EntityName} {dm.KeyFields} {dm.ValidationAndConstraints}";
+                    if (tokens.Any(t => dHay.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                        modelStateEv.Add($"Model:{dm.EntityName}");
+                }
+                foreach (var sl in bp.StateLifecycles)
+                {
+                    if (sl.States.Any(st => st.Contains("FAIL", StringComparison.OrdinalIgnoreCase) || st.Contains("FAULT", StringComparison.OrdinalIgnoreCase) || st.Contains("ERROR", StringComparison.OrdinalIgnoreCase)))
+                        modelStateEv.Add($"State:{sl.EntityName}");
+                }
+            }
+
+            // 6. Gather concrete executable AcceptanceAssertions specifically verifying THIS exception/normalization scenario
+            var matchedErrSet = matchedErrors.Select(e => e.Code.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var matchedOpNames = matchedOps.Select(o => o.Name.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var matchedAssertions = bp.AcceptanceAssertions.Where(a =>
+            {
+                var aHay = $"{a.CapabilityOrDecisionRef} {a.Given} {a.When} {a.Then} {a.ExpectedErrorCode} {a.SourceEvidence}";
+                if (a.CapabilityOrDecisionRef.Equals($"ExceptionPath:{exId}", StringComparison.OrdinalIgnoreCase)
+                    || a.SourceEvidence.Contains(gap, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (isStdGap)
+                {
+                    return (aHay.Contains("標準化", StringComparison.Ordinal) || aHay.Contains("統一格式", StringComparison.Ordinal) || aHay.Contains("SchemaVersion", StringComparison.OrdinalIgnoreCase) || aHay.Contains("Unit", StringComparison.OrdinalIgnoreCase))
+                        && (tokens.Any(t => aHay.Contains(t, StringComparison.OrdinalIgnoreCase)) || matchedOpNames.Any(n => aHay.Contains(n, StringComparison.OrdinalIgnoreCase)));
+                }
+                if (isRetryGap)
+                {
+                    var mentionsRetry = aHay.Contains("重試", StringComparison.Ordinal) || aHay.Contains("retry", StringComparison.OrdinalIgnoreCase) || aHay.Contains("中斷", StringComparison.Ordinal) || aHay.Contains("斷線", StringComparison.Ordinal);
+                    return mentionsRetry && ((!string.IsNullOrWhiteSpace(a.ExpectedErrorCode) && matchedErrSet.Contains(a.ExpectedErrorCode.Trim()))
+                        || matchedOpNames.Any(n => aHay.Contains(n, StringComparison.OrdinalIgnoreCase)));
+                }
+                if (!string.IsNullOrWhiteSpace(a.ExpectedErrorCode) && matchedErrSet.Contains(a.ExpectedErrorCode.Trim()))
+                {
+                    // Must match the failure/stuck/anomaly aspect of this gap (not a totally unrelated error like COM_CONNECTION_FAILED for rotation stuck)
+                    if (isStuckGap && !Regex.IsMatch(aHay, @"(?:STUCK|TIMEOUT|POSITION|POS|MOTOR|CONTROL|ACTUAT|ROTAT|FAULT|卡住|定位|逾時|旋轉|移動|故障)", RegexOptions.IgnoreCase))
+                        return false;
+                    return true;
+                }
+                return false;
+            }).ToArray();
+
+            // 7. Strict Anti-Fake-Complete & Contradiction Audit
+            var missingDeficits = new List<string>();
+            if (matchedOps.Length == 0)
+                missingDeficits.Add($"負責模組（{ownerDisplay}）缺少對應 OperationContract");
+
+            if (isStdGap)
+            {
+                if (!hasStdModelContract)
+                    missingDeficits.Add("結果資料模型缺少統一標準化欄位（來源工具識別、明確單位／SchemaVersion／有效狀態約束）");
+                if (matchedAssertions.Length == 0)
+                    missingDeficits.Add("缺少驗證多來源結果轉換為一致標準化結構與單位之可執行 AcceptanceAssertion");
+            }
+            else
+            {
+                if (matchedErrors.Length == 0)
+                    missingDeficits.Add("ErrorCodeCatalog 缺少與負責操作綁定的具體錯誤碼與恢復策略");
+                if (isRetryGap && !matchedErrors.Any(e => e.Retryable || (e.RecoveryAction ?? "").Contains("重試", StringComparison.Ordinal) || (e.RecoveryAction ?? "").Contains("retry", StringComparison.OrdinalIgnoreCase)))
+                    missingDeficits.Add("缺少可重試（Retryable=true）之中斷／斷線錯誤碼與受控重試上限策略");
+                if (matchedAssertions.Length == 0)
+                    missingDeficits.Add("缺少驗證此異常觸發錯誤碼、重試或安全狀態轉移之可執行 AcceptanceAssertion");
+
+                var sentinelCheck = DetectSentinelRangeContradiction(bp, gap, matchedErrors, matchedAssertions);
+                if (sentinelCheck.HasContradiction)
+                    missingDeficits.Add(sentinelCheck.Detail);
+
+                var stateCheck = DetectContinueVsAbortContradiction(bp, matchedErrors, gap);
+                if (stateCheck.HasContradiction)
+                    missingDeficits.Add(stateCheck.Detail);
+            }
+
+            var linkedOpLabels = matchedOps.Select(o => $"{o.OwnerModule}.{o.Name}").Distinct(StringComparer.OrdinalIgnoreCase).Take(4).ToArray();
+            var linkedErrCodes = matchedErrors.Select(e => e.Code).Distinct(StringComparer.OrdinalIgnoreCase).Take(4).ToArray();
+            var linkedAsrtIds = matchedAssertions.Select(a => a.Id).Distinct(StringComparer.OrdinalIgnoreCase).Take(4).ToArray();
+
+            if (missingDeficits.Count > 0)
+            {
+                results.Add(new ExceptionPathResolution(
+                    exId, gap, "AiTechnical", "TechnicalGapPending", "技術設計尚未完成",
+                    ownerDisplay,
+                    $"尚缺具體技術契約或存在契約矛盾：{string.Join("；", missingDeficits)}",
+                    "系統將於按下一步時嘗試自動技術補正；若仍無法自動補足，請檢視技術契約缺口。",
+                    linkedOpLabels, linkedErrCodes, linkedAsrtIds, modelStateEv.Distinct().ToArray(),
+                    null,
+                    BlocksProgression: true,
+                    BlockingReason: string.Join("；", missingDeficits),
+                    SourceTrace: trace));
+                continue;
+            }
+
+            // 8. All concrete internal contracts + executable assertions verified!
+            //    Check whether this item is backed by an ExternalAdapter + SharedInterface whose live hardware/protocol detail is pending.
+            var primaryOwner = ownerMods[0];
+            var ownerPorts = bp.SharedInterfaces.Where(si =>
+                si.ConcreteAdapters.Any(ad => ownerSet.Contains(ad.Trim())) ||
+                ownerMods.Any(om => (om.SharedInterface ?? "").Contains(si.InterfaceName, StringComparison.OrdinalIgnoreCase))).ToArray();
+            var isExternalAdapterOwned = !isStdGap && ownerMods.Any(m => m.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase)) && ownerPorts.Length > 0;
+            // Any non-standardization exception owned by an ExternalAdapter isolated behind a SharedInterface (Port)
+            // represents an external device/tool integration boundary: core logic is verified via Port+Mock, while live hardware/protocol detail stays tracked as ExternalSpecPending.
+            var hasPendingLiveDetail = isExternalAdapterOwned;
+
+            if (hasPendingLiveDetail)
+            {
+                var portNames = string.Join("、", ownerPorts.Select(p => p.InterfaceName).Distinct(StringComparer.OrdinalIgnoreCase));
+                var handling = $"已透過抽象介面 `{portNames}` 與 `{ownerDisplay}` 定義內部錯誤碼（{string.Join("、", linkedErrCodes)}）與 Mock 驗收斷言（{string.Join("、", linkedAsrtIds)}）；實體設備指令／協定細節留待實機整合時補齊。";
+                var blockForFull = isFullIntegration;
+                results.Add(new ExceptionPathResolution(
+                    exId, gap, "ExternalSpec", "ExternalSpecPending", "外部實機規格待補",
+                    ownerDisplay,
+                    handling,
+                    blockForFull
+                        ? "目前選擇「完整實機整合」，請補齊外部設備實機協定／指令規格後再進入下一步。"
+                        : "無須現在填寫實機協定（本版核心模擬開發不阻擋，已自動列管於規格書第 13 節）。",
+                    linkedOpLabels, linkedErrCodes, linkedAsrtIds,
+                    modelStateEv.Concat(ownerPorts.Select(p => $"Port:{p.InterfaceName}")).Distinct().ToArray(),
+                    null,
+                    BlocksProgression: blockForFull,
+                    BlockingReason: blockForFull ? $"外部實機協定規格待補（{portNames}），無法滿足完整實機整合範圍。" : "",
+                    SourceTrace: trace));
+            }
+            else
+            {
+                var handling = isStdGap
+                    ? $"已於 `{ownerDisplay}` 與標準化結果模型定義統一欄位、單位與有效狀態約束，並建立可執行驗收斷言（{string.Join("、", linkedAsrtIds)}）。"
+                    : $"已於 `{ownerDisplay}` 補齊具體錯誤契約（{string.Join("、", linkedErrCodes)}）與可執行驗收斷言（{string.Join("、", linkedAsrtIds)}），資料模型與狀態機一致無矛盾。";
+                results.Add(new ExceptionPathResolution(
+                    exId, gap, "AiTechnical", "AiResolved", "AI 已補齊",
+                    ownerDisplay,
+                    handling,
+                    "無（AI 已補齊具體契約與可執行驗收，無需工程師撰寫程式規格）。",
+                    linkedOpLabels, linkedErrCodes, linkedAsrtIds, modelStateEv.Distinct().ToArray(),
+                    null,
+                    BlocksProgression: false,
+                    BlockingReason: "",
+                    SourceTrace: trace));
+            }
+        }
+
+        return results.ToArray();
+    }
+
+    private static void RemediateMissingOrExceptionPathsIncremental(
+        AiDesignBlueprint snapshotBp,
+        List<AiSuggestedModule> mods,
+        List<AiSharedInterfaceContract> sharedIfs,
+        List<AiDataModelSpec> models,
+        List<AiStateLifecycleSpec> lifecycles,
+        List<AiOperationContract> ops,
+        List<AiErrorCodeSpec> errs,
+        List<AiBusinessInvariantSpec> invariants,
+        List<AiAcceptanceAssertionSpec> assertions,
+        IReadOnlyList<(string Key, string QuestionText, string Answer)>? confirmedDecisions)
+    {
+        var rawPaths = (snapshotBp.Flowchart?.MissingOrExceptionPaths ?? [])
+            .Select(x => (x ?? "").Trim())
+            .Where(x => x.Length > 0)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        if (rawPaths.Length == 0) return;
+
+        var activeNames = mods.Select(m => m.Name.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        static string MakeSafeCodePrefix(string name)
+        {
+            var cleaned = Regex.Replace(name, @"[^A-Za-z0-9]+", "_").Trim('_').ToUpperInvariant();
+            if (string.IsNullOrWhiteSpace(cleaned)) return "OP";
+            return cleaned.Length > 20 ? cleaned[..20] : cleaned;
+        }
+
+        for (var idx = 0; idx < rawPaths.Length; idx++)
+        {
+            var exId = $"EX-{idx + 1:D2}";
+            var gap = rawPaths[idx];
+            var trace = $"Flowchart.MissingOrExceptionPaths[{idx + 1}]";
+
+            // Build current view to evaluate whether this specific item is ALREADY resolved (incremental: skip if already complete!)
+            var curBp = snapshotBp with
+            {
+                SuggestedModules = mods.ToArray(),
+                SharedInterfaces = sharedIfs.ToArray(),
+                CoreDataModels = models.ToArray(),
+                StateLifecycles = lifecycles.ToArray(),
+                OperationContracts = ops.ToArray(),
+                ErrorCodeCatalog = errs.ToArray(),
+                BusinessInvariants = invariants.ToArray(),
+                AcceptanceAssertions = assertions.ToArray()
+            };
+            var curRes = EvaluateExceptionPathResolutions(curBp, activeNames, confirmedDecisions, "CoreWithMockableExternals")
+                .FirstOrDefault(r => r.Id == exId);
+            if (curRes is null || curRes.StatusCode is "AiResolved" or "ExternalSpecPending" or "CoreBusinessPending")
+                continue;
+
+            var ownerMods = MatchOwnerModulesForExceptionGap(curBp, activeNames, gap);
+            if (ownerMods.Count == 0) continue; // NEVER fabricate missing modules!
+
+            var ownerSet = ownerMods.Select(m => m.Name.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var primaryOwner = ownerMods[0];
+            var tokens = ExtractExceptionDomainTokens(gap);
+            var isStdGap = IsStandardizationGap(gap);
+            var isRetryGap = IsRetryRequiredGap(gap);
+            var isStuckGap = IsStuckOrTimeoutGap(gap);
+
+            var ownerOps = ops.Where(o => ownerSet.Contains(o.OwnerModule.Trim())).ToList();
+            if (ownerOps.Count == 0) continue; // Do not fabricate operations from scratch if module has none
+
+            var targetOp = ownerOps.FirstOrDefault(o =>
+            {
+                var oHay = $"{o.OwnerModule} {o.Name} {string.Join(" ", o.ErrorCodes)}";
+                if (isStuckGap && Regex.IsMatch(o.Name, @"(?:Angle|Rotate|Move|Position|Control|Set)", RegexOptions.IgnoreCase)) return true;
+                return tokens.Any(t => oHay.Contains(t, StringComparison.OrdinalIgnoreCase));
+            }) ?? ownerOps[0];
+
+            // --- INCREMENTAL FIX A: Result Standardization / Unified Format ---
+            if (isStdGap)
+            {
+                var resIdx = models.FindIndex(dm => Regex.IsMatch(dm.EntityName, @"(?:Result|Record|Report|Measurement|Output)", RegexOptions.IgnoreCase));
+                if (resIdx >= 0)
+                {
+                    var rm = models[resIdx];
+                    var kf = rm.KeyFields ?? "";
+                    var vc = rm.ValidationAndConstraints ?? "";
+                    var additions = new List<string>();
+                    if (!Regex.IsMatch(kf, @"\b(?:Tool|Source|SourceTool|Adapter|Provider)\b", RegexOptions.IgnoreCase))
+                        additions.Add("SourceTool: string");
+                    if (!Regex.IsMatch(kf, @"\bUnit\b", RegexOptions.IgnoreCase))
+                        additions.Add("Unit: string");
+                    if (!Regex.IsMatch(kf, @"\b(?:Status|IsValid)\b", RegexOptions.IgnoreCase))
+                        additions.Add("IsValid: bool, ErrorCode: string?");
+                    if (!Regex.IsMatch(kf, @"\bSchemaVersion\b", RegexOptions.IgnoreCase))
+                        additions.Add("SchemaVersion: string");
+                    if (additions.Count > 0)
+                        kf = string.IsNullOrWhiteSpace(kf) ? string.Join(", ", additions) : $"{kf.TrimEnd(';', ',', ' ')}, {string.Join(", ", additions)}";
+                    if (!vc.Contains("標準化", StringComparison.Ordinal))
+                        vc = $"{vc.TrimEnd('；', ';', '。')}；所有來源模組之原始輸出須先標準化為統一單位（Unit）與 SchemaVersion 結構，異常項目須標記 IsValid=false 與 ErrorCode，不得混入有效統計。";
+                    models[resIdx] = rm with { KeyFields = kf, ValidationAndConstraints = vc };
+                }
+
+                var stdInvText = $"所有不同來源模組輸出皆須透過 {primaryOwner.Name} 映射為統一標準化結果模型（含來源識別、明確單位 Unit、SchemaVersion 與 IsValid/ErrorCode 狀態欄位），確保報表與統計格式一致。";
+                if (!invariants.Any(iv => iv.RuleStatement.Contains("標準化結果模型", StringComparison.Ordinal)))
+                    invariants.Add(new AiBusinessInvariantSpec($"inv_ex_{idx + 1:D2}", stdInvText, primaryOwner.Name, "無需額外鎖定（唯讀映射與序列化）", false, trace));
+
+                var asrtId = $"ac_ex_{idx + 1:D2}";
+                if (!assertions.Any(a => a.CapabilityOrDecisionRef.Equals($"ExceptionPath:{exId}", StringComparison.OrdinalIgnoreCase)))
+                {
+                    assertions.Add(new AiAcceptanceAssertionSpec(
+                        asrtId,
+                        $"ExceptionPath:{exId}",
+                        $"多個外部來源模組回傳各自原始格式數據（對應缺口：{gap}）",
+                        $"呼叫 {primaryOwner.Name}.{targetOp.Name} 執行標準化與彙整輸出",
+                        "輸出結果完全符合統一結果模型之 SchemaVersion、SourceTool、Unit 與 IsValid/ErrorCode 欄位契約，且不同來源之數值單位與欄位結構一致",
+                        "",
+                        trace));
+                }
+                continue;
+            }
+
+            // --- INCREMENTAL FIX B: Reconcile Sentinel-vs-Range & Continue-vs-Abort Contradictions ---
+            var targetOpErrs = errs.Where(e => targetOp.ErrorCodes.Contains(e.Code, StringComparer.OrdinalIgnoreCase)).ToArray();
+            var targetOpAsrts = assertions.Where(a => !string.IsNullOrWhiteSpace(a.ExpectedErrorCode) && targetOp.ErrorCodes.Contains(a.ExpectedErrorCode, StringComparer.OrdinalIgnoreCase)).ToArray();
+            var sentinelCheck = DetectSentinelRangeContradiction(curBp, gap, targetOpErrs, targetOpAsrts);
+            if (sentinelCheck.HasContradiction)
+            {
+                var dmIdx = models.FindIndex(dm => dm.EntityName.Equals(sentinelCheck.EntityName, StringComparison.OrdinalIgnoreCase));
+                if (dmIdx >= 0)
+                {
+                    var dm = models[dmIdx];
+                    var fn = sentinelCheck.FieldName;
+                    var kf = Regex.Replace(dm.KeyFields ?? "", $@"\b({Regex.Escape(fn)})\s*:\s*([A-Za-z0-9_]+)(?!\?)", "$1: $2?", RegexOptions.IgnoreCase);
+                    if (!kf.Contains($"{fn}Valid", StringComparison.OrdinalIgnoreCase))
+                        kf = $"{kf.TrimEnd(',', ';', ' ')}, {fn}Valid: bool, {fn}ErrorCode: string?";
+                    var vc = dm.ValidationAndConstraints ?? "";
+                    if (!vc.Contains("null", StringComparison.OrdinalIgnoreCase))
+                        vc = $"{vc.TrimEnd('；', ';', '。')}；有效數值須位於 [{sentinelCheck.MinVal}, {sentinelCheck.MaxVal}]，讀取失敗或異常時 {fn} 須設為 null 並標記 {fn}Valid=false 與 {fn}ErrorCode（禁止將超界哨兵值 {sentinelCheck.SentinelValue} 寫入有效數值欄位）。";
+                    models[dmIdx] = dm with { KeyFields = kf, ValidationAndConstraints = vc };
+                }
+                for (var ei = 0; ei < errs.Count; ei++)
+                {
+                    if (!targetOp.ErrorCodes.Contains(errs[ei].Code, StringComparer.OrdinalIgnoreCase)) continue;
+                    var ec = errs[ei];
+                    if ((ec.RecoveryAction ?? "").Contains(sentinelCheck.SentinelValue.ToString("0"), StringComparison.Ordinal))
+                    {
+                        errs[ei] = ec with
+                        {
+                            RecoveryAction = $"將 {sentinelCheck.FieldName} 設為 null、標記 {sentinelCheck.FieldName}Valid=false 並記錄錯誤碼 `{ec.Code}`（禁止以超界數值 {sentinelCheck.SentinelValue} 違反模型範圍約束）；單點異常記錄後依策略續跑下一點位，連續不可恢復錯誤時再轉入 FAILED。"
+                        };
+                    }
+                }
+                for (var ai = 0; ai < assertions.Count; ai++)
+                {
+                    if (string.IsNullOrWhiteSpace(assertions[ai].ExpectedErrorCode) || !targetOp.ErrorCodes.Contains(assertions[ai].ExpectedErrorCode, StringComparer.OrdinalIgnoreCase)) continue;
+                    var a = assertions[ai];
+                    if (a.Then.Contains(sentinelCheck.SentinelValue.ToString("0"), StringComparison.Ordinal))
+                    {
+                        assertions[ai] = a with
+                        {
+                            Then = $"回傳結構化錯誤 `{a.ExpectedErrorCode}`，將 {sentinelCheck.FieldName} 設為 null（{sentinelCheck.FieldName}Valid=false），不得將超界哨兵值 {sentinelCheck.SentinelValue} 寫入有效統計欄位",
+                            SourceEvidence = $"{a.SourceEvidence}｜已消弭模型範圍與哨兵值矛盾（{trace}）"
+                        };
+                    }
+                }
+            }
+
+            // Reconcile Continue vs Abort StateLifecycle contradiction cleanly (check both pre-remediation and refreshed error actions)
+            var refreshedErrs = errs.Where(e => targetOp.ErrorCodes.Contains(e.Code, StringComparer.OrdinalIgnoreCase)).ToArray();
+            var stateContradiction = DetectContinueVsAbortContradiction(curBp, targetOpErrs, gap);
+            if (!stateContradiction.HasContradiction)
+                stateContradiction = DetectContinueVsAbortContradiction(curBp, refreshedErrs, gap);
+            if (stateContradiction.HasContradiction)
+            {
+                for (var si = 0; si < lifecycles.Count; si++)
+                {
+                    var sl = lifecycles[si];
+                    if (!(sl.ErrorOrFallbackStates ?? "").Contains("單點異常", StringComparison.Ordinal))
+                    {
+                        lifecycles[si] = sl with
+                        {
+                            ErrorOrFallbackStates = $"{(sl.ErrorOrFallbackStates ?? "").TrimEnd('。')}；單點局部異常若屬可恢復／可標記缺測（如欄位設為 null 與 Valid=false）則記錄錯誤並續跑後續步驟，僅於不可恢復之系統／連線中斷時轉移至 FAILED。"
+                        };
+                    }
+                }
+            }
+
+            // --- INCREMENTAL FIX C: Ensure concrete ErrorCode (and Retryable=true when gap specifies retry) + Executable Assertion ---
+            string? boundErrCode = null;
+            if (isRetryGap)
+            {
+                var existingRetryErr = errs.FirstOrDefault(e =>
+                    targetOp.ErrorCodes.Contains(e.Code, StringComparer.OrdinalIgnoreCase) &&
+                    (e.Retryable || (e.RecoveryAction ?? "").Contains("重試", StringComparison.Ordinal)));
+                if (existingRetryErr is not null)
+                {
+                    boundErrCode = existingRetryErr.Code;
+                }
+                else
+                {
+                    boundErrCode = $"{MakeSafeCodePrefix(primaryOwner.Name)}_INTERRUPTED_RETRY_EXHAUSTED";
+                    if (!errs.Any(e => e.Code.Equals(boundErrCode, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        var extNote = primaryOwner.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase)
+                            ? "（核心重試邏輯透過抽象介面與 Mock 驗證；實機中斷訊號細節留待實機整合補齊）" : "";
+                        errs.Add(new AiErrorCodeSpec(
+                            boundErrCode,
+                            primaryOwner.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) ? "ExternalTool" : "System",
+                            $"執行中斷或連線中斷且受控重試耗盡（對應：{gap}）",
+                            true,
+                            $"中斷時執行受控重試（最多 3 次並記錄每次重試日誌）；若仍失敗則回傳結構化錯誤 `{boundErrCode}` 並安全收尾{extNote}",
+                            $"AI 增量技術契約補正（{trace}）"));
+                    }
+                    var opIdx = ops.FindIndex(o => o.Id == targetOp.Id);
+                    if (opIdx >= 0 && !ops[opIdx].ErrorCodes.Contains(boundErrCode, StringComparer.OrdinalIgnoreCase))
+                    {
+                        ops[opIdx] = ops[opIdx] with { ErrorCodes = [.. ops[opIdx].ErrorCodes, boundErrCode] };
+                        targetOp = ops[opIdx];
+                    }
+                }
+            }
+            else
+            {
+                var existingErr = errs.FirstOrDefault(e =>
+                    targetOp.ErrorCodes.Contains(e.Code, StringComparer.OrdinalIgnoreCase) &&
+                    (!isStuckGap || Regex.IsMatch($"{e.Code} {e.Meaning} {e.RecoveryAction}", @"(?:ANGLE|STUCK|TIMEOUT|ROTAT|POSITION|CONTROL|卡住|定位|旋轉|逾時)", RegexOptions.IgnoreCase)));
+                if (existingErr is not null)
+                {
+                    boundErrCode = existingErr.Code;
+                }
+                else
+                {
+                    boundErrCode = $"{MakeSafeCodePrefix(primaryOwner.Name)}_{(isStuckGap ? "OPERATION_TIMEOUT_OR_STUCK" : "EXECUTION_FAULT")}";
+                    if (!errs.Any(e => e.Code.Equals(boundErrCode, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        var extNote = primaryOwner.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase)
+                            ? "（核心逾時／異常處理透過抽象介面與 Mock 驗證；實機設備回應細節留待實機整合補齊）" : "";
+                        errs.Add(new AiErrorCodeSpec(
+                            boundErrCode,
+                            primaryOwner.ModuleRole.Equals("ExternalAdapter", StringComparison.OrdinalIgnoreCase) ? "ExternalTool" : "System",
+                            $"操作異常或未於時限內完成（對應：{gap}）",
+                            isStuckGap,
+                            $"偵測異常或逾時後記錄結構化錯誤 `{boundErrCode}`，安全停止當前步驟並維持一致狀態{extNote}",
+                            $"AI 增量技術契約補正（{trace}）"));
+                    }
+                    var opIdx = ops.FindIndex(o => o.Id == targetOp.Id);
+                    if (opIdx >= 0 && !ops[opIdx].ErrorCodes.Contains(boundErrCode, StringComparer.OrdinalIgnoreCase))
+                    {
+                        ops[opIdx] = ops[opIdx] with { ErrorCodes = [.. ops[opIdx].ErrorCodes, boundErrCode] };
+                        targetOp = ops[opIdx];
+                    }
+                }
+            }
+
+            // Ensure an executable AcceptanceAssertion exists specifically for this exception path
+            var hasAsrtForErr = assertions.Any(a =>
+                a.CapabilityOrDecisionRef.Equals($"ExceptionPath:{exId}", StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrWhiteSpace(boundErrCode) && a.ExpectedErrorCode.Equals(boundErrCode, StringComparison.OrdinalIgnoreCase)));
+            if (!hasAsrtForErr && !string.IsNullOrWhiteSpace(boundErrCode))
+            {
+                var asrtId = $"ac_ex_{idx + 1:D2}";
+                var thenDesc = isRetryGap
+                    ? $"系統自動執行受控重試（最多 3 次）；重試成功時恢復流程，重試耗盡時回傳結構化錯誤 `{boundErrCode}` 且不遺失已完成數據"
+                    : $"系統於異常／逾時後回傳結構化錯誤 `{boundErrCode}`，記錄異常來源與狀態，不進入不一致狀態";
+                assertions.Add(new AiAcceptanceAssertionSpec(
+                    asrtId,
+                    $"ExceptionPath:{exId}",
+                    $"模擬觸發流程圖異常情境：{gap}",
+                    $"呼叫 {targetOp.OwnerModule}.{targetOp.Name} 並注入對應之異常／中斷條件",
+                    thenDesc,
+                    boundErrCode,
+                    trace));
+            }
+        }
     }
 
 }

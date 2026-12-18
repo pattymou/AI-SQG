@@ -1121,6 +1121,12 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
                 .ToArray();
             if(openBlockingBizQs.Length>0)
                 return (savedState,3,$"尚有 {openBlockingBizQs.Length} 項本版核心必要業務問題待確認（{string.Join("；",openBlockingBizQs.Select(q=>q.Question).Take(2))}），因其直接影響核心邏輯實作，請先於下方確認方向後再按「下一步」。");
+            var s3ActiveNamesForEx=draftNow.Proposals.Where(m=>savedState.ProposalIds.Contains(m.ProposalId)).Select(m=>m.Responsibility.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var s3BizExPaths=DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(remBp,s3ActiveNamesForEx,concreteAnswers,savedState.DesignScope,savedState.Answers)
+                .Where(ex=>ex.BlocksProgression && ex.StatusCode=="CoreBusinessPending")
+                .ToArray();
+            if(s3BizExPaths.Length>0)
+                return (savedState,3,$"尚有 {s3BizExPaths.Length} 項流程圖異常缺口涉及核心業務問題待確認（{string.Join("；",s3BizExPaths.Select(x=>x.OriginalGap).Take(2))}），請先於下方確認方向後再按「下一步」。");
         }
 
         // Step 2.5: Ensure any deterministic technical contract remediation (CapabilityMappings, missing device control/export ops,
@@ -1265,6 +1271,7 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             finalDesignText=nextDraft;
 
         preparation.Edit(s,p,i,new PreparationEdit("answer-pending",DesignText:finalDesignText,ProposalIds:propSyncEdit.ProposalIds){
+            AiArtifactKey=newArtifactKey,
             QuestionCatalogUpdates=propSyncEdit.QuestionCatalogUpdates,
             ActiveAiQuestionIdsUpdate=propSyncEdit.ActiveAiQuestionIdsUpdate
         });
@@ -1439,6 +1446,11 @@ public sealed class Gate1Workflow(IDataSessions sessions,ICurrentActor actor,IDe
             var uncoveredCaps=uncoveredList.ToArray();
             if(uncoveredCaps.Length>0)
                 throw new ArgumentException($"尚有 {uncoveredCaps.Length} 項必要功能未由目前採納之有效模組承接（{string.Join("、",uncoveredCaps.Take(4))}），依規定不得靜默遺漏或封存。");
+            var blockingExPaths=DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(sealBp,activeModNames,sealConcreteAns,curPrepForSeal.DesignScope,curPrepForSeal.Answers)
+                .Where(ex=>ex.BlocksProgression)
+                .ToArray();
+            if(blockingExPaths.Length>0)
+                throw new ArgumentException($"尚有 {blockingExPaths.Length} 項流程圖異常與缺漏尚未完成閉環處理（{string.Join("；",blockingExPaths.Select(x=>$"{x.Id} {x.OriginalGap} [{x.StatusLabel}]").Take(3))}），請回步驟 3 完成處理後再正式封存。");
         }
 
         string? gateAckNote=null;

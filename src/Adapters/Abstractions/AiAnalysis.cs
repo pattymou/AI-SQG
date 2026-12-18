@@ -68,6 +68,24 @@ public sealed record AiFlowchartAnalysis(
     public string[] RecoveryAndLoopPaths {get;init;}=[];
 }
 
+public sealed record ExceptionPathResolution(
+    string Id,
+    string OriginalGap,
+    string Category,
+    string StatusCode,
+    string StatusLabel,
+    string OwnerModule,
+    string ProposedHandling,
+    string EngineerActionNeeded,
+    string[] LinkedOperationIds,
+    string[] LinkedErrorCodes,
+    string[] LinkedAssertionIds,
+    string[] LinkedModelOrStateEvidence,
+    string? LinkedQuestionId,
+    bool BlocksProgression,
+    string BlockingReason,
+    string SourceTrace);
+
 public sealed record AiRequiredCapability(
     string Id,
     string Name,
@@ -983,6 +1001,8 @@ public sealed record AiReadySpecInput(
 
 public static class AiReadySpecBuilder
 {
+    private static string EscCell(string? value) => (value ?? "").Replace("|", "\\|").Replace("\r", " ").Replace("\n", " ").Trim();
+
     private static readonly System.Text.RegularExpressions.Regex UncertainAnswerRx = new(
         "不知道|不曉得|不晓得|不清楚|不確定|不确定|尚未決定|尚未决定|尚未確認|尚未确认|未定|待定|待確認|待确认|由\\s*AI\\s*建議|由\\s*AI\\s*建议|讓\\s*AI\\s*決定|让\\s*AI\\s*决定",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
@@ -1572,6 +1592,29 @@ public static class AiReadySpecBuilder
             AppendBullets(sb, "判斷條件與分支", fc.DecisionBranches);
             AppendBullets(sb, "失敗恢復與重試回圈", fc.RecoveryAndLoopPaths);
             AppendBullets(sb, "異常與缺漏路徑", fc.MissingOrExceptionPaths);
+            if (fc.MissingOrExceptionPaths.Length > 0 && bp is not null)
+            {
+                var mdExConfirmed = confirmedQas.Select(x => (x.Key, x.QuestionText, x.Answer)).ToArray();
+                var mdExResolutions = DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(
+                    bp, activeModNames, mdExConfirmed, input.ConfirmedDesignScope, input.Answers.GroupBy(a => a.Key, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First().Answer, StringComparer.Ordinal));
+                if (mdExResolutions.Length > 0)
+                {
+                    sb.AppendLine("### 異常與缺漏處理對照表（可追溯至契約與驗收斷言）");
+                    sb.AppendLine("| 編號 | 原始缺口 | AI 建議處理方式 | 負責模組 | 處理狀態 | 尚需工程師確認事項 | 對應契約／錯誤碼／驗收斷言 | 來源追溯 |");
+                    sb.AppendLine("|---|---|---|---|---|---|---|---|");
+                    foreach (var er in mdExResolutions)
+                    {
+                        var evParts = new List<string>();
+                        if (er.LinkedOperationIds.Length > 0) evParts.Add($"操作：{string.Join("、", er.LinkedOperationIds)}");
+                        if (er.LinkedErrorCodes.Length > 0) evParts.Add($"錯誤碼：{string.Join("、", er.LinkedErrorCodes)}");
+                        if (er.LinkedAssertionIds.Length > 0) evParts.Add($"驗收：{string.Join("、", er.LinkedAssertionIds)}");
+                        if (er.LinkedModelOrStateEvidence.Length > 0) evParts.Add($"模型／狀態：{string.Join("、", er.LinkedModelOrStateEvidence)}");
+                        var evText = evParts.Count > 0 ? string.Join("；", evParts) : "待補齊";
+                        sb.AppendLine($"| `{er.Id}` | {EscCell(er.OriginalGap)} | {EscCell(er.ProposedHandling)} | {EscCell(er.OwnerModule)} | {EscCell(er.StatusLabel)} | {EscCell(er.EngineerActionNeeded)} | {EscCell(evText)} | `{er.SourceTrace}` |");
+                    }
+                    sb.AppendLine();
+                }
+            }
             AppendBullets(sb, "辨識不清待核對節點", fc.UnclearItems);
         }
         else
@@ -2140,6 +2183,27 @@ public static class AiReadySpecBuilder
             var (ansCode, _, _) = DesignContractConsistencyValidator.ClassifyBusinessAnswerStatus(qa.Answer);
             if (ansCode == "ConfirmedPendingLiveSpec")
                 blockers.Add($"- **[外部整合實機規格待補｜`{qa.Key}`]** {qa.QuestionText}（工程師已確認業務方向：「{qa.Answer}」；待取得實機參數／設備指令後再補齊真實整合 Adapter，本版核心開發與模擬測試不受阻擋）。");
+        }
+
+        // 13e-2. Exception & missing path items requiring engineer decision, technical completion, or live external spec
+        if (bp is not null && bp.Flowchart.MissingOrExceptionPaths.Length > 0)
+        {
+            var exRes13 = DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(
+                bp, activeModNames, confirmedQas.Select(x => (x.Key, x.QuestionText, x.Answer)).ToArray(), input.ConfirmedDesignScope, input.Answers.GroupBy(a => a.Key, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First().Answer, StringComparer.Ordinal));
+            foreach (var er in exRes13)
+            {
+                if (er.StatusCode == "AiResolved") continue;
+                if (!string.IsNullOrWhiteSpace(er.LinkedQuestionId) && (emittedQKeys.Contains(er.LinkedQuestionId) || emittedQKeys.Contains($"ai:{er.LinkedQuestionId}"))) continue;
+                var tag = er.StatusCode switch
+                {
+                    "CoreBusinessPending" => "異常缺口／核心業務待確認",
+                    "TechnicalGapPending" => "異常缺口／技術設計尚未完成",
+                    "ExternalSpecPending" => "異常缺口／外部實機規格待補",
+                    _ => "異常缺口待處理"
+                };
+                var line = $"- **[{tag}｜`{er.Id}`｜`{er.OwnerModule}`]** {er.OriginalGap} — {er.ProposedHandling}（{er.EngineerActionNeeded}；來源：`{er.SourceTrace}`）";
+                if (!blockers.Contains(line, StringComparer.Ordinal)) blockers.Add(line);
+            }
         }
 
         // 13f. Missing structured acceptance assertions

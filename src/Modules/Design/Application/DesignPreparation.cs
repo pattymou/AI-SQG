@@ -163,8 +163,10 @@ public sealed class DesignPreparation(IDesignDrafts drafts,IArtifactStore store,
                     syncedDisps=syncDispUpdates.Count>0 ? MergeDispositions(state.ModuleDispositions,syncDispUpdates) : state.ModuleDispositions;
                     propsChanged=true;
                 }
-                state=pendingChanged || syncedDraftText!=state.DesignText || propsChanged
-                    ? state with{Answers=pendingAnswers,QuestionCatalog=pendingCatalog,DesignText=syncedDraftText,ProposalIds=syncedPropIds,ProposalDigest=syncedPropDigest,ModuleDispositions=syncedDisps,ActiveAiQuestionIds=syncedActiveQs,Confirmed=false,ConfirmedBy=null,QualityGateCurrent=false}
+                var syncedAiKey=!string.IsNullOrWhiteSpace(edit.AiArtifactKey) ? edit.AiArtifactKey : state.AiArtifactKey;
+                var aiKeyChanged=!string.Equals(syncedAiKey,state.AiArtifactKey,StringComparison.Ordinal);
+                state=pendingChanged || syncedDraftText!=state.DesignText || propsChanged || aiKeyChanged
+                    ? state with{Answers=pendingAnswers,QuestionCatalog=pendingCatalog,DesignText=syncedDraftText,ProposalIds=syncedPropIds,ProposalDigest=syncedPropDigest,ModuleDispositions=syncedDisps,ActiveAiQuestionIds=syncedActiveQs,AiArtifactKey=syncedAiKey,Confirmed=false,ConfirmedBy=null,QualityGateCurrent=false}
                     : state with{Answers=pendingAnswers,QuestionCatalog=pendingCatalog,ActiveAiQuestionIds=syncedActiveQs};break;
             case "apply-ai-draft":
                 Contract.Text(d.Text);

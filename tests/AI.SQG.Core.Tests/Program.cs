@@ -4914,6 +4914,188 @@ checks.Add(("Step 4 UI/Backend Parity: GuidedDesign Step 4 s4BlockingQs uses Blo
     return Task.CompletedTask;
 }));
 
+checks.Add(("Exception Closure 1: Generic sentinel-vs-range (-999 vs 0..100) and continue-vs-abort StateLifecycle contradictions are detected and incrementally reconciled without altering unrelated contracts", async () => {
+    await Task.Yield();
+    var bp = new AiDesignBlueprint(
+        "冷鏈監控與出貨紀錄系統",
+        "冷鏈倉庫監測",
+        new AiFlowchartAnalysis(true, "ReadSuccess", ["讀取溫度感測器", "記錄溫度", "產生報表"], ["讀取->記錄->報表"], ["溫度超標警示"], ["TempReading"], ["Modbus"], [
+            "溫度感測器讀取失敗或數值異常（如-999）的處理。"
+        ], [], []),
+        "批次監測",
+        "分層架構",
+        [
+            new AiSuggestedModule("TempMonitorOrchestrator", "協調冷鏈監測流程", "ITempMonitor", "ITempSensorPort", "核心編排", "N/A", "Internal") { ModuleRole = "Orchestrator", CoveredCapabilities = ["cap_01"] },
+            new AiSuggestedModule("TempSensorAdapter", "讀取感測器溫度", "ITempSensorPort", "", "獨立感測器介面", "N/A", "Internal") { ModuleRole = "ExternalAdapter", SharedInterface = "ITempSensorPort", ExternalTechnology = "Modbus", CoveredCapabilities = ["cap_01"] }
+        ],
+        "模組隔離",
+        "異常安全",
+        ["建立模組"],
+        ["模擬感測器回傳異常時維持一致狀態"],
+        [])
+    {
+        RequiredCapabilities = [new AiRequiredCapability("cap_01", "溫度感測器讀值與異常處理", "需求1", true, "SensorId -> TempReading", "Modbus", "讀取失敗處理", "正確處理", false)],
+        CapabilityMappings = [new AiCapabilityModuleMapping("cap_01", "溫度感測器讀值與異常處理", "TempSensorAdapter", ["TempMonitorOrchestrator"], "ReadTemp", "讀值", "Covered")],
+        SharedInterfaces = [new AiSharedInterfaceContract("ITempSensorPort", "溫度感測抽象", "ReadTemp(string id) -> Result<double>", ["TempSensorAdapter"], "可抽換感測器", [])],
+        CoreDataModels = [new AiDataModelSpec("TempRecord", "BatchId: string, Temperature: double", "無", "Temperature 範圍 0 到 100")],
+        StateLifecycles = [new AiStateLifecycleSpec("MonitorSession", ["IDLE", "READING", "COMPLETED", "FAILED"], ["READING -> FAILED"], "失敗轉入 FAILED") {
+            Id = "sl_01",
+            Transitions = [new AiStateTransition("READING", "FAILED", "TempReadFail", "讀值失敗")]
+        }],
+        OperationContracts = [
+            new AiOperationContract("op_01", "TempSensorAdapter", "ReadTemp", "System", [new AiParameterSpec("sensorId", "string", true)], "Result<double>", ["TEMP_READ_FAILED"], "None", true, "需求1", ["cap_01"]),
+            new AiOperationContract("op_99", "TempMonitorOrchestrator", "PingHealth", "System", [], "bool", [], "None", true, "需求1", ["cap_01"])
+        ],
+        ErrorCodeCatalog = [new AiErrorCodeSpec("TEMP_READ_FAILED", "ExternalTool", "感測器讀取失敗", true, "返回 -999 並記錄錯誤值後繼續執行", "需求1")],
+        AcceptanceAssertions = [new AiAcceptanceAssertionSpec("ac_01", "cap_01", "感測器無回應", "呼叫 ReadTemp", "返回 -999 並記錄錯誤", "TEMP_READ_FAILED", "需求1")]
+    };
+    var active = new[] { "TempMonitorOrchestrator", "TempSensorAdapter" };
+
+    // Before remediation: MUST detect BOTH sentinel-vs-range AND continue-vs-abort contradictions and BLOCK!
+    var before = DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(bp, active, [], DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals);
+    Assert(before.Length == 1, $"Expected 1 resolution, got {before.Length}");
+    Assert(before[0].StatusCode == "TechnicalGapPending" && before[0].BlocksProgression, $"Expected blocking TechnicalGapPending before remediation, got {before[0].StatusCode}");
+    Assert(before[0].BlockingReason.Contains("矛盾"), $"Expected contradiction detail, got: {before[0].BlockingReason}");
+
+    // Incremental remediation: reconciles Temperature to nullable double? + TemperatureValid/TemperatureErrorCode & clarifies StateLifecycle
+    var fixedBp = DesignContractConsistencyValidator.RemediateTechnicalDesign(bp, "冷鏈監控與出貨紀錄系統", []);
+    var fixedModel = fixedBp.CoreDataModels.First(m => m.EntityName == "TempRecord");
+    Assert(fixedModel.KeyFields.Contains("Temperature: double?") && fixedModel.KeyFields.Contains("TemperatureValid: bool"), $"Expected nullable Temperature reconciliation, got: {fixedModel.KeyFields}");
+    Assert(fixedBp.OperationContracts.Any(o => o.Id == "op_99" && o.Name == "PingHealth"), "Unrelated op_99 must remain intact");
+
+    var after = DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(fixedBp, active, [], DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals);
+    Assert(after.Length == 1 && !after[0].BlocksProgression && after[0].StatusCode is "AiResolved" or "ExternalSpecPending",
+        $"Expected non-blocking resolved status after remediation under Mock scope, got {after[0].StatusCode}: {after[0].BlockingReason}");
+
+    // Under FullIntegration, ExternalAdapter exception path MUST still block!
+    var afterFull = DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(fixedBp, active, [], DesignMaturityGateEvaluator.ScopeFullLiveIntegrationRequired);
+    Assert(afterFull[0].BlocksProgression, "ExternalAdapter exception path must still block under FullIntegration");
+}));
+
+checks.Add(("Exception Closure 2: Generic retry interruption, timeout/stuck, and multi-source format standardization gaps remediate incrementally with executable assertions", async () => {
+    await Task.Yield();
+    var bp = new AiDesignBlueprint(
+        "跨物流商出貨與金流回呼整合",
+        "物流與金流整合",
+        new AiFlowchartAnalysis(true, "ReadSuccess", ["呼叫金流扣款", "查詢物流追蹤", "輸出統一帳單"], ["扣款->追蹤->帳單"], ["扣款失敗分支"], ["ShipmentResult"], ["Webhook", "PLC"], [
+            "金流 Webhook 連線中斷的重試機制。",
+            "掃描閘門馬達卡住或逾時的處理機制。",
+            "DHL 與 FedEx 物流追蹤結果的標準化格式定義。"
+        ], [], []),
+        "出貨流程",
+        "介面隔離架構",
+        [
+            new AiSuggestedModule("PaymentWebhookAdapter", "處理金流 Webhook 扣款與回呼", "IPaymentPort", "", "獨立金流介面", "N/A", "Internal") { ModuleRole = "ExternalAdapter", SharedInterface = "IPaymentPort", ExternalTechnology = "Webhook", CoveredCapabilities = ["cap_01"] },
+            new AiSuggestedModule("GateMotorAdapter", "控制掃描閘門馬達定位", "IGateMotorPort", "", "獨立閘門介面", "N/A", "Internal") { ModuleRole = "ExternalAdapter", SharedInterface = "IGateMotorPort", ExternalTechnology = "PLC", CoveredCapabilities = ["cap_02"] },
+            new AiSuggestedModule("TrackingNormalizer", "彙整 DHL 與 FedEx 物流追蹤結果並輸出報表", "ITrackingNormalizer", "", "統一報表輸出", "N/A", "Internal") { ModuleRole = "DataProcessing", CoveredCapabilities = ["cap_03"] }
+        ],
+        "模組獨立",
+        "異常安全",
+        ["建立模組"],
+        ["金流與物流隔離測試"],
+        [])
+    {
+        RequiredCapabilities = [
+            new AiRequiredCapability("cap_01", "金流扣款", "需求1", true, "PayReq -> PayRes", "Webhook", "中斷處理", "成功", false),
+            new AiRequiredCapability("cap_02", "閘門馬達控制", "需求2", true, "Pos -> Ack", "PLC", "卡住處理", "定位", false),
+            new AiRequiredCapability("cap_03", "跨物流結果彙整", "需求3", true, "Raw -> Report", "DHL, FedEx", "格式一致", "輸出報表", false)
+        ],
+        CapabilityMappings = [
+            new AiCapabilityModuleMapping("cap_01", "金流扣款", "PaymentWebhookAdapter", [], "SendPayment", "扣款", "Covered"),
+            new AiCapabilityModuleMapping("cap_02", "閘門馬達控制", "GateMotorAdapter", [], "MoveGate", "移動", "Covered"),
+            new AiCapabilityModuleMapping("cap_03", "跨物流結果彙整", "TrackingNormalizer", [], "ExportTracking", "報表", "Covered")
+        ],
+        SharedInterfaces = [
+            new AiSharedInterfaceContract("IPaymentPort", "金流抽象", "SendPayment(PayReq) -> PayRes", ["PaymentWebhookAdapter"], "可抽換", []),
+            new AiSharedInterfaceContract("IGateMotorPort", "閘門抽象", "MoveGate(int pos) -> bool", ["GateMotorAdapter"], "可抽換", [])
+        ],
+        CoreDataModels = [new AiDataModelSpec("ShipmentResult", "OrderId: string, Status: string", "無", "OrderId 不可為空")],
+        OperationContracts = [
+            new AiOperationContract("op_01", "PaymentWebhookAdapter", "SendPayment", "System", [new AiParameterSpec("req", "PayReq", true)], "PayRes", ["PAY_FATAL"], "None", true, "需求1", ["cap_01"]),
+            new AiOperationContract("op_02", "GateMotorAdapter", "MoveGate", "System", [new AiParameterSpec("pos", "int", true)], "bool", ["GATE_POS_ERR"], "None", true, "需求2", ["cap_02"]),
+            new AiOperationContract("op_03", "TrackingNormalizer", "ExportTracking", "System", [new AiParameterSpec("items", "ShipmentResult[]", true)], "string", [], "None", true, "需求3", ["cap_03"])
+        ],
+        ErrorCodeCatalog = [
+            new AiErrorCodeSpec("PAY_FATAL", "ExternalTool", "金流端無法啟動", false, "直接終止", "需求1"),
+            new AiErrorCodeSpec("GATE_POS_ERR", "ExternalTool", "閘門位置錯誤", true, "記錄錯誤", "需求2")
+        ],
+        AcceptanceAssertions = []
+    };
+    var active = new[] { "PaymentWebhookAdapter", "GateMotorAdapter", "TrackingNormalizer" };
+
+    // Before remediation: ALL 3 must block (missing retryable error / missing executable assertions / missing unified schema fields)
+    var before = DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(bp, active, [], DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals);
+    Assert(before.Length == 3 && before.All(r => r.BlocksProgression && r.StatusCode == "TechnicalGapPending"),
+        $"Expected all 3 gaps to block before remediation, got: {string.Join(", ", before.Select(x => $"{x.Id}:{x.StatusCode}"))}");
+
+    // Incremental remediation: adds retryable error code, assertions, and standardization fields/invariant
+    var fixedBp = DesignContractConsistencyValidator.RemediateTechnicalDesign(bp, "跨物流商出貨與金流回呼整合", []);
+    var after = DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(fixedBp, active, [], DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals);
+    Assert(after.Length == 3 && after.All(r => !r.BlocksProgression),
+        $"Expected all 3 gaps resolved under Mock scope, got: {string.Join("; ", after.Select(x => $"{x.Id}:{x.StatusCode}:{x.BlockingReason}"))}");
+    Assert(after[0].StatusCode == "ExternalSpecPending" && after[0].LinkedErrorCodes.Any(c => c.Contains("INTERRUPTED_RETRY")) && after[0].LinkedAssertionIds.Length > 0, "Payment retry gap must bind retryable error + assertion");
+    Assert(after[1].StatusCode == "ExternalSpecPending" && after[1].LinkedAssertionIds.Length > 0, "Gate motor stuck gap must bind assertion");
+    Assert(after[2].StatusCode == "AiResolved" && after[2].OwnerModule.Contains("TrackingNormalizer") && after[2].LinkedAssertionIds.Length > 0, "Tracking normalization gap must be AiResolved by TrackingNormalizer with assertion");
+    Assert(fixedBp.CoreDataModels.First(m => m.EntityName == "ShipmentResult").KeyFields.Contains("SchemaVersion"), "ShipmentResult must include SchemaVersion");
+}));
+
+checks.Add(("Exception Closure 3: Anti-fake-complete guardrails keep unowned gaps TechnicalGapPending, core business gaps CoreBusinessPending, and verify Step 3/Step 4 UI + MD table parity", async () => {
+    await Task.Yield();
+    var bp = new AiDesignBlueprint(
+        "倉儲排程服務",
+        "倉儲排程",
+        new AiFlowchartAnalysis(true, "ReadSuccess", ["接收訂單", "分配庫存"], ["接收->分配"], ["缺貨分支"], ["Alloc"], [], [
+            "KafkaBroker 叢集斷線與訊息重送處理。",
+            "庫存不足時是否允許部分出貨的規則。"
+        ], [], []),
+        "庫存分配",
+        "單體服務",
+        [new AiSuggestedModule("InventoryService", "管理庫存分配與鎖定", "IInventoryService", "", "核心邏輯", "N/A", "Internal") { ModuleRole = "CoreImplementation", CoveredCapabilities = ["cap_01"] }],
+        "簡潔設計",
+        "庫存安全",
+        ["建立服務"],
+        ["正常分配"],
+        [])
+    {
+        ClarifyingQuestions = [new AiClarifyingQuestion("q_partial", "庫存不足時是否允許部分出貨？", "影響核心訂單分配規則", "缺貨分支") { BlocksConfirmation = true, Options = ["允許部分出貨", "整單保留等待補貨"] }],
+        RequiredCapabilities = [new AiRequiredCapability("cap_01", "庫存分配", "需求1", true, "Order -> Alloc", "無", "缺貨處理", "分配成功", false)],
+        CapabilityMappings = [new AiCapabilityModuleMapping("cap_01", "庫存分配", "InventoryService", [], "Allocate", "分配", "Covered")],
+        OperationContracts = [new AiOperationContract("op_01", "InventoryService", "Allocate", "System", [new AiParameterSpec("orderId", "string", true)], "bool", ["OUT_OF_STOCK"], "None", true, "需求1", ["cap_01"])],
+        ErrorCodeCatalog = [new AiErrorCodeSpec("OUT_OF_STOCK", "BusinessRule", "庫存不足", false, "回傳缺貨", "需求1")],
+        AcceptanceAssertions = [new AiAcceptanceAssertionSpec("ac_01", "cap_01", "庫存不足", "呼叫 Allocate", "回傳 OUT_OF_STOCK", "OUT_OF_STOCK", "需求1")]
+    };
+    var active = new[] { "InventoryService" };
+
+    // Remediate MUST NOT fabricate a KafkaBroker module!
+    var fixedBp = DesignContractConsistencyValidator.RemediateTechnicalDesign(bp, "倉儲排程服務", []);
+    Assert(!fixedBp.SuggestedModules.Any(m => m.Name.Contains("Kafka", StringComparison.OrdinalIgnoreCase)), "Remediate MUST NEVER fabricate missing modules for unowned exception paths");
+
+    var res = DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(fixedBp, active, [], DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals);
+    Assert(res.Length == 2);
+    Assert(res[0].StatusCode == "TechnicalGapPending" && res[0].BlocksProgression, $"Unowned KafkaBroker gap must stay Fail-Closed TechnicalGapPending, got {res[0].StatusCode}");
+    Assert(res[1].StatusCode == "CoreBusinessPending" && res[1].BlocksProgression && res[1].LinkedQuestionId == "q_partial", $"Unanswered core business gap must stay CoreBusinessPending, got {res[1].StatusCode}");
+
+    // Verify CHECK 10 in ValidateWithCoverage emits Blocking findings for both
+    var (detFindings, _) = DesignContractConsistencyValidator.ValidateWithCoverage(
+        fixedBp, [new ContractModuleRef("InventoryService", "CoreImplementation", "IInventoryService", "", "IInventoryService")], [], "倉儲排程服務", null, DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, null);
+    Assert(detFindings.Any(f => f.Category == "UnresolvedExceptionPath" && f.IsBlocking && f.Location.Contains("EX-01")), "CHECK 10 must emit Blocking finding for EX-01 TechnicalGapPending");
+    Assert(detFindings.Any(f => f.Category == "UnresolvedExceptionPath" && f.IsBlocking && f.Location.Contains("EX-02")), "CHECK 10 must emit Blocking finding for EX-02 CoreBusinessPending");
+
+    // Verify MD Section 3 table + Step 3/Step 4 UI hooks exist
+    var aiRep = new AiAnalysisReport("ai-analysis-report/1.0", "d9", "DGX-Ollama", "qwen3.8:27b", AiAnalysisTask.Design, DateTimeOffset.UtcNow, []) { DesignBlueprint = fixedBp };
+    var md = AiReadySpecBuilder.Build(new AiReadySpecInput(
+        "WarehouseSample", 1, "Draft", Guid.NewGuid().ToString(), null, new string('a', 64),
+        null, null, "倉儲排程服務", null, DesignMaturityGateEvaluator.ScopeCoreWithMockableExternals, DateTimeOffset.UtcNow,
+        aiRep, new string('b', 64), false, null, null, null,
+        [new AdoptedModuleSpec("InventoryService", "本案專用（Internal）", "IInventoryService", "", "N/A", "核心邏輯")], [], [], []));
+    Assert(md.Contains("異常與缺漏處理對照表") && md.Contains("技術設計尚未完成") && md.Contains("核心業務待確認"), "MD Section 3 must include exception resolution table with exact canonical statuses");
+
+    var rootDir = new DirectoryInfo(AppContext.BaseDirectory);
+    while (rootDir is not null && !File.Exists(Path.Combine(rootDir.FullName, "AI-SQG.sln"))) rootDir = rootDir.Parent;
+    var razor = File.ReadAllText(Path.Combine(rootDir!.FullName, "src/AI.SQG.Host/Components/GuidedDesign.razor"));
+    Assert(razor.Contains("id=\"step3-exception-resolution-table\"") && razor.Contains("s4BlockingExPaths"), "GuidedDesign.razor must render Step 3 table and enforce Step 4 exception-closure parity");
+}));
+
 var failed = 0;
 foreach (var check in checks)
 {

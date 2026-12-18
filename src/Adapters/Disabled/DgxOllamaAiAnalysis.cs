@@ -1509,8 +1509,9 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
             var activeModRefs = gateInput.SelectedByName.Values
                 .Select(m => new ContractModuleRef(m.Name, m.Role, m.DeclaredSharedInterface, m.DeclaredDependencies, m.InterfaceContract))
                 .ToArray();
+            var qaAnsMap = gateInput.AllQaByKey?.ToDictionary(kv => kv.Key, kv => kv.Value.Answer, StringComparer.Ordinal);
             var (detFindings, detCoverage) = DesignContractConsistencyValidator.ValidateWithCoverage(
-                gateInput.ContractBlueprint, activeModRefs, gateInput.ConfirmedDecisions, gateInput.RequirementText, sourceAudit);
+                gateInput.ContractBlueprint, activeModRefs, gateInput.ConfirmedDecisions, gateInput.RequirementText, sourceAudit, gateInput.DesignScope, qaAnsMap);
             contractFindings.AddRange(detFindings);
             contractCoverage = detCoverage;
             if (sourceAudit is not null)
@@ -4089,8 +4090,10 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                             sourceCorpus.Add(new SourceCorpusDocument(fn, ver, dig, "Attachment", fn, txt));
                     }
                 }
+                string[] cMissingEx = [];
                 if (rootEl.TryGetProperty("flowchartAnalysis", out var fcEl) && fcEl.ValueKind == JsonValueKind.Object)
                 {
+                    cMissingEx = GetStrArray(fcEl, "missingOrExceptionPaths", "MissingOrExceptionPaths");
                     var fcText = string.Join("\n",
                         GetStrArray(fcEl, "nodes")
                         .Concat(GetStrArray(fcEl, "executionSequence"))
@@ -4103,12 +4106,19 @@ public sealed class DgxOllamaAiAnalysis : IAiAnalysis
                 }
                 foreach (var (qk, qt, ea) in confirmedQa)
                     sourceCorpus.Add(new SourceCorpusDocument(qk, "1", inp.ContentDigest, "ConfirmedDecision", qk, $"{qt}\n{ea}"));
-                if (cAops.Length > 0 || cEnums.Length > 0 || cDms.Length > 0 || cSls.Length > 0 || cDtos.Length > 0 || cOps.Length > 0 || cErrs.Length > 0 || cInvs.Length > 0 || cAsserts.Length > 0 || !string.IsNullOrWhiteSpace(cSec))
+                if (cMissingEx.Length > 0 || cAops.Length > 0 || cEnums.Length > 0 || cDms.Length > 0 || cSls.Length > 0 || cDtos.Length > 0 || cOps.Length > 0 || cErrs.Length > 0 || cInvs.Length > 0 || cAsserts.Length > 0 || !string.IsNullOrWhiteSpace(cSec))
                 {
                     var sIfContracts = sharedIfs.Select(s => new AiSharedInterfaceContract(s.InterfaceName, s.BusinessPurpose, s.ContractOperations, s.ConcreteAdapters, "", s.UnverifiedCapabilities)).ToArray();
+                    var cSuggestedMods = selectedByName.Values
+                        .Select(m => new AiSuggestedModule(m.Name, m.ResponsibilityAndDependencies, m.InterfaceContract, m.DeclaredDependencies, "", "", "Internal")
+                        {
+                            ModuleRole = m.Role,
+                            SharedInterface = m.DeclaredSharedInterface
+                        })
+                        .ToArray();
                     contractBp = new AiDesignBlueprint(
-                        cReqSummary, "", new AiFlowchartAnalysis(false, "None", [], [], [], [], [], [], [], []),
-                        "", "", [], "", cSec, [], cAccTests, cRisks)
+                        cReqSummary, "", new AiFlowchartAnalysis(cMissingEx.Length > 0, cMissingEx.Length > 0 ? "ReadSuccess" : "None", [], [], [], [], [], cMissingEx, [], []),
+                        "", "", cSuggestedMods, "", cSec, [], cAccTests, cRisks)
                     {
                         RequiredCapabilities = reqCaps.ToArray(),
                         SharedInterfaces = sIfContracts,

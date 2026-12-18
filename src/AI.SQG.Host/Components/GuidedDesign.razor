@@ -746,6 +746,88 @@
                                     </div>
                                 }
                             </div>
+                            @if (fc.MissingOrExceptionPaths.Length > 0 && bp is not null)
+                            {
+                                var exConfirmedS3 = State.Answers
+                                    .Where(kv => !string.IsNullOrWhiteSpace(kv.Value) && !AiReadySpecBuilder.IsUncertainText(kv.Value))
+                                    .Select(kv => (kv.Key, State.QuestionCatalog.TryGetValue(kv.Key, out var qm) ? qm.QuestionText : kv.Key, kv.Value))
+                                    .ToArray();
+                                var exBpS3 = DesignContractConsistencyValidator.RemediateTechnicalDesign(bp, View.Draft.Text, exConfirmedS3);
+                                var exActiveNamesS3 = View.Draft.Proposals
+                                    .Where(m => State.ProposalIds.Contains(m.ProposalId))
+                                    .Select(m => m.Responsibility.Trim())
+                                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                                var exRowsS3 = DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(
+                                    exBpS3, exActiveNamesS3, exConfirmedS3, State.DesignScope, State.Answers);
+                                if (exRowsS3.Length > 0)
+                                {
+                                    var exResolvedCnt = exRowsS3.Count(x => x.StatusCode == "AiResolved");
+                                    var exExtCnt = exRowsS3.Count(x => x.StatusCode == "ExternalSpecPending");
+                                    var exBlockCnt = exRowsS3.Count(x => x.BlocksProgression);
+                                    <div id="step3-exception-resolution-section" class="mt-16">
+                                        <div class="card-head">
+                                            <div>
+                                                <h4 class="m-0">異常與缺漏處理對照表（共 @exRowsS3.Length 項）</h4>
+                                                <small>AI 已逐項對應負責模組、錯誤契約與驗收條件；一般工程師僅須處理標示為「核心業務待確認」的項目。</small>
+                                            </div>
+                                            <div class="finding-badges">
+                                                <span class="badge success">AI 已補齊 @exResolvedCnt</span>
+                                                @if (exExtCnt > 0) { <span class="badge amber">外部實機待補 @exExtCnt</span> }
+                                                @if (exBlockCnt > 0) { <span class="badge danger">尚須處理 @exBlockCnt</span> }
+                                            </div>
+                                        </div>
+                                        <div class="table-wrap mt-8">
+                                            <table id="step3-exception-resolution-table" class="data-table">
+                                                <thead>
+                                                    <tr>
+                                                        <th>原始缺口</th>
+                                                        <th>AI 建議處理方式</th>
+                                                        <th>負責模組</th>
+                                                        <th>處理狀態</th>
+                                                        <th>尚需工程師確認事項</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody>
+                                                    @foreach (var er in exRowsS3)
+                                                    {
+                                                        var badgeCss = er.StatusCode switch
+                                                        {
+                                                            "AiResolved" => "success",
+                                                            "ExternalSpecPending" => er.BlocksProgression ? "danger" : "amber",
+                                                            _ => "danger"
+                                                        };
+                                                        <tr>
+                                                            <td><code>@er.Id</code> @er.OriginalGap</td>
+                                                            <td>@er.ProposedHandling</td>
+                                                            <td><code>@er.OwnerModule</code></td>
+                                                            <td><span class="badge @badgeCss">@er.StatusLabel</span></td>
+                                                            <td>@er.EngineerActionNeeded</td>
+                                                        </tr>
+                                                    }
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                        <details class="drawer mt-8">
+                                            <summary>展開技術契約、錯誤碼與驗收追溯證據（供架構師／審查員核對，一般工程師可略過）</summary>
+                                            <ul class="bullet-list mt-6 mb-0">
+                                                @foreach (var er in exRowsS3)
+                                                {
+                                                    <li>
+                                                        <strong><code>@er.Id</code>（@er.StatusLabel · 來源 <code>@er.SourceTrace</code>）</strong>：
+                                                        操作契約：@(er.LinkedOperationIds.Length > 0 ? string.Join("、", er.LinkedOperationIds) : "無")｜
+                                                        錯誤碼：@(er.LinkedErrorCodes.Length > 0 ? string.Join("、", er.LinkedErrorCodes) : "無")｜
+                                                        驗收斷言：@(er.LinkedAssertionIds.Length > 0 ? string.Join("、", er.LinkedAssertionIds) : "無")
+                                                        @if (er.LinkedModelOrStateEvidence.Length > 0)
+                                                        {
+                                                            <text>｜模型／狀態：@string.Join("、", er.LinkedModelOrStateEvidence)</text>
+                                                        }
+                                                    </li>
+                                                }
+                                            </ul>
+                                        </details>
+                                    </div>
+                                }
+                            }
                         </div>
                     }
                     else
@@ -1864,7 +1946,12 @@
                                 || string.IsNullOrWhiteSpace(cm.PrimaryModule)
                                 || !s4ActiveNames.Contains(cm.PrimaryModule.Trim()))
                             .ToArray();
-                        var step4BlockedByPending = s4BlockingQs.Length > 0 || s4UncoveredCaps.Length > 0;
+                        var s4BlockingExPaths = s4Bp is not null
+                            ? DesignContractConsistencyValidator.EvaluateExceptionPathResolutions(s4Bp, s4ActiveNames, s4ConfirmedAnswers, State.DesignScope, State.Answers)
+                                .Where(ex => ex.BlocksProgression)
+                                .ToArray()
+                            : Array.Empty<ExceptionPathResolution>();
+                        var step4BlockedByPending = s4BlockingQs.Length > 0 || s4UncoveredCaps.Length > 0 || s4BlockingExPaths.Length > 0;
                         var step4BlockedByGate = !step4QgCurrent || step4Qg!.Verdict is not ("PASS" or "REVIEW_REQUIRED") || step4BlockedByPending;
                         var step4NeedsRiskAck = step4QgCurrent && step4Qg!.Verdict == "REVIEW_REQUIRED";
                     }
@@ -1894,6 +1981,18 @@
                         </div>
                     }
 
+                    @if (s4BlockingExPaths.Length > 0)
+                    {
+                        <div class="banner danger mt-10">
+                            <strong>尚有 @s4BlockingExPaths.Length 項流程圖異常與缺漏未完成處理閉環 — 暫無法正式封存</strong>
+                            <ul class="bullet-list mt-6 mb-0">
+                                @foreach (var ex in s4BlockingExPaths)
+                                {
+                                    <li><code>@ex.Id</code> @ex.OriginalGap（@ex.StatusLabel：@ex.BlockingReason）</li>
+                                }
+                            </ul>
+                        </div>
+                    }
                     @if (!step4QgCurrent)
                     {
                         <div class="banner danger">
@@ -2075,7 +2174,7 @@
                         @if (Mutable)
                         {
                             <button type="submit" form="step4-confirm-form" disabled="@step4BlockedByGate">
-                                @(step4BlockedByGate ? (s4BlockingQs.Length > 0 ? "請先回步驟 3 確認核心業務問題" : s4UncoveredCaps.Length > 0 ? "請先回步驟 3 補齊必要功能承接模組" : "請先回步驟 3 通過設計品質 Gate 檢查") : "確認設計並產生開發設計文件 →")
+                                @(step4BlockedByGate ? (s4BlockingQs.Length > 0 ? "請先回步驟 3 確認核心業務問題" : s4UncoveredCaps.Length > 0 ? "請先回步驟 3 補齊必要功能承接模組" : s4BlockingExPaths.Length > 0 ? "請先回步驟 3 完成異常與缺漏處理" : "請先回步驟 3 通過設計品質 Gate 檢查") : "確認設計並產生開發設計文件 →")
                             </button>
                         }
                     </div>
